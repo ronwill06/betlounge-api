@@ -1,0 +1,36 @@
+{
+  "fixture": true,
+  "snapshot": {
+    "provider": "nflverse",
+    "dataset": "player_stats",
+    "version": 1,
+    "source_uri": "fixture://nflverse/player-stats-v1",
+    "terms_uri": "https://github.com/nflverse/nflverse-pbp/blob/master/LICENSE.md",
+    "observed_at": "2025-01-06T23:30:00Z",
+    "available_at": "2025-01-06T23:00:00Z",
+    "availability_basis": "fixture_declared"
+  },
+  "rows": [
+    {
+      "game_id": "2024_18_FIX_A",
+      "player_id": "fixture-gsis-qb",
+      "game_start": "2025-01-06T18:00:00Z",
+      "played": true,
+      "completions": 21,
+      "attempts": 31,
+      "passing_yards": 245,
+      "passing_tds": 2,
+      "passing_interceptions": 1,
+      "carries": 4,
+      "rushing_yards": 18,
+      "rushing_tds": 0
+    },
+    {
+      "game_id": "2024_18_FIX_A",
+      "player_id": "fixture-inactive",
+      "game_start": "2025-01-06T18:00:00Z",
+      "played": false,
+      "rushing_yards": 0
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "fixture": true,
+  "snapshot": {
+    "provider": "mlb_statcast",
+    "dataset": "pitch_events",
+    "version": 1,
+    "source_uri": "fixture://mlb-statcast/pitch-events-v1",
+    "terms_uri": "https://www.mlb.com/official-information/terms-of-use",
+    "observed_at": "2025-04-02T00:00:00Z",
+    "available_at": "2025-04-01T23:30:00Z",
+    "availability_basis": "fixture_declared"
+  },
+  "rows": [
+    {
+      "game_pk": "fixture-777001",
+      "at_bat_number": "1",
+      "pitch_number": "1",
+      "game_start": "2025-04-01T19:00:00Z",
+      "batter": "fixture-batter-1",
+      "pitcher": "fixture-pitcher-1",
+      "events": null
+    },
+    {
+      "game_pk": "fixture-777001",
+      "at_bat_number": "1",
+      "pitch_number": "3",
+      "game_start": "2025-04-01T19:00:00Z",
+      "batter": "fixture-batter-1",
+      "pitcher": "fixture-pitcher-1",
+      "events": "single"
+    },
+    {
+      "game_pk": "fixture-777001",
+      "at_bat_number": "2",
+      "pitch_number": "4",
+      "game_start": "2025-04-01T19:00:00Z",
+      "batter": "fixture-batter-2",
+      "pitcher": "fixture-pitcher-1",
+      "events": "strikeout"
+    }
+  ]
+}

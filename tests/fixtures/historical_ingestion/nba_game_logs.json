@@ -1,0 +1,50 @@
+{
+  "fixture": true,
+  "snapshot": {
+    "provider": "nba_stats",
+    "dataset": "player_game_logs",
+    "version": 1,
+    "source_uri": "fixture://nba/player-game-logs-v1",
+    "terms_uri": "https://www.nba.com/termsofuse",
+    "observed_at": "2025-01-02T05:00:00Z",
+    "available_at": "2025-01-02T04:00:00Z",
+    "availability_basis": "fixture_declared"
+  },
+  "rows": [
+    {
+      "GAME_ID": "fixture-nba-game-1",
+      "PLAYER_ID": "fixture-nba-player-1",
+      "GAME_START": "2025-01-02T00:30:00Z",
+      "MIN": 35,
+      "PTS": 27,
+      "REB": 8,
+      "AST": 9,
+      "FG3M": 3,
+      "STL": 1,
+      "BLK": 0,
+      "TOV": 4
+    },
+    {
+      "GAME_ID": "fixture-nba-game-1",
+      "PLAYER_ID": "fixture-nba-player-1",
+      "GAME_START": "2025-01-02T00:30:00Z",
+      "MIN": 35,
+      "PTS": 27,
+      "REB": 8,
+      "AST": 9,
+      "FG3M": 3,
+      "STL": 1,
+      "BLK": 0,
+      "TOV": 4
+    },
+    {
+      "GAME_ID": "fixture-nba-game-1",
+      "PLAYER_ID": "fixture-dnp",
+      "GAME_START": "2025-01-02T00:30:00Z",
+      "MIN": 0,
+      "PTS": 0,
+      "REB": 0,
+      "AST": 0
+    }
+  ]
+}
