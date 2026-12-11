@@ -84,16 +84,25 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
     return _store_capture(db, manifest, rows, decisions, data["settlement_rules_uri"])
 
 
-def import_endzone_capture(*, db: Path, path: Path, validate_only: bool = False) -> dict:
+def import_endzone_capture(
+    *, db: Path, path: Path, validate_only: bool = False, snapshot_path: Path | None = None,
+) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(data, dict) or not isinstance(data.get("snapshot"), dict)
-            or not isinstance(data.get("provenance"), dict)):
+    if not isinstance(data, dict) or not isinstance(data.get("provenance"), dict):
         raise ValueError("EndzoneAPI import requires a snapshot and provenance")
+    if snapshot_path is None:
+        snapshot = data.get("snapshot")
+    else:
+        if "snapshot" in data:
+            raise ValueError("provide an embedded snapshot or a separate snapshot file")
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    if not isinstance(snapshot, dict):
+        raise ValueError("EndzoneAPI snapshot must be an object")
     decisions = _decision_rows(data.get("decisions"))
     provenance = data["provenance"]
     bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
     rows = map_endzone_passing_yards(
-        data["snapshot"], snapshot_sha256=data["snapshot_sha256"], bookmaker=bookmaker,
+        snapshot, snapshot_sha256=data["snapshot_sha256"], bookmaker=bookmaker,
         game_id=_nonempty(data.get("game_id"), "nflverse game ID"), decisions=decisions,
         available_at=instant(provenance.get("available_at")),
     )
@@ -229,7 +238,8 @@ def main(argv=None) -> int:
     odds_api = sub.add_parser("import-odds-api", help="Import one saved Odds API player-prop snapshot")
     odds_api.add_argument("--file", type=Path, required=True)
     endzone = sub.add_parser("import-endzone", help="Import saved EndzoneAPI NFL passing yards")
-    endzone.add_argument("--file", type=Path, required=True)
+    endzone.add_argument("--file", type=Path, required=True, help="Capture metadata or full envelope")
+    endzone.add_argument("--snapshot-file", type=Path, help="Original EndzoneAPI response file")
     endzone.add_argument(
         "--validate-only", action="store_true", help="Check the capture before accessing the ledger",
     )
@@ -260,6 +270,7 @@ def main(argv=None) -> int:
         elif args.command == "import-endzone":
             result = import_endzone_capture(
                 db=args.db, path=args.file, validate_only=args.validate_only,
+                snapshot_path=args.snapshot_file,
             )
         elif args.command == "audit":
             result = audit_quotes(

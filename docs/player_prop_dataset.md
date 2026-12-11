@@ -398,6 +398,18 @@ Validation reports the validated quote count, supplied availability timestamp an
 normalized capture digest. It applies the same input and timing checks as an
 import. Existing ledger versions are compared only on the actual import.
 
+To use the downloaded response directly, leave out the `snapshot` field in
+the metadata file and supply the response with `--snapshot-file`. Keep
+`snapshot_sha256` in the metadata file and copy the value reported by the
+original download. The importer verifies the digest before validating the
+rows. Use the same metadata and response files for both validation and import.
+
+```sh
+python -m app.player_prop_capture import-endzone --validate-only \
+  --file ~/.betlounge-private/endzone-metadata.json \
+  --snapshot-file ~/.betlounge-private/endzone-response.json
+```
+
 ```sh
 python -m app.player_prop_capture \
   --db ~/.betlounge-private/player_stats.sqlite3 \
