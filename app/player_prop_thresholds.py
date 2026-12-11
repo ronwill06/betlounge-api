@@ -1,13 +1,14 @@
 """Chronological scoring for the empirical player-prop distribution."""
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import groupby
 from math import isfinite, log
 from statistics import mean
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, build_chronological_datasets
+from .player_prop_dataset import PlayerDataset, PlayerDecision, build_chronological_datasets
 from .player_snapshot_store import PlayerSnapshotStore
 from .prop_forecasting import BaselineForecast, Observation, empirical_forecast
 
@@ -30,24 +31,11 @@ class ThresholdEvaluation:
     log_loss: float | None
 
 
-def evaluate_empirical_threshold(
-    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
-    line: float, test_cutoff: datetime, labels_as_of: datetime,
-    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
-) -> ThresholdEvaluation:
-    """Score one prespecified line against held-out results in a single stream."""
-    if (not isfinite(line) or type(lookback) is not int or type(min_samples) is not int
-            or not 1 <= min_samples <= lookback):
-        raise ValueError("invalid line or sample requirements")
-    test = build_chronological_datasets(
-        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of,
-        include_fixtures=include_fixtures, lookback=lookback, recent=1,
-    ).test
 
-    predictions, brier_terms, losses = [], [], []
-    for as_of, rows in groupby(test.rows, key=lambda row: row.decision.as_of):
-        rows = tuple(rows)
-        stream = rows[0].decision
+def _predict(store, rows, *, line, include_fixtures, lookback, min_samples):
+    for as_of, group in groupby(rows, key=lambda row: row.decision.as_of):
+        rows_at_cutoff = tuple(group)
+        stream = rows_at_cutoff[0].decision
         visible = store.point_in_time(
             provider=stream.provider, dataset=stream.dataset, as_of=as_of,
             include_fixtures=include_fixtures,
@@ -57,7 +45,7 @@ def evaluate_empirical_threshold(
                         r.game_start, r.available_at, r.value)
             for r in visible if r.sport == stream.sport and r.market == stream.market
         ]
-        for row in rows:
+        for row in rows_at_cutoff:
             d = row.decision
             forecast = empirical_forecast(
                 history, sport=d.sport, player_id=d.player_id, market=d.market,
@@ -69,19 +57,108 @@ def evaluate_empirical_threshold(
 
             actual = row.outcome.value
             outcome = "over" if actual > line else "under" if actual < line else "equal"
-            probabilities = {
-                "over": forecast.probability_over,
-                "under": forecast.probability_under,
-                "equal": forecast.probability_equal,
-            }
-            predictions.append(ThresholdPrediction(d, forecast, actual, outcome))
-            brier_terms.append(sum(
-                (p - (side == outcome)) ** 2 for side, p in probabilities.items()
-            ))
-            losses.append(-log(max(1e-15, probabilities[outcome])))
+            yield ThresholdPrediction(d, forecast, actual, outcome)
 
+
+OUTCOMES = ("over", "under", "equal")
+PRIOR_WEIGHT = 5
+
+
+def _evaluate(
+    line: float, test: PlayerDataset, predictions: Iterable[ThresholdPrediction],
+) -> ThresholdEvaluation:
+    predictions = tuple(predictions)
+    brier_terms, losses = [], []
+    for prediction in predictions:
+        forecast = prediction.forecast
+        probabilities = (
+            forecast.probability_over, forecast.probability_under, forecast.probability_equal,
+        )
+        brier_terms.append(sum(
+            (p - (side == prediction.outcome)) ** 2
+            for side, p in zip(OUTCOMES, probabilities)
+        ))
+        losses.append(-log(max(1e-15, probabilities[OUTCOMES.index(prediction.outcome)])))
     return ThresholdEvaluation(
-        line, test.decisions, len(test.rows), tuple(predictions),
+        line, test.decisions, len(test.rows), predictions,
         mean(brier_terms) if brier_terms else None,
         mean(losses) if losses else None,
+    )
+
+
+def _validate_options(line, lookback, min_samples):
+    if (not isfinite(line) or type(lookback) is not int or type(min_samples) is not int
+            or not 1 <= min_samples <= lookback):
+        raise ValueError("invalid line or sample requirements")
+
+
+def evaluate_empirical_threshold(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    line: float, test_cutoff: datetime, labels_as_of: datetime,
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+) -> ThresholdEvaluation:
+    """Score one prespecified line against held-out results in a single stream."""
+    _validate_options(line, lookback, min_samples)
+    test = build_chronological_datasets(
+        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of,
+        include_fixtures=include_fixtures, lookback=lookback, recent=1,
+    ).test
+    return _evaluate(line, test, _predict(
+        store, test.rows, line=line, include_fixtures=include_fixtures,
+        lookback=lookback, min_samples=min_samples,
+    ))
+
+
+@dataclass(frozen=True)
+class ThresholdShrinkageComparison:
+    prior_count: int
+    prior_probabilities: tuple[float, float, float]
+    empirical: ThresholdEvaluation
+    shrunk: ThresholdEvaluation
+
+
+def compare_empirical_shrinkage(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    line: float, prior_start: datetime, test_cutoff: datetime, labels_as_of: datetime,
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+    min_prior: int = 20,
+) -> ThresholdShrinkageComparison:
+    """Blend empirical forecasts with a prior frozen before the test cutoff."""
+    _validate_options(line, lookback, min_samples)
+    if (not isinstance(prior_start, datetime) or prior_start.utcoffset() is None
+            or not isinstance(test_cutoff, datetime) or test_cutoff.utcoffset() is None
+            or prior_start >= test_cutoff):
+        raise ValueError("prior start must be timezone-aware and before the test cutoff")
+    if type(min_prior) is not int or min_prior < 1:
+        raise ValueError("minimum prior sample count must be positive")
+    datasets = build_chronological_datasets(
+        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of,
+        include_fixtures=include_fixtures, lookback=lookback, recent=1,
+    )
+    options = dict(line=line, include_fixtures=include_fixtures,
+                   lookback=lookback, min_samples=min_samples)
+    prior_rows = (row for row in datasets.train.rows if row.decision.as_of >= prior_start)
+    counts = Counter(p.outcome for p in _predict(store, prior_rows, **options))
+    count = sum(counts.values())
+    if count < min_prior:
+        raise ValueError("insufficient eligible prior outcomes")
+    over, under, equal = (counts[side] / count for side in OUTCOMES)
+    raw = _evaluate(line, datasets.test, _predict(store, datasets.test.rows, **options))
+
+    def regularize(prediction):
+        f = prediction.forecast
+
+        def blend(value, prior):
+            return (f.sample_size * value + PRIOR_WEIGHT * prior) / (f.sample_size + PRIOR_WEIGHT)
+
+        return replace(prediction, forecast=replace(
+            f, probability_over=blend(f.probability_over, over),
+            probability_under=blend(f.probability_under, under),
+            probability_equal=blend(f.probability_equal, equal),
+            method="empirical_history_shrinkage_v1",
+        ))
+
+    return ThresholdShrinkageComparison(
+        count, (over, under, equal), raw,
+        _evaluate(line, datasets.test, map(regularize, raw.predictions)),
     )

@@ -131,3 +131,21 @@ numerical stability. Compare the decision, labeled and scored counts to
 see how often the benchmark could make a prediction. An equality result
 here is a statistical outcome. Settlement requires separate rules and
 verified quote history for the actual market.
+
+### Probability shrinkage comparison
+
+Use `compare_empirical_shrinkage` to compare raw and regularized threshold
+probabilities on the same scored decisions. The prior uses eligible
+decisions from `[prior_start, test_cutoff)` and only labels visible before
+`test_cutoff`. Prior decisions obey the same minimum history requirement
+as test decisions. The function raises an error when too few prior
+decisions can be scored.
+
+For each class, the benchmark blends the player's empirical probability
+weighted by their historical sample size with the class frequency in the
+prior period weighted as five games. The prior is specific to the source
+stream, market and line. It can remain zero for a class absent in both
+samples. The report lists prior probabilities in over, under and equality
+order and compares both variants' Brier score and log loss. Probability
+shrinkage is a research baseline whose calibration needs independent
+validation.
