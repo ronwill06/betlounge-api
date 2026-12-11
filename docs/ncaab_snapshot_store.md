@@ -1,0 +1,75 @@
+# NCAAB Phase 3: local snapshot collection
+
+Use a private local SQLite store to collect point-in-time CBBD game schedules and
+final results. No data or credentials are stored in GitHub. The ledger is
+append-only through the app and SQL triggers, with atomic batches, exact retry
+deduplication and strict UTC cutoffs. It is not a tamper-proof archive.
+
+## Setup and credential check
+
+From the checked-out repository, using the same shell that exported your key:
+
+```sh
+test -n "$CBBD_API_KEY" && echo "CBBD_API_KEY is set"
+python -m pytest
+mkdir -p "$HOME/.betlounge-private"
+chmod 700 "$HOME/.betlounge-private"
+```
+
+For an authenticated smoke test of the account, request CBBD's /info endpoint,
+which the provider documents as not consuming the monthly allowance:
+```sh
+curl --silent --show-error --fail \
+  --header "Authorization: Bearer ${CBBD_API_KEY}" \
+  https://api.collegebasketballdata.com/info
+```
+
+Never paste the credential in chat, source code, or command output. The default
+store is ~/.betlounge-private/ncaab.sqlite3 and is created with mode 0600.
+Custom database locations must have a private directory outside the repository.
+
+## Season membership gate
+
+Retrieve the season-specific CBBD directory from
+https://api.collegebasketballdata.com/api/teams (GET /teams/directory?season=2027).
+The directory contains provider IDs and conference information but not an
+explicit Division I eligibility field. Cross-check against an authoritative
+season-specific NCAA men's Division I membership source before producing
+a private JSON manifest. Do not guess based on current conference affiliation.
+The manifest is an operator attestation, not automated independent verification.
+Save it as ~/.betlounge-private/d1-2027.json with the fields:
+
+- season: integer ending year (2027 denotes 2026–27)
+- source: description/URL of the verified source and CBBD mapping
+- reviewed_by: operator identifier
+- reviewed_at: timezone-aware timestamp
+- team_ids: distinct positive CBBD team IDs verified for this season
+
+Do not commit the manifest or raw provider response. The capture command
+validates its structure, not the underlying eligibility claims.
+
+## Capture and replay
+
+After preparing the membership manifest, capture a small date window that
+includes upcoming games, then recapture the same window after games complete:
+
+```sh
+python -m app.ncaab_capture capture --season 2027 \
+  --membership "$HOME/.betlounge-private/d1-2027.json" \
+  --start 2026-12-12T00:00:00Z --end 2026-12-14T00:00:00Z
+
+python -m app.ncaab_capture replay
+```
+
+Use date windows of at most 31 days and respect API limits. Replay prints
+counts only, including games without pregame evidence and quarantined games.
+Capture stamps when the response was actually observed; downloading old
+final scores today cannot recreate historical pregame schedules or original
+availability. Keep replay cutoffs point-in-time; materialize separately for
+each historical prediction decision. This PR does not implement automated
+membership reconciliation, odds capture, a historical benchmark, real data
+collection in CI, or production integration.
+
+Run `python -m pytest tests/test_ncaab_snapshot_store.py` and the full suite.
+Tests use synthetic/mocked data only. Verify an authorized capture locally
+before relying on the provider adapter.
