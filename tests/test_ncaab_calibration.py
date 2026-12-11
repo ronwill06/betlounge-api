@@ -13,7 +13,9 @@ from app.ncaab_calibration import (
 from app.ncaab_calibration_uncertainty import bootstrap_calibration_differences
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_logistic import Decision, TrainingRow, metrics
-from app.ncaab_market_benchmark import MoneylineQuote, benchmark_moneyline
+from app.ncaab_market_benchmark import (
+    MoneylineQuote, benchmark_moneyline, benchmark_walk_forward_moneyline,
+)
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
 D1 = {2027: {1, 2}}
@@ -350,3 +352,49 @@ def test_moneyline_benchmark_distinguishes_missing_matches_and_conflicting_quote
         benchmark_moneyline(moneyline_report, [quote, replace(quote, home_decimal=1.7)], **options)
     with pytest.raises(ValueError, match="decimal prices"):
         replace(quote, away_decimal=float("inf"))
+
+
+def test_walk_forward_moneyline_pools_matches_and_retains_empty_windows(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=25),
+            available_at=at_day(i) - timedelta(minutes=10),
+        )
+        for i in (8, 11, 12)
+    ]
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1))
+    result = benchmark_walk_forward_moneyline(report, iter(quotes), **options)
+    first, second = (fold.benchmark for fold in result.folds)
+    assert result.pooled.holdout_game_count == 7
+    assert result.pooled.matched_quotes == tuple(quotes)
+    assert result.pooled.missing_game_ids == (
+        "fixture:cbbd:9", "fixture:cbbd:13", "fixture:cbbd:14", "fixture:cbbd:15",
+    )
+    assert result.pooled.market.count == 3
+    assert result.pooled.market.brier == pytest.approx(
+        (first.market.brier + 2 * second.market.brier) / 3
+    )
+    for name in ("elo", "logistic", "xgboost"):
+        scores = getattr(result.pooled, name)
+        assert scores.calibrated.count == scores.uncalibrated.count == 3
+        assert scores.calibrated.log_loss == pytest.approx(
+            (getattr(first, name).calibrated.log_loss + 2 * getattr(second, name).calibrated.log_loss) / 3
+        )
+
+    partial = benchmark_walk_forward_moneyline(report, quotes[1:], **options)
+    assert partial.folds[0].benchmark.market is None
+    assert partial.pooled.market == second.market
+    empty = benchmark_walk_forward_moneyline(report, (), **options)
+    assert empty.pooled.market is empty.pooled.elo is None
+    assert len(empty.pooled.missing_game_ids) == empty.pooled.holdout_game_count == 7
+
+
+def test_walk_forward_moneyline_rejects_duplicate_games(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    invalid = replace(report, folds=(report.folds[0], report.folds[0]))
+    with pytest.raises(ValueError, match="more than one fold"):
+        benchmark_walk_forward_moneyline(
+            invalid, (), source="fixture-book", max_quote_age=timedelta(hours=1),
+        )

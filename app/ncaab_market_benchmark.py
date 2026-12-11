@@ -6,7 +6,10 @@ from datetime import datetime, timedelta
 from math import isfinite
 from typing import Iterable
 
-from .ncaab_calibration import CalibrationMetrics, CalibrationReport
+from .ncaab_calibration import (
+    CalibrationMetrics, CalibrationReport, CalibrationWindow,
+    WalkForwardCalibrationReport, pool_metrics,
+)
 from .ncaab_logistic import Metrics, metrics
 
 
@@ -94,3 +97,61 @@ def benchmark_moneyline(
         metrics((quote.home_probability for quote in matched), labels) if labels else None,
         model_metrics(report.elo), model_metrics(report.logistic), model_metrics(report.xgboost),
     )
+
+
+@dataclass(frozen=True)
+class MoneylineBenchmarkFold:
+    window: CalibrationWindow
+    benchmark: MoneylineBenchmark
+
+
+@dataclass(frozen=True)
+class WalkForwardMoneylineBenchmark:
+    folds: tuple[MoneylineBenchmarkFold, ...]
+    pooled: MoneylineBenchmark
+
+
+def benchmark_walk_forward_moneyline(
+    report: WalkForwardCalibrationReport, quotes: Iterable[MoneylineQuote], *,
+    source: str, max_quote_age: timedelta,
+) -> WalkForwardMoneylineBenchmark:
+    """Benchmark a fixed quote source across disjoint chronological holdouts."""
+    if not report.folds:
+        raise ValueError("at least one benchmark fold is required")
+    game_ids = tuple(game_id for fold in report.folds for game_id in fold.report.test_game_ids)
+    if len(set(game_ids)) != len(game_ids):
+        raise ValueError("a game cannot be benchmarked in more than one fold")
+    if any(a.window.test_end > b.window.test_cutoff for a, b in zip(report.folds, report.folds[1:])):
+        raise ValueError("benchmark test windows must be ordered and disjoint")
+
+    quotes_by_game = defaultdict(list)
+    for quote in quotes:
+        if quote.source == source:
+            quotes_by_game[quote.game_id].append(quote)
+    folds = tuple(MoneylineBenchmarkFold(
+        fold.window,
+        benchmark_moneyline(
+            fold.report,
+            (quote for game_id in fold.report.test_game_ids for quote in quotes_by_game[game_id]),
+            source=source, max_quote_age=max_quote_age,
+        ),
+    ) for fold in report.folds)
+    scored = [fold.benchmark for fold in folds if fold.benchmark.market is not None]
+
+    def pooled_model(name):
+        if not scored:
+            return None
+        models = [getattr(benchmark, name) for benchmark in scored]
+        return CalibrationMetrics(
+            pool_metrics(model.uncalibrated for model in models),
+            pool_metrics(model.calibrated for model in models),
+        )
+
+    pooled = MoneylineBenchmark(
+        len(game_ids),
+        tuple(quote for fold in folds for quote in fold.benchmark.matched_quotes),
+        tuple(game_id for fold in folds for game_id in fold.benchmark.missing_game_ids),
+        pool_metrics(benchmark.market for benchmark in scored) if scored else None,
+        pooled_model("elo"), pooled_model("logistic"), pooled_model("xgboost"),
+    )
+    return WalkForwardMoneylineBenchmark(folds, pooled)

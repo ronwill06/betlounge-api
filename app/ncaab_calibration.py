@@ -271,7 +271,8 @@ class WalkForwardCalibrationReport:
     xgboost: CalibrationMetrics
 
 
-def _pool_metrics(parts: Iterable[Metrics]) -> Metrics:
+def pool_metrics(parts: Iterable[Metrics]) -> Metrics:
+    """Pool per-game score means from disjoint, nonempty samples."""
     parts = tuple(parts)
     count = sum(part.count for part in parts)
     return Metrics(
@@ -330,8 +331,8 @@ def evaluate_walk_forward_calibration(
     def pooled(model: str) -> CalibrationMetrics:
         evaluations = [getattr(fold.report, model) for fold in folds]
         return CalibrationMetrics(
-            _pool_metrics(evaluation.uncalibrated for evaluation in evaluations),
-            _pool_metrics(evaluation.calibrated for evaluation in evaluations),
+            pool_metrics(evaluation.uncalibrated for evaluation in evaluations),
+            pool_metrics(evaluation.calibrated for evaluation in evaluations),
         )
 
     return WalkForwardCalibrationReport(

@@ -62,3 +62,10 @@ and missing game IDs so sparse coverage is visible. Scores are conditional
 on matched games and describe probability quality. Real-data benchmarking
 still requires licensed, timestamped quote history and independently verified
 settlement rules.
+
+Pass the walk-forward report to `benchmark_walk_forward_moneyline` to keep
+the same quote source and age limit across all test windows. The pooled
+metrics weight folds by matched game count. Windows without eligible quotes
+remain visible in coverage but contribute no scores. Each game can appear
+in only one test window. Inspect the per-window counts alongside pooled
+metrics so missing quote coverage is visible.
