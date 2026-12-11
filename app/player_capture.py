@@ -7,6 +7,9 @@ import json
 from pathlib import Path
 
 from .nflverse_release import normalize_nflverse_weekly_release
+from .player_prop_dataset import (
+    PlayerDecision, audit_player_outcome_coverage,
+)
 from .player_snapshot_store import PlayerSnapshotStore
 
 
@@ -70,6 +73,37 @@ def import_nflverse(
     }
 
 
+def _decision(data: dict) -> PlayerDecision:
+    fields = dict(data)
+    for key in ("target_start", "as_of", "schedule_available_at"):
+        fields[key] = instant(fields.get(key))
+    return PlayerDecision(**fields)
+
+
+def audit_outcomes(
+    *, db: Path, path: Path, labels_as_of: datetime,
+    include_fixtures: bool,
+) -> dict:
+    """Report frozen outcome coverage for an explicit decision universe."""
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) for row in rows)):
+        raise ValueError("coverage audit requires a nonempty decisions array")
+    coverage = audit_player_outcome_coverage(
+        PlayerSnapshotStore(db), tuple(_decision(row) for row in rows),
+        labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+    )
+    return {
+        "labels_as_of": coverage.labels_as_of.isoformat(),
+        "decisions": coverage.decision_count,
+        "missing_outcomes": len(coverage.missing_outcome_keys),
+        "identity_conflicts": len(coverage.identity_conflict_keys),
+        "matched_outcomes": len(coverage.matched),
+        "missing_opportunities": len(coverage.missing_opportunity_keys),
+        "zero_opportunities": len(coverage.zero_opportunity_keys),
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
@@ -82,19 +116,30 @@ def main(argv=None) -> int:
     nflverse.add_argument("--observed-at", type=instant, required=True)
     nflverse.add_argument("--version", type=int, required=True)
     nflverse.add_argument("--fixtures", action="store_true")
+    audit = subparsers.add_parser("audit-outcomes")
+    audit.add_argument("--decisions", type=Path, required=True)
+    audit.add_argument("--labels-as-of", type=instant, required=True)
+    audit.add_argument("--fixtures", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.asset_id <= 0 or args.version <= 0:
-            raise ValueError("asset ID and version must be positive")
-        result = import_nflverse(
-            db=args.db, release_metadata=args.release_metadata, asset=args.asset,
-            asset_id=args.asset_id, schedules=args.schedules,
-            observed_at=args.observed_at, version=args.version, fixtures=args.fixtures,
-        )
+        if args.command == "import-nflverse-weekly":
+            if args.asset_id <= 0 or args.version <= 0:
+                raise ValueError("asset ID and version must be positive")
+            result = import_nflverse(
+                db=args.db, release_metadata=args.release_metadata, asset=args.asset,
+                asset_id=args.asset_id, schedules=args.schedules,
+                observed_at=args.observed_at, version=args.version, fixtures=args.fixtures,
+            )
+        else:
+            result = audit_outcomes(
+                db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
+                include_fixtures=args.fixtures,
+            )
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):
-        parser.exit(1, "Player-data import failed. Check the private files and input schema.\n")
+        action = "import" if args.command == "import-nflverse-weekly" else "audit"
+        parser.exit(1, f"Player-data {action} failed. Check the private files and input schema.\n")
     return 0
 
 

@@ -10,7 +10,9 @@ from app.historical_ingestion import (
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
-from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
+from app.player_prop_dataset import (
+    PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
+)
 from app.player_prop_intervals import (
     PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
 )
@@ -90,6 +92,32 @@ def test_training_label_revisions_frozen_and_future_features_excluded(store):
     assert test.features.outcome_games == 2
     assert test.outcome.value == 60
     assert report.test.labels_as_of == day(9)
+
+
+def test_outcome_audit_freezes_labels_and_quarantines_schedule_conflicts(store):
+    append_nba(store, 1, day(1), 20, version=1, available=day(1.2))
+    append_nba(store, 3, day(3), 30, version=2, available=day(3.2))
+    decisions = (
+        decision(1, day(1)),
+        decision(2, day(2)),
+        decision(3, day(3) + timedelta(hours=1), as_of=day(3)),
+    )
+
+    audit = audit_player_outcome_coverage(
+        store, reversed(decisions), labels_as_of=day(4), include_fixtures=True,
+    )
+    assert audit.decision_count == 3
+    assert audit.missing_outcome_keys == (decisions[1].key,)
+    assert audit.identity_conflict_keys == (decisions[2].key,)
+    assert audit.missing_opportunity_keys == audit.zero_opportunity_keys == ()
+    match, = audit.matched
+    assert match.decision == decisions[0]
+    assert match.outcome.value == 20 and match.opportunity.value == 30
+
+    strict = audit_player_outcome_coverage(
+        store, decisions[:1], labels_as_of=day(1.2), include_fixtures=True,
+    )
+    assert strict.missing_outcome_keys == (decisions[0].key,)
 
 
 def test_labels_at_cutoff_not_visible_and_missing_targets_counted(store):

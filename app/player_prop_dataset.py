@@ -97,6 +97,24 @@ class PlayerChronologicalDatasets:
     train_cutoff: datetime
 
 
+@dataclass(frozen=True)
+class PlayerOutcomeMatch:
+    decision: PlayerDecision
+    outcome: NormalizedObservation
+    opportunity: NormalizedObservation | None
+
+
+@dataclass(frozen=True)
+class PlayerOutcomeCoverage:
+    decision_count: int
+    missing_outcome_keys: tuple[tuple[str, str], ...]
+    identity_conflict_keys: tuple[tuple[str, str], ...]
+    missing_opportunity_keys: tuple[tuple[str, str], ...]
+    zero_opportunity_keys: tuple[tuple[str, str], ...]
+    matched: tuple[PlayerOutcomeMatch, ...]
+    labels_as_of: datetime
+
+
 def _validate_decisions(decisions, *, include_fixtures, labels_as_of):
     if type(include_fixtures) is not bool:
         raise ValueError("invalid fixture mode")
@@ -113,6 +131,65 @@ def _validate_decisions(decisions, *, include_fixtures, labels_as_of):
             raise ValueError("decision must precede label cutoff")
         if starts.setdefault(d.game_id, d.target_start) != d.target_start:
             raise ValueError("conflicting target schedules")
+
+
+def audit_player_outcome_coverage(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    labels_as_of: datetime, include_fixtures: bool = False,
+) -> PlayerOutcomeCoverage:
+    """Audit frozen outcome coverage without building features or fitting a model."""
+    _aware(labels_as_of)
+    decisions = tuple(decisions)
+    _validate_decisions(
+        decisions, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
+    )
+    if not decisions:
+        return PlayerOutcomeCoverage(0, (), (), (), (), (), labels_as_of)
+
+    first = decisions[0]
+    label_rows = store.point_in_time(
+        provider=first.provider, dataset=first.dataset, as_of=labels_as_of,
+        include_fixtures=include_fixtures,
+    )
+    labels = {
+        (row.player_id, row.game_id, row.market): row
+        for row in label_rows if row.sport == first.sport
+    }
+    missing, conflicts = [], []
+    missing_opportunities, zero_opportunities, matched = [], [], []
+    ordered = sorted(
+        decisions, key=lambda item: (item.as_of, item.game_id, item.player_id),
+    )
+    for decision in ordered:
+        outcome = labels.get((*decision.key, decision.market))
+        if outcome is None:
+            missing.append(decision.key)
+            continue
+        opportunity_market = OPPORTUNITY[decision.sport][decision.market]
+        opportunity = (
+            labels.get((*decision.key, opportunity_market))
+            if opportunity_market else None
+        )
+        # Quarantine schedule mismatches and labels visible at decision time;
+        # either condition would make a retrospective audit misleading.
+        if any(
+            row.game_start != decision.target_start or row.available_at <= decision.as_of
+            for row in (outcome, opportunity) if row is not None
+        ):
+            conflicts.append(decision.key)
+            continue
+        if opportunity is not None and opportunity.value < 0:
+            raise ValueError("negative opportunity label")
+        if opportunity_market and opportunity is None:
+            missing_opportunities.append(decision.key)
+        if opportunity is not None and opportunity.value == 0:
+            zero_opportunities.append(decision.key)
+        matched.append(PlayerOutcomeMatch(decision, outcome, opportunity))
+    return PlayerOutcomeCoverage(
+        len(decisions), tuple(missing), tuple(conflicts),
+        tuple(missing_opportunities), tuple(zero_opportunities),
+        tuple(matched), labels_as_of,
+    )
 
 
 def _build(store, decisions, *, labels_as_of, include_fixtures, lookback, recent):

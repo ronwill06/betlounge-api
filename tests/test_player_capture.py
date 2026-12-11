@@ -100,3 +100,43 @@ def test_cli_rejects_duplicate_schedule_game_and_invalid_digest(tmp_path, capsys
     with pytest.raises(SystemExit):
         main(arguments)
     assert "failed" in capsys.readouterr().err
+
+
+def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path, capsys):
+    arguments = argv(tmp_path)
+    assert main(arguments) == 0
+    capsys.readouterr()
+    decision = {
+        "sport": "NFL", "provider": "nflverse", "dataset": "player_stats",
+        "player_id": "nfl:nflverse:player:p1",
+        "game_id": "nfl:nflverse:game:g1", "market": "passing_yards",
+        "target_start": START.isoformat(),
+        "as_of": (START - timedelta(minutes=5)).isoformat(),
+        "schedule_available_at": (START - timedelta(hours=1)).isoformat(),
+        "schedule_evidence": "fixture://decision-schedule", "is_fixture": True,
+    }
+    missing = dict(decision)
+    missing["game_id"] = "nfl:nflverse:game:g2"
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([decision, missing]))
+    args = [
+        "--db", str(tmp_path / "private" / "players.sqlite3"),
+        "audit-outcomes", "--decisions", str(path), "--labels-as-of",
+    ]
+
+    assert main([*args, OBSERVED.isoformat(), "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "labels_as_of": OBSERVED.isoformat(), "decisions": 2,
+        "missing_outcomes": 1, "identity_conflicts": 0,
+        "matched_outcomes": 1, "missing_opportunities": 0,
+        "zero_opportunities": 0,
+    }
+    assert main([*args, AVAILABLE.isoformat(), "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out)["missing_outcomes"] == 2
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, OBSERVED.isoformat()])
+    assert failure.value.code == 1
+    error = capsys.readouterr().err
+    assert error == "Player-data audit failed. Check the private files and input schema.\n"
+    assert "nfl:nflverse:player:p1" not in error
