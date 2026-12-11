@@ -165,3 +165,30 @@ class QuotaCache:
         finally:
             with self._db() as db:
                 db.execute("DELETE FROM inflight WHERE key=? AND token=?", (key, token))
+
+
+def main(argv=None):
+    """Read quota metadata from stdin, without accessing the provider."""
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path,
+                        default=Path.home() / ".betlounge-private" / "api-quota.sqlite3")
+    parser.add_argument("command", choices=("reconcile", "status"))
+    args = parser.parse_args(argv)
+    try:
+        ledger = QuotaCache(args.db)
+        if args.command == "reconcile":
+            ledger.reconcile(json.load(sys.stdin))
+        with ledger._db() as db:
+            row = db.execute("SELECT reset_at,remaining,blocked FROM quota WHERE id=1").fetchone()
+        print(_json({"reset_at": row[0], "remaining_local": row[1],
+                     "blocked": bool(row[2]), "expired": _stamp(datetime.now(timezone.utc)) >= row[0]}
+                    if row else {"initialized": False}))
+    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+        parser.exit(1, "Quota setup failed; check private database and fresh /info JSON.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
