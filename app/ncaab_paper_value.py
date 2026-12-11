@@ -5,7 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Iterable, Literal
 
-from .ncaab_calibration import WalkForwardCalibrationReport
+from .ncaab_calibration import CalibrationWindow, WalkForwardCalibrationReport
 from .ncaab_market_benchmark import MoneylineQuote, benchmark_walk_forward_moneyline
 
 
@@ -34,6 +34,31 @@ class PaperMoneylineDecision:
 
 
 @dataclass(frozen=True)
+class PaperReturnSummary:
+    selections: int
+    expected_units: Decimal
+    realized_units: Decimal
+    expected_cost_units: Decimal
+    realized_cost_units: Decimal
+
+    @property
+    def expected_units_per_unit(self) -> Decimal | None:
+        return self.expected_units / self.selections if self.selections else None
+
+    @property
+    def realized_units_per_unit(self) -> Decimal | None:
+        return self.realized_units / self.selections if self.selections else None
+
+
+@dataclass(frozen=True)
+class PaperMoneylineWindow:
+    window: CalibrationWindow
+    holdout_games: int
+    quote_matched_games: int
+    returns: PaperReturnSummary
+
+
+@dataclass(frozen=True)
 class PaperMoneylineReport:
     model: str
     minimum_expected_units: Decimal
@@ -45,6 +70,25 @@ class PaperMoneylineReport:
     costs: PaperExecutionCosts = PaperExecutionCosts()
     expected_cost_units: Decimal = Decimal(0)
     realized_cost_units: Decimal = Decimal(0)
+
+    windows: tuple[PaperMoneylineWindow, ...] = ()
+
+    @property
+    def returns(self) -> PaperReturnSummary:
+        return PaperReturnSummary(
+            len(self.decisions), self.expected_units, self.realized_units,
+            self.expected_cost_units, self.realized_cost_units,
+        )
+
+
+def _summarize(decisions: list[PaperMoneylineDecision]) -> PaperReturnSummary:
+    return PaperReturnSummary(
+        len(decisions),
+        sum((d.expected_units for d in decisions), Decimal(0)),
+        sum((d.realized_units for d in decisions), Decimal(0)),
+        sum((d.expected_cost_units for d in decisions), Decimal(0)),
+        sum((d.realized_cost_units for d in decisions), Decimal(0)),
+    )
 
 
 def evaluate_paper_moneylines(
@@ -62,8 +106,9 @@ def evaluate_paper_moneylines(
     benchmark = benchmark_walk_forward_moneyline(
         report, quotes, source=source, max_quote_age=max_quote_age,
     )
-    decisions = []
+    decisions, windows = [], []
     for fold, matched in zip(report.folds, benchmark.folds, strict=True):
+        window_decisions = []
         forecasts = getattr(fold.report, model).calibrated_probabilities
         by_game = {
             game.game_id: (game, probability)
@@ -91,17 +136,20 @@ def evaluate_paper_moneylines(
             expected_cost = costs.fixed_units + probability * win_cost
             realized_cost = costs.fixed_units + (win_cost if won else 0)
             gross_result = odds - 1 if won else Decimal(-1)
-            decisions.append(PaperMoneylineDecision(
+            window_decisions.append(PaperMoneylineDecision(
                 quote, side, float(probability), expected, gross_result - realized_cost,
                 expected_cost, realized_cost,
             ))
+        windows.append(PaperMoneylineWindow(
+            fold.window, matched.benchmark.holdout_game_count,
+            len(matched.benchmark.matched_quotes), _summarize(window_decisions),
+        ))
+        decisions.extend(window_decisions)
 
+    summary = _summarize(decisions)
     return PaperMoneylineReport(
         model, minimum_expected_units, benchmark.pooled.holdout_game_count,
         len(benchmark.pooled.matched_quotes), tuple(decisions),
-        sum((d.expected_units for d in decisions), Decimal(0)),
-        sum((d.realized_units for d in decisions), Decimal(0)),
-        costs,
-        sum((d.expected_cost_units for d in decisions), Decimal(0)),
-        sum((d.realized_cost_units for d in decisions), Decimal(0)),
+        summary.expected_units, summary.realized_units, costs,
+        summary.expected_cost_units, summary.realized_cost_units, tuple(windows),
     )

@@ -554,3 +554,42 @@ def test_paper_execution_costs_reject_invalid_values():
                   {"win_profit_rate": Decimal("1.01")}):
         with pytest.raises(ValueError, match="cost"):
             PaperExecutionCosts(**costs)
+
+
+def test_paper_returns_keep_chronological_coverage_and_weight_by_units(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    folds = tuple(replace(fold, report=replace(fold.report, elo=replace(
+        fold.report.elo, calibrated_probabilities=(0.5,) * fold.report.test_count,
+    ))) for fold in report.folds)
+    report = replace(report, folds=folds)
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=25),
+            available_at=at_day(i) - timedelta(minutes=10),
+            home_decimal=odds, away_decimal=odds,
+        )
+        for i, odds in [(8, 3.0), (11, 2.4), (12, 2.2)]
+    ]
+    settings = dict(source="fixture-book", max_quote_age=timedelta(hours=1), model="elo",
+                    costs=PaperExecutionCosts(fixed_units=Decimal("0.05")))
+    result = evaluate_paper_moneylines(report, quotes, minimum_expected_units=Decimal(0), **settings)
+    first, second = result.windows
+    assert (first.window, second.window) == tuple(fold.window for fold in report.folds)
+    assert (first.holdout_games, second.holdout_games) == (2, 5)
+    assert (first.quote_matched_games, second.quote_matched_games) == (1, 2)
+    assert (first.returns.selections, second.returns.selections) == (1, 2)
+    assert second.returns.realized_units_per_unit == Decimal("0.05")
+    assert result.returns.expected_units == Decimal("0.65")
+    assert result.returns.realized_units == Decimal("2.05")
+    assert result.returns.realized_units_per_unit == Decimal("2.05") / 3
+    assert result.expected_cost_units == sum(w.returns.expected_cost_units for w in result.windows)
+    assert result.realized_cost_units == sum(w.returns.realized_cost_units for w in result.windows)
+
+    none = evaluate_paper_moneylines(
+        report, quotes[:1], minimum_expected_units=Decimal("0.50"), **settings,
+    )
+    assert [w.quote_matched_games for w in none.windows] == [1, 0]
+    assert [w.returns.selections for w in none.windows] == [0, 0]
+    assert all(w.returns.expected_units_per_unit is None for w in none.windows)
+    assert none.returns.realized_units_per_unit is None
