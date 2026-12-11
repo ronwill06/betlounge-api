@@ -1,4 +1,5 @@
 from dataclasses import replace
+from math import log
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -12,6 +13,7 @@ from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
 from app.player_prop_intervals import (
     PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
 )
+from app.player_prop_thresholds import evaluate_empirical_threshold
 from app.player_snapshot_store import PlayerSnapshotStore
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -331,3 +333,48 @@ def test_interval_walk_forward_rejects_overlap_and_reports_sparse_window(store):
         evaluate_walk_forward_intervals(store, (), windows=windows)
     with pytest.raises(ValueError, match="window starting 2026-11-03.*insufficient"):
         evaluate_walk_forward_intervals(store, (), windows=windows[:1])
+
+
+def test_threshold_backtest_scores_three_outcomes_using_visible_history(store):
+    for version, (game, points) in enumerate([(0, 10), (1, 20), (2, 30)], 1):
+        append_nba(store, game, day(game), points, version=version, available=day(game + 0.2))
+    append_nba(store, 0, day(0), 40, version=4, available=day(5))
+    append_nba(store, 5, day(5), 20, version=5, available=day(5.2))
+    append_nba(store, 6, day(6), 24, version=6, available=day(6.2), player="2")
+    decisions = [
+        decision(5, day(5)),
+        replace(decision(6, day(6)), player_id="nba:nba_stats:player:2"),
+        decision(7, day(7)),
+    ]
+    options = dict(
+        line=20, test_cutoff=day(4), labels_as_of=day(9),
+        include_fixtures=True, min_samples=3,
+    )
+    result = evaluate_empirical_threshold(store, decisions, **options)
+    assert (result.holdout_decisions, result.holdout_labeled) == (3, 2)
+    prediction, = result.predictions
+    assert prediction.outcome == "equal"
+    assert prediction.forecast.sample_size == 3
+    assert prediction.forecast.probability_over == pytest.approx(1 / 3)
+    assert prediction.forecast.probability_under == pytest.approx(1 / 3)
+    assert prediction.forecast.probability_equal == pytest.approx(1 / 3)
+    assert result.brier == pytest.approx(2 / 3)
+    assert result.log_loss == pytest.approx(log(3))
+
+    append_nba(store, 5, day(5), 10, version=7, available=day(8))
+    revised = evaluate_empirical_threshold(store, decisions, **options)
+    assert revised.predictions == (replace(prediction, actual=10, outcome="under"),)
+
+
+def test_threshold_backtest_keeps_zero_probability_events_and_abstains(store):
+    append_nba(store, 0, day(0), 10, version=1, available=day(1))
+    append_nba(store, 5, day(5), 21, version=2, available=day(6))
+    decisions = [decision(5, day(5))]
+    options = dict(line=20, test_cutoff=day(4), labels_as_of=day(9), include_fixtures=True)
+    scored = evaluate_empirical_threshold(store, decisions, min_samples=1, **options)
+    assert scored.brier == 2
+    assert scored.log_loss == pytest.approx(-log(1e-15))
+    empty = evaluate_empirical_threshold(store, decisions, min_samples=2, **options)
+    assert empty.holdout_labeled == 1
+    assert empty.predictions == ()
+    assert empty.brier is empty.log_loss is None

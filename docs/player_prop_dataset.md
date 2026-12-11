@@ -114,3 +114,20 @@ practical cost of wider bounds. Both metrics weight each scored interval
 equally. Unlabeled or history-free decisions contribute to the coverage
 counts for diagnosing attrition. If a window lacks eligible residuals, the
 evaluation raises an error identifying that window.
+
+## Empirical threshold backtest
+
+Use `app.player_prop_thresholds.evaluate_empirical_threshold` to score the
+existing empirical distribution against one fixed line for a provider,
+dataset, sport and market. Choose the line and sample requirements before
+evaluation. Each prediction uses the player outcomes visible strictly
+before that decision. Scoring outcomes are frozen at the separate label
+cutoff. Only decisions on or after the test cutoff enter the metrics.
+
+Over, under and equality are three distinct outcomes. The multiclass Brier
+score sums the three squared errors per game and then averages across
+games. Log loss clips the realized class's probability at 1e-15 for
+numerical stability. Compare the decision, labeled and scored counts to
+see how often the benchmark could make a prediction. An equality result
+here is a statistical outcome. Settlement requires separate rules and
+verified quote history for the actual market.
