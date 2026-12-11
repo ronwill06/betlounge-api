@@ -89,6 +89,7 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
 
 def import_endzone_capture(
     *, db: Path, path: Path, validate_only: bool = False, snapshot_path: Path | None = None,
+    receipt_path: Path | None = None,
 ) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("provenance"), dict):
@@ -103,9 +104,30 @@ def import_endzone_capture(
         raise ValueError("EndzoneAPI snapshot must be an object")
     decisions = _decision_rows(data.get("decisions"))
     provenance = data["provenance"]
+    if receipt_path is None:
+        snapshot_sha256 = data["snapshot_sha256"]
+    else:
+        if "snapshot_sha256" in data or {
+            "observed_at", "available_at", "availability_basis",
+        }.intersection(provenance):
+            raise ValueError("receipt supplies the snapshot digest and observation evidence")
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict):
+            raise ValueError("EndzoneAPI receipt must be an object")
+        available_at = instant(receipt.get("observed_at"))
+        cutoff = instant(receipt.get("decision_cutoff"))
+        if available_at >= cutoff or any(decision.as_of != cutoff for decision in decisions):
+            raise ValueError("receipt must record observation before the supplied decision cutoff")
+        snapshot_sha256 = _nonempty(receipt.get("snapshot_sha256"), "receipt snapshot digest")
+        provenance = {
+            **provenance,
+            "observed_at": available_at.isoformat(),
+            "available_at": available_at.isoformat(),
+            "availability_basis": AvailabilityBasis.FIRST_OBSERVED_AT.value,
+        }
     bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
     rows = map_endzone_yardage(
-        snapshot, snapshot_sha256=data["snapshot_sha256"], bookmaker=bookmaker,
+        snapshot, snapshot_sha256=snapshot_sha256, bookmaker=bookmaker,
         game_id=_nonempty(data.get("game_id"), "nflverse game ID"), decisions=decisions,
         available_at=instant(provenance.get("available_at")),
         market_key=_nonempty(data.get("market_key", ENDZONE_DEFAULT_MARKET), "market key"),
@@ -244,6 +266,7 @@ def main(argv=None) -> int:
     endzone = sub.add_parser("import-endzone", help="Import saved EndzoneAPI NFL yardage props")
     endzone.add_argument("--file", type=Path, required=True, help="Capture metadata or full envelope")
     endzone.add_argument("--snapshot-file", type=Path, help="Original EndzoneAPI response file")
+    endzone.add_argument("--receipt-file", type=Path, help="Receipt from a guarded EndzoneAPI download")
     endzone.add_argument(
         "--validate-only", action="store_true", help="Check the capture before accessing the ledger",
     )
@@ -280,7 +303,7 @@ def main(argv=None) -> int:
         elif args.command == "import-endzone":
             result = import_endzone_capture(
                 db=args.db, path=args.file, validate_only=args.validate_only,
-                snapshot_path=args.snapshot_file,
+                snapshot_path=args.snapshot_file, receipt_path=args.receipt_file,
             )
         elif args.command == "inspect-endzone":
             result = inspect_endzone_timing(

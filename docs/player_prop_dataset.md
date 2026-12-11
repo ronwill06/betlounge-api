@@ -443,6 +443,25 @@ python -m app.player_prop_capture import-endzone --validate-only \
   --snapshot-file ~/.betlounge-private/endzone-response.json
 ```
 
+For a prospective download with `--decision-cutoff`, save the downloader's
+stdout JSON to a new private receipt file. Pass it to the importer to use the
+recorded digest and observation time directly:
+
+```sh
+python -m app.player_prop_capture import-endzone --validate-only \
+  --file ~/.betlounge-private/endzone-metadata.json \
+  --snapshot-file ~/.betlounge-private/endzone-response.json \
+  --receipt-file ~/.betlounge-private/endzone-receipt.json
+```
+
+For this mode, omit `snapshot_sha256` and the three provenance fields
+`observed_at`, `available_at` and `availability_basis` from the metadata. Use
+the recorded cutoff for every decision's `as_of`. The importer checks that
+the receipt's observation preceded the cutoff and its digest matches the raw
+response. Retain the original receipt from a trusted local clock and the
+independent identity, schedule and settlement evidence. Use the manual
+evidence fields for historical downloads that lack a prospective receipt.
+
 ```sh
 python -m app.player_prop_capture \
   --db ~/.betlounge-private/player_stats.sqlite3 \
