@@ -187,19 +187,41 @@ def test_cli_imports_endzone_prices_and_matches_at_original_cutoff(tmp_path, cap
         assert json.loads(capsys.readouterr().out)["matched_quotes"] == matched
 
 
+def test_cli_validates_endzone_without_opening_ledger(tmp_path, capsys, monkeypatch):
+    db, args = endzone_arguments(tmp_path, endzone_data())
+    with monkeypatch.context() as patch:
+        def unexpected_ledger(*args, **kwargs):
+            pytest.fail("validation opened the ledger")
+
+        patch.setattr("app.player_prop_capture.PlayerSnapshotStore", unexpected_ledger)
+        assert main([*args, "--validate-only"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report.pop("validated") is True
+    assert report["quotes"] == 1
+    assert not db.parent.exists()
+
+    assert main(args) == 0
+    imported = json.loads(capsys.readouterr().out)
+    assert imported.pop("inserted") is True
+    assert imported == report
+
+
+@pytest.mark.parametrize("validate_only", [False, True])
 @pytest.mark.parametrize("field,value", [
     ("captured_at", (AVAILABLE + timedelta(seconds=1)).isoformat()),
     ("scheduled_start", (TIP + timedelta(minutes=1)).isoformat()),
     ("under_odds", None), ("over_odds", 1.95), ("gsis_id", "00-0000002"),
     ("game_id", "different-game"),
 ])
-def test_cli_rejects_invalid_endzone_rows_without_creating_db(tmp_path, capsys, field, value):
+def test_cli_rejects_invalid_endzone_rows_without_creating_db(
+    tmp_path, capsys, field, value, validate_only,
+):
     data = endzone_data()
     data["snapshot"]["data"]["props"][0][field] = value
     data["snapshot_sha256"] = sha256_rows([data["snapshot"]])
     db, args = endzone_arguments(tmp_path, data)
     with pytest.raises(SystemExit) as exc:
-        main(args)
+        main([*args, "--validate-only"] if validate_only else args)
     assert exc.value.code == 1
     assert not db.exists()
     assert capsys.readouterr().err == (

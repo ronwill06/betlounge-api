@@ -390,6 +390,15 @@ Supply matching `decisions` for the `nflverse` `player_stats` dataset and
 start times to match the supplied decisions.
 
 ```sh
+python -m app.player_prop_capture import-endzone --validate-only \
+  --file ~/.betlounge-private/endzone-nfl-passing.json
+```
+
+Validation reports the validated quote count, supplied availability timestamp and
+normalized capture digest. It applies the same input and timing checks as an
+import. Existing ledger versions are compared only on the actual import.
+
+```sh
 python -m app.player_prop_capture \
   --db ~/.betlounge-private/player_stats.sqlite3 \
   import-endzone --file ~/.betlounge-private/endzone-nfl-passing.json

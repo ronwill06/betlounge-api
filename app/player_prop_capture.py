@@ -84,7 +84,7 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
     return _store_capture(db, manifest, rows, decisions, data["settlement_rules_uri"])
 
 
-def import_endzone_capture(*, db: Path, path: Path) -> dict:
+def import_endzone_capture(*, db: Path, path: Path, validate_only: bool = False) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or not isinstance(data.get("snapshot"), dict)
             or not isinstance(data.get("provenance"), dict)):
@@ -101,23 +101,27 @@ def import_endzone_capture(*, db: Path, path: Path) -> dict:
         **provenance, "provider": f"endzone-api:{bookmaker}",
         "dataset": DATASET, "content_sha256": sha256_rows(rows),
     })
-    return _store_capture(db, manifest, rows, decisions, data["settlement_rules_uri"])
+    return _store_capture(
+        db, manifest, rows, decisions, data["settlement_rules_uri"], validate_only=validate_only,
+    )
 
 
 def _store_capture(
     db: Path, manifest: SourceSnapshot, rows: list[dict],
-    decisions: tuple[PlayerDecision, ...], settlement_rules_uri: str,
+    decisions: tuple[PlayerDecision, ...], settlement_rules_uri: str, *,
+    validate_only: bool = False,
 ) -> dict:
     capture = normalize_player_prop_capture(
         manifest, rows, decisions=decisions, settlement_rules_uri=settlement_rules_uri,
     )
-    inserted = PlayerSnapshotStore(db).append_player_prop_capture(capture)
-    return {
-        "inserted": inserted,
+    report = {
         "quotes": len(capture.quotes),
         "available_at": manifest.available_at.isoformat(),
         "content_sha256": manifest.content_sha256,
     }
+    if validate_only:
+        return {"validated": True, **report}
+    return {"inserted": PlayerSnapshotStore(db).append_player_prop_capture(capture), **report}
 
 
 def _decision_rows(rows: object) -> tuple[PlayerDecision, ...]:
@@ -226,6 +230,9 @@ def main(argv=None) -> int:
     odds_api.add_argument("--file", type=Path, required=True)
     endzone = sub.add_parser("import-endzone", help="Import saved EndzoneAPI NFL passing yards")
     endzone.add_argument("--file", type=Path, required=True)
+    endzone.add_argument(
+        "--validate-only", action="store_true", help="Check the capture before accessing the ledger",
+    )
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -251,7 +258,9 @@ def main(argv=None) -> int:
         elif args.command == "import-odds-api":
             result = import_odds_api_capture(db=args.db, path=args.file)
         elif args.command == "import-endzone":
-            result = import_endzone_capture(db=args.db, path=args.file)
+            result = import_endzone_capture(
+                db=args.db, path=args.file, validate_only=args.validate_only,
+            )
         elif args.command == "audit":
             result = audit_quotes(
                 db=args.db, path=args.decisions, source=args.source, line=args.line,
