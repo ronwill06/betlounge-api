@@ -25,9 +25,12 @@ def payload():
     }]}}
 
 
-def test_download_writes_original_response_privately(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("market", [None, "player_rush_yds"])
+def test_download_writes_original_response_privately(tmp_path, monkeypatch, capsys, market):
     monkeypatch.setenv("ENDZONEAPI_API_KEY", KEY)
     data = payload()
+    expected_market = market or "player_pass_yds"
+    data["data"]["props"][0]["market"] = expected_market
     raw = json.dumps(data, indent=2).encode() + b"\n"
     calls = []
 
@@ -39,7 +42,7 @@ def test_download_writes_original_response_privately(tmp_path, monkeypatch, caps
             assert request.method == "POST"
             assert request.get_header("X-api-key") == KEY
             assert json.loads(request.data) == {
-                "game_id": GAME, "bookmaker": BOOK, "market": "player_pass_yds",
+                "game_id": GAME, "bookmaker": BOOK, "market": expected_market,
                 "snapshot_type": "closing",
             }
             return BytesIO(raw)
@@ -50,7 +53,10 @@ def test_download_writes_original_response_privately(tmp_path, monkeypatch, caps
 
     monkeypatch.setattr(endzone_fetch, "build_opener", opener)
     output = tmp_path / "response.json"
-    assert endzone_fetch.main(arguments(output)) == 0
+    argv = arguments(output)
+    if market is not None:
+        argv.extend(["--market-key", market])
+    assert endzone_fetch.main(argv) == 0
     stderr_stdout = capsys.readouterr()
     result = json.loads(stderr_stdout.out)
     assert result["rows"] == 1 and result["snapshot_sha256"] == sha256_rows([data])
@@ -87,11 +93,14 @@ def test_invalid_local_inputs_make_no_api_request(tmp_path, monkeypatch, capsys,
         assert not output.exists()
 
 
-@pytest.mark.parametrize("problem", ["rejected-key", "wrong-book", "non-json"])
+@pytest.mark.parametrize("problem", ["rejected-key", "wrong-book", "wrong-market", "non-json"])
 def test_provider_failures_do_not_publish_output(tmp_path, monkeypatch, capsys, problem):
     monkeypatch.setenv("ENDZONEAPI_API_KEY", KEY)
     data = payload()
-    data["data"]["props"][0]["bookmaker"] = "wrong-book"
+    if problem == "wrong-book":
+        data["data"]["props"][0]["bookmaker"] = "wrong-book"
+    if problem == "wrong-market":
+        data["data"]["props"][0]["market"] = "player_rush_yds"
 
     class Opener:
         def open(self, request, *, timeout):

@@ -362,11 +362,16 @@ only when independently substantiated. The audit still requires availability
 strictly before each decision.
 Store the original response and evidence privately for reproducibility.
 
-### Importing a saved EndzoneAPI NFL passing-yards snapshot
+### Importing a saved EndzoneAPI NFL yardage snapshot
 
 To download one response, export `ENDZONEAPI_API_KEY` from your local shell.
 Create the private output directory first and use a new filename. The command
 makes one provider request, which can consume plan credits.
+
+Passing yards (`player_pass_yds`) is the default. For rushing yards, pass
+`--market-key player_rush_yds` to the downloader and timing inspection, and set
+`"market_key": "player_rush_yds"` in the import metadata. Rushing-yards
+decisions use the normalized market name `rushing_yards`.
 
 ```sh
 mkdir -p -m 700 ~/.betlounge-private
@@ -379,7 +384,7 @@ count. It writes the original response with private file permissions.
 Downloading a completed game records when you retrieved the response. Use
 separate evidence to establish that its quotes were available before kickoff.
 
-Use the checksum from the download to check the saved passing-yards rows
+Use the checksum from the download to check the selected market's rows
 against a proposed decision window:
 
 ```sh
@@ -395,13 +400,14 @@ scheduled kickoff and capture timestamps. Import and backtest still require
 verified identities, settlement rules and pre-decision availability.
 
 Save one [EndzoneAPI `get_player_props` REST response](https://endzoneapi.com/docs/get-player-props)
-for a single NFL game, using `market: "player_pass_yds"`. In the same private
+for a single NFL game, using `market: "player_pass_yds"` or
+`market: "player_rush_yds"`. In the same private
 envelope format, set `snapshot` to the full response including its `data` key,
 `snapshot_sha256` to `sha256_rows([snapshot])`, and provide the preceding
 `provenance` and `settlement_rules_uri` fields. Set `bookmaker` to the exact
 bookmaker key and `game_id` to the raw nflverse game ID used in the request.
 Supply matching `decisions` for the `nflverse` `player_stats` dataset and
-`passing_yards` market. The importer uses GSIS identifiers and exact scheduled
+selected market. The importer uses GSIS identifiers and exact scheduled
 start times to match the supplied decisions.
 
 ```sh
