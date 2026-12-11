@@ -194,3 +194,19 @@ The command uses the selected database's existing pregame schedule
 archive. It prints the insertion status, quote count and availability
 time. An exact retry is reported as already stored. The import can run
 offline without a provider API key.
+
+After importing captures, audit the original decision schedule with a
+local JSON array containing a normalized `game_id` and ISO-8601
+`as_of` string for each game. Include decisions with missing results or
+quotes so the report reflects the original evaluation sample.
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  audit-moneylines --decisions ~/.betlounge-private/decisions.json \
+  --source YOUR_ARCHIVE_SOURCE --max-quote-age-minutes 60
+```
+
+The command prints aggregate coverage using the schedule and quote
+archives. It applies the age and availability checks at each decision.
+Use `--fixtures` for synthetic data. The audit uses no network access
+and prints no prices or archive contents.

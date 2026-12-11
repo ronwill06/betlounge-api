@@ -224,3 +224,41 @@ def test_offline_moneyline_import_uses_stored_schedule_and_is_idempotent(monkeyp
         main(args)
     assert failure.value.code == 1
     assert store.moneyline_captures_before(source="test-book", as_of=TIP) == (capture,)
+
+
+def test_offline_moneyline_audit_applies_each_decision_cutoff(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("CBBD_API_KEY", raising=False)
+    store = make_store(tmp_path)
+    first = snap(TIP - timedelta(days=1))
+    second = snap(TIP - timedelta(days=1), id=10)
+    assert store.append([first, second]) == 2
+    assert store.append_moneyline_capture(make_quote_capture(first, minutes=15))
+    assert store.append_moneyline_capture(make_quote_capture(first, version=2, minutes=5))
+    assert store.append_moneyline_capture(make_quote_capture(
+        second, source="different-book", minutes=2,
+    ))
+    decisions = [
+        {"game_id": first.game_id, "as_of": (TIP - timedelta(minutes=10)).isoformat()},
+        {"game_id": second.game_id, "as_of": TIP.isoformat()},
+        {"game_id": "cbbd:missing", "as_of": TIP.isoformat()},
+    ]
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(decisions))
+    args = ["--db", str(store.path), "audit-moneylines",
+            "--decisions", str(path), "--source", "test-book", "--max-quote-age-minutes"]
+
+    assert main([*args, "6"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "latest_decision_at": TIP.isoformat(), "decisions": 3,
+        "unavailable_schedules": 1, "eligible_schedules": 2,
+        "missing_quotes": 1, "matched_quotes": 1,
+    }
+    assert main([*args, "3"]) == 0
+    assert json.loads(capsys.readouterr().out)["matched_quotes"] == 0
+    assert main([*args, "6", "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out)["unavailable_schedules"] == 3
+
+    path.write_text(json.dumps([*decisions, decisions[0]]))
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "6"])
+    assert failure.value.code == 1
