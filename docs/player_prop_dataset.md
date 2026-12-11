@@ -321,3 +321,24 @@ retry is reported as already stored, while a conflicting version fails.
 Keep the original authorized payload, mapping work and evidence privately.
 The importer verifies internal consistency and timing. It cannot establish
 source rights, identity mapping, timestamp authenticity or settlement rules.
+
+### Offline quote coverage audit
+
+Before fitting or comparing a model, audit one explicit array of the original
+`PlayerDecision` objects against the private quote archive. Choose the source,
+exact line, maximum acceptable quote age and fixture mode before running it.
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  audit --decisions ~/.betlounge-private/player-decisions.json \
+  --source licensed-book --line 20.5 --max-quote-age-minutes 60
+```
+
+The command reports only aggregate decision, capture, quote, missing and
+matched counts. A quote matches the normalized player, game and market, exact
+line, source and fixture mode, must be strictly available before the original
+decision, and must satisfy the selected age limit. It does not read outcomes,
+fit a model, make network requests or print private identifiers. Missing quote
+coverage is not imputed; it remains an explicit blocker for representative
+market backtesting.

@@ -1,12 +1,13 @@
 """Validate and store mapped player-prop quote captures for offline research."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot
 from .player_prop_dataset import PlayerDecision
+from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import normalize_player_prop_capture
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -63,17 +64,62 @@ def import_capture(*, db: Path, path: Path) -> dict:
     }
 
 
+def audit_quotes(
+    *, db: Path, path: Path, source: str, line: float,
+    max_quote_age: timedelta, include_fixtures: bool,
+) -> dict:
+    """Report stored exact-line coverage for an explicit decision universe."""
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) for row in rows)):
+        raise ValueError("coverage audit requires a nonempty decisions array")
+    decisions = tuple(_decision(row) for row in rows)
+    cutoff = max(decision.as_of for decision in decisions)
+    captures = PlayerSnapshotStore(db).player_prop_captures_before(
+        source=source, as_of=cutoff, include_fixtures=include_fixtures,
+    )
+    quotes = tuple(quote for capture in captures for quote in capture.quotes)
+    coverage = audit_pregame_player_prop_coverage(
+        decisions, quotes, source=source, line=line,
+        max_quote_age=max_quote_age, include_fixtures=include_fixtures,
+    )
+    return {
+        "latest_decision_at": cutoff.isoformat(),
+        "decisions": coverage.decision_count,
+        "stored_captures": len(captures),
+        "stored_quotes": len(quotes),
+        "missing_quotes": len(coverage.missing_quote_keys),
+        "matched_quotes": len(coverage.matched),
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
-    parser.add_argument("command", choices=("import",))
-    parser.add_argument("--file", type=Path, required=True)
+    sub = parser.add_subparsers(dest="command", required=True)
+    importer = sub.add_parser("import", help="Import one validated private capture")
+    importer.add_argument("--file", type=Path, required=True)
+    audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
+    audit.add_argument("--decisions", type=Path, required=True)
+    audit.add_argument("--source", required=True)
+    audit.add_argument("--line", type=float, required=True)
+    audit.add_argument("--max-quote-age-minutes", type=int, required=True)
+    audit.add_argument("--fixtures", action="store_true")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(import_capture(db=args.db, path=args.file), sort_keys=True))
+        if args.command == "import":
+            result = import_capture(db=args.db, path=args.file)
+        else:
+            result = audit_quotes(
+                db=args.db, path=args.decisions, source=args.source, line=args.line,
+                max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
+                include_fixtures=args.fixtures,
+            )
+        print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):
-        parser.exit(1, "Player-prop import failed. Check the private file and input schema.\n")
+        action = "import" if args.command == "import" else "audit"
+        parser.exit(1, f"Player-prop {action} failed. Check the private file and input schema.\n")
     return 0
 
 

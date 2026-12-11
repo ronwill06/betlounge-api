@@ -113,3 +113,37 @@ def test_cli_rejects_unaware_decision_time_and_conflicting_retry(tmp_path, capsy
     with pytest.raises(SystemExit):
         main(argv)
     assert "failed" in capsys.readouterr().err
+
+
+def test_cli_audits_stored_quotes_at_each_original_decision(tmp_path, capsys):
+    argv = arguments(tmp_path)
+    assert main(argv) == 0
+    capsys.readouterr()
+    data = capture_data()
+    decisions = list(data["decisions"])
+    missing = dict(decisions[0])
+    missing["game_id"] = "nba:nba_stats:game:g2"
+    decisions.append(missing)
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(decisions))
+    args = [
+        "--db", str(tmp_path / "private" / "players.sqlite3"),
+        "audit", "--decisions", str(path), "--source", "fixture-book",
+        "--line", "20.5", "--max-quote-age-minutes",
+    ]
+
+    assert main([*args, "30", "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "latest_decision_at": (TIP - timedelta(minutes=5)).isoformat(),
+        "decisions": 2, "stored_captures": 1, "stored_quotes": 1,
+        "missing_quotes": 1, "matched_quotes": 1,
+    }
+    assert main([*args, "20", "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out)["matched_quotes"] == 0
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "30"])
+    assert failure.value.code == 1
+    assert capsys.readouterr().err == (
+        "Player-prop audit failed. Check the private file and input schema.\n"
+    )

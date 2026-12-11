@@ -17,7 +17,8 @@ from app.player_prop_intervals import (
 from app.paper_execution import PaperExecutionCosts
 from app.player_prop_paper_value import evaluate_paper_player_props
 from app.player_prop_market_benchmark import (
-    PlayerPropQuote, benchmark_player_prop_market, compare_walk_forward_prop_market,
+    PlayerPropQuote, audit_pregame_player_prop_coverage,
+    benchmark_player_prop_market, compare_walk_forward_prop_market,
 )
 from app.player_prop_quote_ingestion import normalize_player_prop_capture
 from app.player_prop_thresholds import (
@@ -519,6 +520,37 @@ def test_prop_market_benchmark_requires_same_player_source_and_fixture_mode():
     assert result.market is result.model is None
     with pytest.raises(ValueError, match="conflicting quotes"):
         benchmark_player_prop_market(report, [quote, replace(quote, over_decimal=1.7)], **options)
+
+
+def test_player_prop_quote_audit_uses_each_original_decision_cutoff():
+    decisions = tuple(decision(game, day(game)) for game in (5, 6, 7))
+    current = prop_quote(5)
+    stale = prop_quote(6, quoted_at=day(6) - timedelta(hours=2))
+    late = prop_quote(7, quoted_at=day(7) - timedelta(minutes=5), available_at=day(7))
+    options = dict(
+        source="fixture-book", line=20, max_quote_age=timedelta(hours=1),
+        include_fixtures=True,
+    )
+
+    audit = audit_pregame_player_prop_coverage(
+        reversed(decisions), [late, stale, current], **options,
+    )
+    assert audit.decision_count == 3
+    assert audit.missing_quote_keys == (
+        (decisions[1].player_id, decisions[1].game_id, "points"),
+        (decisions[2].player_id, decisions[2].game_id, "points"),
+    )
+    match, = audit.matched
+    assert match.decision == decisions[0] and match.quote == current
+
+    with pytest.raises(ValueError, match="one decision per player/game/market"):
+        audit_pregame_player_prop_coverage(
+            decisions + decisions[:1], [current], **options,
+        )
+    with pytest.raises(ValueError, match="conflicting quotes"):
+        audit_pregame_player_prop_coverage(
+            decisions[:1], [current, replace(current, over_decimal=1.7)], **options,
+        )
 
 
 def test_boosted_player_outcomes_score_common_holdout_and_freeze_training_labels(store):
