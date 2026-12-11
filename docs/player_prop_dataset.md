@@ -242,3 +242,18 @@ only at settlement.
 Totals are conditional on matched quotes and the stated costs. Multiple
 players in a game can be correlated. The replay has no execution model
 and does not cover voids, limits or changes in player availability.
+
+### Walk-forward threshold calibration
+
+Use `compare_walk_forward_threshold_calibration` with prespecified
+`ThresholdCalibrationWindow` records. Each window advances the training
+cutoff, refits its classifier and temperature, and scores decisions in
+`[test_cutoff, test_end)`. Test periods are disjoint. A result may enter
+a later training or calibration period only after it becomes available.
+
+The pooled Brier scores and log losses weight each scored player decision
+equally and are accompanied by per-window coverage. Windows with no
+scored test decisions contribute no loss. A window with too little
+training or calibration data raises an error identifying its test start.
+The pooled forecasts can feed the existing market benchmark or paper
+replay using the same prespecified line and settlement mapping.

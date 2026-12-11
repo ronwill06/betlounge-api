@@ -23,6 +23,9 @@ from app.player_prop_thresholds import (
     evaluate_empirical_threshold,
 )
 from app.player_prop_xgboost import compare_boosted_player_intervals, compare_boosted_player_outcomes
+from app.player_prop_threshold_walk_forward import (
+    ThresholdCalibrationWindow, compare_walk_forward_threshold_calibration,
+)
 from app.player_snapshot_store import PlayerSnapshotStore
 from app.prop_forecasting import BaselineForecast
 
@@ -724,3 +727,51 @@ def test_paper_player_props_rejects_duplicate_decisions():
             report, [prop_quote(5)], source="fixture-book",
             max_quote_age=timedelta(hours=1), minimum_expected_units=Decimal(0),
         )
+
+
+def test_walk_forward_threshold_calibration_pools_disjoint_holdouts(store):
+    for i in range(15):
+        append_nba(store, i, day(i), (10, 20, 30)[i % 3], version=i + 1, available=day(i + 0.2))
+    decisions = [decision(i, day(i)) for i in range(15)]
+    windows = (
+        ThresholdCalibrationWindow(day(4), day(8), day(11), day(11)),
+        ThresholdCalibrationWindow(day(7), day(11), day(15), day(16)),
+    )
+    options = dict(line=20, include_fixtures=True, min_samples=1,
+                   min_train=3, min_calibration=3)
+    report = compare_walk_forward_threshold_calibration(
+        store, iter(decisions), windows=iter(windows), **options,
+    )
+    first, second = (fold.comparison for fold in report.folds)
+    assert (first.train_count, second.train_count) == (3, 6)
+    assert (len(first.adjusted.predictions), len(second.adjusted.predictions)) == (3, 4)
+    assert report.adjusted.holdout_decisions == report.adjusted.holdout_labeled == 7
+    assert [p.decision.game_id for p in report.adjusted.predictions] == [
+        f"nba:nba_stats:game:{i}" for i in range(8, 15)
+    ]
+    for name in ("empirical", "boosted", "adjusted"):
+        pooled, a, b = getattr(report, name), getattr(first, name), getattr(second, name)
+        assert pooled.brier == pytest.approx((3 * a.brier + 4 * b.brier) / 7)
+        assert pooled.log_loss == pytest.approx((3 * a.log_loss + 4 * b.log_loss) / 7)
+
+    append_nba(store, 8, day(8), 20, version=16, available=day(15.5))
+    revised = compare_walk_forward_threshold_calibration(
+        store, decisions, windows=(replace(windows[0], labels_as_of=day(16)), windows[1]),
+        **options,
+    )
+    assert revised.folds[1] == report.folds[1]
+    assert revised.folds[0].comparison.temperature == first.temperature
+    assert revised.adjusted.predictions[0] == replace(
+        report.adjusted.predictions[0], actual=20, outcome="equal",
+    )
+
+
+def test_walk_forward_threshold_calibration_rejects_overlap_and_identifies_sparse_window(store):
+    windows = (
+        ThresholdCalibrationWindow(day(1), day(3), day(5), day(6)),
+        ThresholdCalibrationWindow(day(2), day(4), day(7), day(8)),
+    )
+    with pytest.raises(ValueError, match="disjoint"):
+        compare_walk_forward_threshold_calibration(store, (), line=20, windows=windows)
+    with pytest.raises(ValueError, match="window starting 2026-11-04.*insufficient"):
+        compare_walk_forward_threshold_calibration(store, (), line=20, windows=windows[:1])
