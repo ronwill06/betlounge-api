@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, sha256_rows
-from .odds_api_player_props import map_nba_points_snapshot
+from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
@@ -69,11 +69,12 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
     decisions = _decision_rows(data.get("decisions"))
     provenance = data["provenance"]
     bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
-    rows = map_nba_points_snapshot(
+    rows = map_player_prop_snapshot(
         data["snapshot"], snapshot_sha256=data["snapshot_sha256"],
         bookmaker=bookmaker, event_id=_nonempty(data.get("event_id"), "event ID"),
         game_id=_nonempty(data.get("game_id"), "game ID"), players=data["players"],
         decisions=decisions, available_at=instant(provenance.get("available_at")),
+        market_key=_nonempty(data.get("market_key", "player_points"), "market key"),
     )
     manifest = _manifest({
         **provenance, "provider": f"the-odds-api:{bookmaker}",
@@ -200,7 +201,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     importer = sub.add_parser("import", help="Import one validated private capture")
     importer.add_argument("--file", type=Path, required=True)
-    odds_api = sub.add_parser("import-odds-api", help="Import one saved Odds API NBA points snapshot")
+    odds_api = sub.add_parser("import-odds-api", help="Import one saved Odds API player-prop snapshot")
     odds_api.add_argument("--file", type=Path, required=True)
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
