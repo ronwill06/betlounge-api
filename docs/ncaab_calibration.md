@@ -144,3 +144,22 @@ was lost to missing results or model inputs. Later schedule revisions
 and outcomes cannot rewrite this diagnostic. A pregame match alone
 does not verify the source's settlement or prove the quoted price
 was executable.
+
+### Importing authorized quote captures
+
+`app.ncaab_quote_ingestion.normalize_moneyline_capture` accepts
+caller-mapped rows and a `SourceSnapshot` whose dataset is
+`ncaab_moneyline_quotes`. Supply the actual source and terms references
+and a digest of the mapped rows. Each row contains a normalized game
+ID and home and away team IDs, a timezone-aware `quoted_at` timestamp,
+paired `home_decimal` and `away_decimal` prices, and the verified
+settlement value `full_game_including_overtime`.
+
+The manifest supplies the availability time for every row in the
+capture. A timestamp printed next to a price does not prove that a
+later archive was available then. Use the first recorded capture time
+when earlier availability is unsupported. The importer verifies the
+mapping against schedules visible before that availability time, rejects
+post-tip captures and retains the manifest alongside the quote records.
+Pass the quotes to the existing coverage and scoring functions. The
+importer makes no provider requests.
