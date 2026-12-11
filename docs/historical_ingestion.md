@@ -1,0 +1,96 @@
+# Historical player-stat ingestion foundation
+
+This is an offline research boundary, not a live feed, production pipeline, or
+wagering integration. `app/historical_ingestion.py` normalizes payloads that a
+caller is already authorized to use. It does not make network requests.
+
+## Source and terms review
+
+Reviewed 2026-12-11. This is an engineering access decision, not legal advice.
+Terms can change and must be checked again before adding any fetcher.
+
+| Source | Public terms and coverage | Decision for this repository |
+| --- | --- | --- |
+| NBA.com statistics | [NBA Terms of Use](https://www.nba.com/termsofuse), section 9, limits statistics to news/private non-commercial purposes, prohibits use connected with gambling, and restricts comprehensive regularly updated databases without consent. | **No NBA.com fetch integration.** `NbaGameLogAdapter` is payload-only for synthetic fixtures or data covered by a separate authorization. |
+| nflverse core play-by-play and player stats | [nflverse licensing](https://github.com/nflverse#licensing) describes most datasets as CC-BY 4.0 and requires attribution. [The play-by-play license](https://github.com/nflverse/nflverse-pbp/blob/master/LICENSE.md) is CC-BY 4.0. Some separately identified FTN fields use CC-BY-SA 4.0 and are outside this adapter's foundation. | Eligible for a later offline fetcher with attribution and per-release license checks. This change only parses supplied player-stat and play-by-play payloads. |
+| MLB Baseball Savant / Statcast | [MLB Terms of Use](https://www.mlb.com/official-information/terms-of-use) prohibit automated scripts that collect information from or interact with MLB digital properties. | **No Baseball Savant or MLB fetch integration.** `MlbStatcastAdapter` is payload-only for synthetic fixtures or data covered by a separate authorization. |
+
+The adapter source names describe the expected schema; they do not grant data
+rights. Production or commercial use requires an independent source/license
+review and, where applicable, provider credentials and written permission.
+
+## Availability and point-in-time rules
+
+Every payload requires a `SourceSnapshot` manifest with all of the following:
+
+- provider, dataset, immutable version, source URI, terms URI, and SHA-256;
+- `observed_at`, the timestamp at which the collector actually received it;
+- `available_at`, supported by one of the explicit evidence bases below; and
+- an `is_fixture` flag that cannot disagree with the `fixture://` source URI.
+
+`available_at` is never derived from a game date, game start, final score, file
+name, or the time a current historical export claims to describe. Valid bases:
+
+- `provider_published_at`: a timestamp published by the provider, such as a
+  release's `published_at` field;
+- `first_observed_at`: the collector's first receipt time, which must exactly
+  equal `observed_at`; or
+- `fixture_declared`: synthetic test metadata, always paired with
+  `is_fixture=True`.
+
+Downloading old results today does not make them historically available in a
+backtest. Without an archived provider publication timestamp or a timestamped
+collection record, their earliest trustworthy availability is today.
+
+`SnapshotLedger` is an in-memory reference port for the future persistence
+layer. It provides immutable, increasing snapshot versions, idempotent exact
+retries, conflicting-version rejection, and strict `available_at < as_of`
+selection. A durable implementation should preserve these semantics in a new
+append-only store rather than update historical rows in place.
+
+## Normalization and deduplication
+
+- IDs are provider-namespaced (`sport:provider:game|player:provider_id`) so
+  values remain stable without pretending different providers share an ID.
+- Source-record IDs, source and terms URIs, snapshot IDs/versions, content
+  digests, availability evidence, and fixture status travel with each row.
+- Exact repeated source records are idempotent. The same provider record key
+  with different content is rejected rather than silently choosing one.
+- NBA rows with zero minutes and nflverse rows explicitly marked
+  `played=false` are excluded as nonparticipants.
+- nflverse play rows are deduplicated by `(game_id, play_id)` before game/player
+  aggregation.
+- Statcast rows are deduplicated by
+  `(game_pk, at_bat_number, pitch_number)` and only terminal `events` rows are
+  used for plate-appearance outcomes.
+
+These adapters intentionally cover a small set of directly additive prop
+statistics. They do not infer complex scoring such as earned runs, settlement
+rules, or absent fields.
+
+The nflverse player-stat field names follow its
+[published data dictionary](https://nflreadr.nflverse.com/reference/dictionary_player_stats.html).
+The caller must enrich player-stat and play-by-play rows with an aware
+`game_start` from a separately versioned schedule snapshot; a date-only field is
+not silently converted to midnight. The same rule applies to Statcast event
+rows, whose public export does not establish a trustworthy first-availability
+timestamp.
+
+## Fixtures and safe use
+
+Everything under `tests/fixtures/historical_ingestion/` is invented test data,
+not copied provider data, a live forecast, or evidence of profitability. The
+ledger excludes fixtures from point-in-time queries unless a test explicitly
+sets `include_fixtures=True`.
+
+The resulting observations may be passed to the uncalibrated empirical research
+baseline. They must not be automatically routed to the market-edge API, live
+trading, production deployment, or decisions that present the probabilities as
+calibrated.
+
+Run:
+
+```text
+python -m pytest tests/test_historical_ingestion.py
+python -m pytest
+```

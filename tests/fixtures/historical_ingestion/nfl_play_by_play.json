@@ -1,0 +1,83 @@
+{
+  "fixture": true,
+  "snapshot": {
+    "provider": "nflverse",
+    "dataset": "play_by_play",
+    "version": 1,
+    "source_uri": "fixture://nflverse/play-by-play-v1",
+    "terms_uri": "https://github.com/nflverse/nflverse-pbp/blob/master/LICENSE.md",
+    "observed_at": "2025-01-06T23:30:00Z",
+    "available_at": "2025-01-06T23:00:00Z",
+    "availability_basis": "fixture_declared"
+  },
+  "rows": [
+    {
+      "game_id": "2024_18_FIX_A",
+      "play_id": "10",
+      "game_start": "2025-01-06T18:00:00Z",
+      "pass_attempt": 1,
+      "complete_pass": 1,
+      "rush_attempt": 0,
+      "interception": 0,
+      "pass_touchdown": 0,
+      "rush_touchdown": 0,
+      "passer_player_id": "fixture-gsis-qb",
+      "receiver_player_id": "fixture-gsis-wr",
+      "rusher_player_id": null,
+      "passing_yards": 12,
+      "receiving_yards": 12,
+      "rushing_yards": 0
+    },
+    {
+      "game_id": "2024_18_FIX_A",
+      "play_id": "10",
+      "game_start": "2025-01-06T18:00:00Z",
+      "pass_attempt": 1,
+      "complete_pass": 1,
+      "rush_attempt": 0,
+      "interception": 0,
+      "pass_touchdown": 0,
+      "rush_touchdown": 0,
+      "passer_player_id": "fixture-gsis-qb",
+      "receiver_player_id": "fixture-gsis-wr",
+      "rusher_player_id": null,
+      "passing_yards": 12,
+      "receiving_yards": 12,
+      "rushing_yards": 0
+    },
+    {
+      "game_id": "2024_18_FIX_A",
+      "play_id": "20",
+      "game_start": "2025-01-06T18:00:00Z",
+      "pass_attempt": 1,
+      "complete_pass": 0,
+      "rush_attempt": 0,
+      "interception": 1,
+      "pass_touchdown": 0,
+      "rush_touchdown": 0,
+      "passer_player_id": "fixture-gsis-qb",
+      "receiver_player_id": "fixture-gsis-wr",
+      "rusher_player_id": null,
+      "passing_yards": 0,
+      "receiving_yards": 0,
+      "rushing_yards": 0
+    },
+    {
+      "game_id": "2024_18_FIX_A",
+      "play_id": "30",
+      "game_start": "2025-01-06T18:00:00Z",
+      "pass_attempt": 0,
+      "complete_pass": 0,
+      "rush_attempt": 1,
+      "interception": 0,
+      "pass_touchdown": 0,
+      "rush_touchdown": 1,
+      "passer_player_id": null,
+      "receiver_player_id": null,
+      "rusher_player_id": "fixture-gsis-rb",
+      "passing_yards": 0,
+      "receiving_yards": 0,
+      "rushing_yards": 8
+    }
+  ]
+}

@@ -1,0 +1,263 @@
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+
+import pytest
+
+from app.historical_ingestion import (
+    AvailabilityBasis,
+    MlbStatcastAdapter,
+    NbaGameLogAdapter,
+    NflverseAdapter,
+    SnapshotLedger,
+    SourceSnapshot,
+    sha256_rows,
+)
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "historical_ingestion"
+
+
+def load_fixture(name):
+    payload = json.loads((FIXTURES / name).read_text())
+    manifest = payload["snapshot"]
+    rows = payload["rows"]
+    snapshot = SourceSnapshot(
+        provider=manifest["provider"],
+        dataset=manifest["dataset"],
+        version=manifest["version"],
+        source_uri=manifest["source_uri"],
+        terms_uri=manifest["terms_uri"],
+        observed_at=datetime.fromisoformat(
+            manifest["observed_at"].replace("Z", "+00:00")
+        ),
+        available_at=datetime.fromisoformat(
+            manifest["available_at"].replace("Z", "+00:00")
+        ),
+        availability_basis=AvailabilityBasis(manifest["availability_basis"]),
+        content_sha256=sha256_rows(rows),
+        is_fixture=payload["fixture"],
+    )
+    return snapshot, rows
+
+
+def market(rows, name):
+    return [row for row in rows if row.market == name]
+
+
+def test_nba_game_logs_are_normalized_with_stable_provenance():
+    snapshot, source_rows = load_fixture("nba_game_logs.json")
+
+    rows = NbaGameLogAdapter().normalize(snapshot, source_rows)
+
+    assert len(rows) == 8
+    points = market(rows, "points")[0]
+    assert points.value == 27
+    assert points.game_id == "nba:nba_stats:game:fixture-nba-game-1"
+    assert points.player_id == "nba:nba_stats:player:fixture-nba-player-1"
+    assert points.snapshot_id == snapshot.snapshot_id
+    assert points.content_sha256 == snapshot.content_sha256
+    assert points.observed_at == snapshot.observed_at
+    assert points.source_uri.startswith("fixture://")
+    assert points.terms_uri == "https://www.nba.com/termsofuse"
+    assert points.is_fixture is True
+    assert points.observation_id == market(
+        NbaGameLogAdapter().normalize(snapshot, source_rows), "points"
+    )[0].observation_id
+
+
+def test_nba_deduplicates_exact_retries_and_rejects_conflicts():
+    snapshot, rows = load_fixture("nba_game_logs.json")
+    conflict = deepcopy(rows[0])
+    conflict["PTS"] = 28
+
+    with pytest.raises(ValueError, match="conflicting duplicate"):
+        NbaGameLogAdapter().normalize(snapshot, [rows[0], conflict])
+
+
+def test_nba_requires_explicit_aware_game_start():
+    snapshot, rows = load_fixture("nba_game_logs.json")
+    bad = deepcopy(rows[0])
+    bad["GAME_START"] = "2025-01-02T00:30:00"
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        NbaGameLogAdapter().normalize(snapshot, [bad])
+
+
+def test_nflverse_player_stats_exclude_explicit_nonparticipants():
+    snapshot, source_rows = load_fixture("nfl_player_stats.json")
+
+    rows = NflverseAdapter().normalize_player_stats(snapshot, source_rows)
+
+    assert {row.market for row in rows} == {
+        "completions",
+        "passing_attempts",
+        "passing_yards",
+        "passing_touchdowns",
+        "interceptions_thrown",
+        "rushing_attempts",
+        "rushing_yards",
+        "rushing_touchdowns",
+    }
+    assert market(rows, "passing_yards")[0].value == 245
+    assert all("fixture-inactive" not in row.player_id for row in rows)
+
+
+def test_nflverse_play_by_play_is_deduplicated_then_aggregated():
+    snapshot, source_rows = load_fixture("nfl_play_by_play.json")
+
+    rows = NflverseAdapter().normalize_play_by_play(snapshot, source_rows)
+
+    assert market(rows, "passing_attempts")[0].value == 2
+    assert market(rows, "completions")[0].value == 1
+    assert market(rows, "passing_yards")[0].value == 12
+    assert market(rows, "interceptions_thrown")[0].value == 1
+    assert market(rows, "targets")[0].value == 2
+    assert market(rows, "receptions")[0].value == 1
+    assert market(rows, "rushing_attempts")[0].value == 1
+    assert market(rows, "rushing_yards")[0].value == 8
+    assert market(rows, "rushing_touchdowns")[0].value == 1
+
+
+def test_mlb_statcast_uses_only_terminal_plate_appearance_events():
+    snapshot, source_rows = load_fixture("mlb_statcast.json")
+
+    rows = MlbStatcastAdapter().normalize(snapshot, source_rows)
+
+    batter_one = "mlb:mlb_statcast:player:fixture-batter-1"
+    pitcher = "mlb:mlb_statcast:player:fixture-pitcher-1"
+    assert [row.value for row in market(rows, "hits") if row.player_id == batter_one] == [1]
+    assert [
+        row.value for row in market(rows, "total_bases") if row.player_id == batter_one
+    ] == [1]
+    assert [
+        row.value for row in market(rows, "pitcher_strikeouts") if row.player_id == pitcher
+    ] == [1]
+    assert [
+        row.value for row in market(rows, "hits_allowed") if row.player_id == pitcher
+    ] == [1]
+
+
+def test_first_observed_availability_cannot_be_backdated():
+    snapshot, _ = load_fixture("nba_game_logs.json")
+
+    with pytest.raises(ValueError, match="must equal observed_at"):
+        replace(
+            snapshot,
+            source_uri="https://example.test/authorized-payload.json",
+            is_fixture=False,
+            availability_basis=AvailabilityBasis.FIRST_OBSERVED_AT,
+        )
+
+
+def test_available_at_cannot_be_after_collection():
+    snapshot, _ = load_fixture("nba_game_logs.json")
+
+    with pytest.raises(ValueError, match="later than observed_at"):
+        replace(
+            snapshot,
+            available_at=snapshot.observed_at + timedelta(seconds=1),
+        )
+
+
+def test_forecasting_conversion_retains_strict_point_in_time_cutoff():
+    snapshot, source_rows = load_fixture("nba_game_logs.json")
+    points = market(NbaGameLogAdapter().normalize(snapshot, source_rows), "points")[0]
+
+    row = points.as_forecasting_observation()
+
+    assert row.available_at == snapshot.available_at
+    assert row.game_id == points.game_id
+    assert row.player_id == points.player_id
+
+
+def test_ledger_is_append_only_and_idempotent_for_exact_retry():
+    snapshot, source_rows = load_fixture("nba_game_logs.json")
+    rows = NbaGameLogAdapter().normalize(snapshot, source_rows)
+    ledger = SnapshotLedger()
+
+    assert ledger.append(snapshot, rows) is True
+    assert ledger.append(snapshot, rows) is False
+    assert len(ledger.entries) == 1
+
+    changed = deepcopy(source_rows)
+    changed[0]["PTS"] = 28
+    changed.pop(1)
+    conflicting_snapshot = replace(
+        snapshot,
+        content_sha256=sha256_rows(changed),
+    )
+    conflicting_rows = NbaGameLogAdapter().normalize(conflicting_snapshot, changed)
+    with pytest.raises(ValueError, match="versions are immutable"):
+        ledger.append(conflicting_snapshot, conflicting_rows)
+
+
+def test_ledger_rejects_observation_provenance_mismatch():
+    snapshot, source_rows = load_fixture("nba_game_logs.json")
+    rows = NbaGameLogAdapter().normalize(snapshot, source_rows)
+    tampered = replace(rows[0], source_uri="fixture://nba/different-source")
+
+    with pytest.raises(ValueError, match="snapshot provenance"):
+        SnapshotLedger().append(snapshot, [tampered])
+
+
+def test_ledger_selects_latest_strictly_available_revision():
+    snapshot_one, source_rows_one = load_fixture("nba_game_logs.json")
+    rows_one = NbaGameLogAdapter().normalize(snapshot_one, source_rows_one)
+    source_rows_two = [deepcopy(source_rows_one[0])]
+    source_rows_two[0]["PTS"] = 29
+    snapshot_two = replace(
+        snapshot_one,
+        version=2,
+        source_uri="fixture://nba/player-game-logs-v2",
+        available_at=datetime(2025, 1, 2, 6, tzinfo=timezone.utc),
+        observed_at=datetime(2025, 1, 2, 7, tzinfo=timezone.utc),
+        content_sha256=sha256_rows(source_rows_two),
+    )
+    rows_two = NbaGameLogAdapter().normalize(snapshot_two, source_rows_two)
+    ledger = SnapshotLedger()
+    ledger.append(snapshot_one, rows_one)
+    ledger.append(snapshot_two, rows_two)
+
+    before_revision = ledger.point_in_time(
+        as_of=snapshot_two.available_at,
+        provider="nba_stats",
+        dataset="player_game_logs",
+        include_fixtures=True,
+    )
+    after_revision = ledger.point_in_time(
+        as_of=snapshot_two.available_at + timedelta(seconds=1),
+        provider="nba_stats",
+        dataset="player_game_logs",
+        include_fixtures=True,
+    )
+
+    assert market(before_revision, "points")[0].value == 27
+    assert market(after_revision, "points")[0].value == 29
+
+
+def test_fixtures_are_excluded_from_default_point_in_time_queries():
+    snapshot, source_rows = load_fixture("nfl_player_stats.json")
+    rows = NflverseAdapter().normalize_player_stats(snapshot, source_rows)
+    ledger = SnapshotLedger()
+    ledger.append(snapshot, rows)
+
+    selected = ledger.point_in_time(
+        as_of=datetime(2025, 1, 7, tzinfo=timezone.utc),
+        provider="nflverse",
+        dataset="player_stats",
+    )
+
+    assert selected == []
+
+
+def test_snapshot_rejects_fixture_label_mismatch():
+    snapshot, _ = load_fixture("mlb_statcast.json")
+
+    with pytest.raises(ValueError, match="fixture source_uri"):
+        replace(
+            snapshot,
+            source_uri="https://example.test/statcast.csv",
+        )

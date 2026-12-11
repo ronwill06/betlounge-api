@@ -21,10 +21,13 @@ automatically routed to the production market-edge endpoint.
 
 ## Next milestones
 
-1. Implement versioned provider adapters and persistent, append-only snapshots
-   (NBA game logs/minutes; NFL play-by-play, snaps and targets; MLB Statcast,
-   lineups and batters faced). Confirm terms, availability and coverage before
-   integration; do not fabricate missing observations.
+1. Port the [historical ingestion foundation](historical_ingestion.md) to a
+   durable append-only store. Its payload-only adapters cover NBA game logs,
+   nflverse player stats/play-by-play, and MLB Statcast event rows with stable
+   namespaced IDs, immutable snapshot versions, provenance, deduplication, and
+   explicit point-in-time availability evidence. NBA.com and MLB fetching stays
+   disabled under the reviewed public terms; do not fabricate missing
+   observations or historical availability.
 2. Build pregame features with source timestamps and chronological splits.
    NBA: minutes, pace and usage; NFL: volume and game script; MLB: plate
    appearances/batters faced and matchup-adjusted rates.
