@@ -1,12 +1,13 @@
 """Offline chronological NCAAB matchup dataset and logistic research model."""
 from dataclasses import dataclass
 from datetime import datetime
-from math import isfinite, log
+from math import isfinite
 from typing import Iterable
 
 from .ncaab_features import BoxSnapshot, FEATURE_VERSION, build_features
 from .ncaab_forecasting import EloConfig, forecast, visible_results
 from .ncaab_ingestion import Snapshot, materialize
+from .probability_metrics import Metrics, metrics
 
 
 def _aware(value):
@@ -142,26 +143,6 @@ def chronological_split(rows: Iterable[TrainingRow], *, train_cutoff: datetime,
         else:
             test.append(row)
     return ChronologicalSplit(tuple(train), tuple(test), excluded)
-
-
-@dataclass(frozen=True)
-class Metrics:
-    count: int
-    brier: float
-    log_loss: float
-    accuracy: float
-
-
-def metrics(probabilities, labels) -> Metrics:
-    p, y = tuple(probabilities), tuple(labels)
-    if (not y or len(p) != len(y) or any(v not in (0, 1) for v in y)
-            or any(not isfinite(v) or not 0 <= v <= 1 for v in p)):
-        raise ValueError("invalid evaluation data")
-    n = len(y)
-    eps = 1e-15
-    return Metrics(n, sum((a-b)**2 for a,b in zip(p,y))/n,
-                   -sum(log(max(eps, a if b else 1-a)) for a,b in zip(p,y))/n,
-                   sum(int(a >= .5) == b for a,b in zip(p,y))/n)
 
 
 @dataclass(frozen=True)
