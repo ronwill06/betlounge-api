@@ -115,3 +115,16 @@ The pooled per-unit return divides total net units by the number of
 hypothetical units across windows. A window with more selections therefore
 has more influence than a window with fewer. This shows how concentrated
 results are across time and does not model bankroll sizing or settlement order.
+
+Use `app.ncaab_paper_uncertainty.bootstrap_paper_returns` on a fixed paper
+report to estimate exploratory 95% intervals for realized net units per
+staked unit and the gap between realized and model-expected net units.
+Each seeded draw resamples entire test windows, preserving the pairing
+between realized and expected results. It pools by staked units within
+the draw. Inactive windows remain eligible for resampling. Draws with no
+selections are counted and excluded from the intervals.
+
+At least five windows with selections are required. These are descriptive
+intervals for the prespecified policy and existing fits. Shared teams,
+seasons and overlapping training histories can correlate windows, so the
+intervals may understate uncertainty. They do not estimate future returns.

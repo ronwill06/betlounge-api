@@ -31,6 +31,12 @@ class CalibrationUncertaintyReport:
     xgboost: CalibrationScoreUncertainty
 
 
+def percentile_95(samples):
+    """Return inclusive 2.5th and 97.5th sample percentiles."""
+    percentiles = quantiles(samples, n=200, method="inclusive")
+    return percentiles[4], percentiles[194]
+
+
 def _summarize(
     evaluations: tuple[ModelCalibration, ...], *, resamples: int, seed: int,
 ) -> CalibrationScoreUncertainty:
@@ -54,8 +60,7 @@ def _summarize(
     estimates = weighted_differences(indices)
 
     def interval(estimate, samples):
-        percentiles = quantiles(samples, n=200, method="inclusive")
-        return CalibrationScoreInterval(estimate, percentiles[4], percentiles[194])
+        return CalibrationScoreInterval(estimate, *percentile_95(samples))
 
     brier_draws, log_loss_draws = zip(*draws)
     return CalibrationScoreUncertainty(
