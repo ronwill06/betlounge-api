@@ -2,9 +2,9 @@
 
 from dataclasses import dataclass
 from random import Random
-from statistics import quantiles
 
 from .ncaab_calibration import ModelCalibration, WalkForwardCalibrationReport
+from .probability_metrics import percentile_95
 
 
 @dataclass(frozen=True)
@@ -29,12 +29,6 @@ class CalibrationUncertaintyReport:
     elo: CalibrationScoreUncertainty
     logistic: CalibrationScoreUncertainty
     xgboost: CalibrationScoreUncertainty
-
-
-def percentile_95(samples):
-    """Return inclusive 2.5th and 97.5th sample percentiles."""
-    percentiles = quantiles(samples, n=200, method="inclusive")
-    return percentiles[4], percentiles[194]
 
 
 def _summarize(

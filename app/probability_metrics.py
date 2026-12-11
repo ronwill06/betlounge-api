@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import isfinite, log
+from statistics import quantiles
 
 
 @dataclass(frozen=True)
@@ -22,3 +23,9 @@ def metrics(probabilities, labels) -> Metrics:
     return Metrics(n, sum((a-b)**2 for a,b in zip(p,y))/n,
                    -sum(log(max(eps, a if b else 1-a)) for a,b in zip(p,y))/n,
                    sum(int(a >= .5) == b for a,b in zip(p,y))/n)
+
+
+def percentile_95(samples):
+    """Return inclusive 2.5th and 97.5th sample percentiles."""
+    percentiles = quantiles(samples, n=200, method="inclusive")
+    return percentiles[4], percentiles[194]

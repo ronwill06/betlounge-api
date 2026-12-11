@@ -235,8 +235,11 @@ def audit_readiness(
     line: float | None, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
     score_market: bool = False, compare_empirical: bool = False,
     empirical_lookback: int = 30, empirical_min_samples: int = 10,
+    paired_uncertainty: bool = False,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
+    if paired_uncertainty and not compare_empirical:
+        raise ValueError("paired uncertainty requires an empirical comparison")
     decisions, lines = _audit_inputs(path, line)
     cutoff = max(decision.as_of for decision in decisions)
     store = PlayerSnapshotStore(db)
@@ -271,10 +274,14 @@ def audit_readiness(
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
     if compare_empirical:
-        result["empirical_comparison"] = asdict(compare_ready_player_prop_empirical(
+        comparison = asdict(compare_ready_player_prop_empirical(
             store, readiness, include_fixtures=include_fixtures,
             lookback=empirical_lookback, min_samples=empirical_min_samples,
+            with_uncertainty=paired_uncertainty,
         ))
+        if not paired_uncertainty:
+            del comparison["uncertainty"]
+        result["empirical_comparison"] = comparison
     return result
 
 
@@ -332,6 +339,10 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--empirical-lookback", type=int, default=30)
     readiness.add_argument("--empirical-min-samples", type=int, default=10)
+    readiness.add_argument(
+        "--paired-uncertainty", action="store_true",
+        help="With --compare-empirical, bootstrap score differences by game",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
@@ -368,6 +379,7 @@ def main(argv=None) -> int:
                 compare_empirical=args.compare_empirical,
                 empirical_lookback=args.empirical_lookback,
                 empirical_min_samples=args.empirical_min_samples,
+                paired_uncertainty=args.paired_uncertainty,
             )
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,

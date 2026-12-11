@@ -549,3 +549,12 @@ insufficient history, and all-push history separately and returns null metrics
 for both forecasts if no rows qualify. The empirical probabilities are
 uncalibrated. This comparison measures forecast accuracy on the audited
 sample and excludes wagering returns.
+
+With `--compare-empirical`, add `--paired-uncertainty` for exploratory 95%
+intervals on empirical-minus-market Brier and log loss. Negative differences
+favor the empirical baseline. The report resamples whole games with replacement,
+retains every paired row in each sampled game, and weights rows equally within
+each draw. It reports the number of distinct scored games and returns null
+intervals below five games. The 2,000 draws use a fixed seed. Forecasts are
+held fixed, and dependencies across games, including repeated players, can
+make these intervals too narrow.
