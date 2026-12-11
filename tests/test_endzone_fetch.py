@@ -1,0 +1,113 @@
+from datetime import datetime
+from io import BytesIO
+import json
+from urllib.error import HTTPError
+
+import pytest
+
+from app import endzone_fetch
+from app.historical_ingestion import sha256_rows
+
+
+GAME = "2025_01_KC_LAC"
+BOOK = "example-book"
+KEY = "test-key-only"
+
+
+def arguments(output):
+    return ["--game-id", GAME, "--bookmaker", BOOK, "--output", str(output)]
+
+
+def payload():
+    return {"data": {"snapshot_type": "closing", "games": 1, "props": [{
+        "game_id": GAME, "bookmaker": BOOK, "market": "player_pass_yds",
+        "gsis_id": "00-0000001", "line": 245.5, "over_odds": -110, "under_odds": -110,
+    }]}}
+
+
+def test_download_writes_original_response_privately(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ENDZONEAPI_API_KEY", KEY)
+    data = payload()
+    raw = json.dumps(data, indent=2).encode() + b"\n"
+    calls = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            calls.append(request)
+            assert timeout == 30
+            assert request.full_url == endzone_fetch.ENDPOINT
+            assert request.method == "POST"
+            assert request.get_header("X-api-key") == KEY
+            assert json.loads(request.data) == {
+                "game_id": GAME, "bookmaker": BOOK, "market": "player_pass_yds",
+                "snapshot_type": "closing",
+            }
+            return BytesIO(raw)
+
+    def opener(handler):
+        assert handler.redirect_request(None, None, 302, "", {}, "https://example.invalid") is None
+        return Opener()
+
+    monkeypatch.setattr(endzone_fetch, "build_opener", opener)
+    output = tmp_path / "response.json"
+    assert endzone_fetch.main(arguments(output)) == 0
+    stderr_stdout = capsys.readouterr()
+    result = json.loads(stderr_stdout.out)
+    assert result["rows"] == 1 and result["snapshot_sha256"] == sha256_rows([data])
+    assert datetime.fromisoformat(result["observed_at"]).utcoffset().total_seconds() == 0
+    assert KEY not in stderr_stdout.out
+    assert output.read_bytes() == raw
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert len(calls) == 1
+    assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.parametrize("problem", ["missing-key", "file-exists", "no-directory"])
+def test_invalid_local_inputs_make_no_api_request(tmp_path, monkeypatch, capsys, problem):
+    monkeypatch.setenv("ENDZONEAPI_API_KEY", KEY)
+    output = tmp_path / "response.json"
+    if problem == "missing-key":
+        monkeypatch.delenv("ENDZONEAPI_API_KEY")
+    elif problem == "file-exists":
+        output.write_bytes(b"keep")
+    else:
+        output = tmp_path / "absent" / output.name
+
+    def fail(*args):
+        pytest.fail("made a request with invalid local inputs")
+
+    monkeypatch.setattr(endzone_fetch, "build_opener", fail)
+    with pytest.raises(SystemExit) as exc:
+        endzone_fetch.main(arguments(output))
+    assert exc.value.code == 1
+    assert KEY not in capsys.readouterr().err
+    if problem == "file-exists":
+        assert output.read_bytes() == b"keep"
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("problem", ["rejected-key", "wrong-book", "non-json"])
+def test_provider_failures_do_not_publish_output(tmp_path, monkeypatch, capsys, problem):
+    monkeypatch.setenv("ENDZONEAPI_API_KEY", KEY)
+    data = payload()
+    data["data"]["props"][0]["bookmaker"] = "wrong-book"
+
+    class Opener:
+        def open(self, request, *, timeout):
+            if problem == "rejected-key":
+                raise HTTPError(request.full_url, 401, KEY, {}, None)
+            if problem == "non-json":
+                return BytesIO(KEY.encode())
+            return BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr(endzone_fetch, "build_opener", lambda handler: Opener())
+    output = tmp_path / "response.json"
+    with pytest.raises(SystemExit) as exc:
+        endzone_fetch.main(arguments(output))
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert KEY not in error
+    expected = "HTTP 401" if problem == "rejected-key" else "download failed"
+    assert expected in error
+    assert not output.exists()
