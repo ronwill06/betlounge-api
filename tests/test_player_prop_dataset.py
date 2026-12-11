@@ -9,6 +9,7 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
+from app.player_prop_intervals import evaluate_rolling_intervals
 from app.player_snapshot_store import PlayerSnapshotStore
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -231,3 +232,53 @@ def test_training_zero_opportunity_affects_volume_but_not_efficiency(store):
     prediction, = report.predictions
     assert prediction.projected_opportunity == 10
     assert prediction.projected_efficiency == 2
+
+
+def intervals(store, decisions, *, coverage=0.5):
+    return evaluate_rolling_intervals(
+        store, decisions, train_cutoff=day(3), labels_as_of=day(9),
+        nominal_coverage=coverage, include_fixtures=True,
+    )
+
+
+def test_interval_radius_and_coverage_use_disjoint_periods(store):
+    for version, (game, points) in enumerate([(0, 10), (1, 30), (2, 20), (5, 50), (6, 25)], 1):
+        append_nba(store, game, day(game), points, version=version, available=day(game + 0.2))
+    decisions = [decision(i, day(i)) for i in (0, 1, 2, 5, 6, 8)]
+    initial = intervals(store, decisions)
+    assert initial.residual_count == 2
+    assert initial.radius == 20
+    assert (initial.holdout_decisions, initial.holdout_labeled) == (3, 2)
+    assert initial.observed_coverage == 0.5
+    a, b = initial.intervals
+    assert (a.center, a.lower, a.upper, a.covered) == (20, 0, 40, False)
+    assert (b.center, b.lower, b.upper, b.covered) == (27.5, 7.5, 47.5, True)
+
+    # Corrections after both prediction times cannot affect the radius or bounds.
+    append_nba(store, 1, day(1), 90, version=6, available=day(7))
+    append_nba(store, 5, day(5), 40, version=7, available=day(7.5))
+    revised = intervals(store, decisions)
+    assert revised.radius == initial.radius
+    assert revised.intervals == (replace(a, actual=40), b)
+    assert revised.observed_coverage == 1.0
+
+
+def test_interval_abstains_when_holdout_has_no_history(store):
+    append_nba(store, 0, day(0), 10, version=1, available=day(0.2))
+    append_nba(store, 1, day(1), 20, version=2, available=day(1.2))
+    append_nba(store, 5, day(5), 16, version=3, available=day(6), player="2")
+    new_player = replace(decision(5, day(5)), player_id="nba:nba_stats:player:2")
+    report = intervals(store, [decision(1, day(1)), new_player])
+    assert report.holdout_decisions == report.holdout_labeled == 1
+    assert report.intervals == ()
+    assert report.observed_coverage is None
+
+
+def test_interval_rejects_insufficient_residuals_and_invalid_coverage(store):
+    append_nba(store, 0, day(0), 10, version=1, available=day(0.2))
+    append_nba(store, 1, day(1), 20, version=2, available=day(1.2))
+    decisions = [decision(1, day(1))]
+    with pytest.raises(ValueError, match="insufficient historical residuals"):
+        intervals(store, decisions, coverage=0.8)
+    with pytest.raises(ValueError, match="nominal coverage"):
+        intervals(store, decisions, coverage=float("nan"))
