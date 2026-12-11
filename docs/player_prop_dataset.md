@@ -322,6 +322,39 @@ Keep the original authorized payload, mapping work and evidence privately.
 The importer verifies internal consistency and timing. It cannot establish
 source rights, identity mapping, timestamp authenticity or settlement rules.
 
+### Importing a saved Odds API NBA points snapshot
+
+Use one saved [historical event odds response](https://the-odds-api.com/liveapi/guides/v4/#get-historical-event-odds)
+requested with `markets=player_points`, `oddsFormat=decimal` and ISO timestamps.
+Keep it in a private JSON envelope with these fields:
+
+- `snapshot` contains the original response, and `snapshot_sha256` contains
+  `sha256_rows([snapshot])`. Declare `odds_format` as `decimal`.
+- `bookmaker` selects one exact provider bookmaker key. `event_id` and
+  `game_id` map the provider's event ID to BetLounge's game ID. `players`
+  maps the selected exact provider outcome descriptions to BetLounge player
+  IDs. Supply the matching NBA points `decisions` with independent
+  pregame schedule evidence.
+- `provenance` supplies `version`, `source_uri`, `terms_uri`, `observed_at`,
+  `available_at`, `availability_basis` and `is_fixture` for the manifest.
+  Use a unique version per bookmaker source and keep credentials out of
+  both source references and the envelope. Set `settlement_rules_uri` to
+  the verified two-way settlement rules with equality push.
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  import-odds-api --file ~/.betlounge-private/odds-api-nba-points.json
+```
+
+The importer generates the source `the-odds-api:<bookmaker>`. It pairs the
+two sides by exact player and line within one market update, requires
+that update to be no later than the snapshot, and requires evidenced
+availability at or after the snapshot and before game start. Use an earlier
+availability than first observation only when independently substantiated.
+The audit still requires availability strictly before each decision.
+Store the original response and evidence privately for reproducibility.
+
 ### Offline quote coverage audit
 
 Before fitting or comparing a model, audit one explicit array of the original
