@@ -13,8 +13,13 @@ from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
 from app.player_prop_intervals import (
     PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
 )
-from app.player_prop_thresholds import compare_empirical_shrinkage, evaluate_empirical_threshold
+from app.player_prop_market_benchmark import PlayerPropQuote, benchmark_player_prop_market
+from app.player_prop_thresholds import (
+    ThresholdEvaluation, ThresholdPrediction, compare_empirical_shrinkage,
+    evaluate_empirical_threshold,
+)
 from app.player_snapshot_store import PlayerSnapshotStore
+from app.prop_forecasting import BaselineForecast
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
 
@@ -447,3 +452,58 @@ def test_mlb_game_total_opportunities_pair_with_frozen_outcomes(store):
     assert test.features.efficiency_per_opportunity == pytest.approx(4 / 7)
     assert test.opportunity.value == 4
     assert test.efficiency_label == pytest.approx(1 / 4)
+
+
+def prop_quote(game, **changes):
+    d = decision(game, day(game))
+    quote = PlayerPropQuote(
+        d.game_id, d.player_id, d.market, 20, "fixture-book",
+        d.as_of - timedelta(minutes=20), d.as_of - timedelta(minutes=10),
+        1.5, 3.0, True,
+    )
+    return replace(quote, **changes)
+
+
+def test_prop_market_benchmark_matches_exact_visible_line_and_scores_nonpush_results():
+    ordinary = BaselineForecast(10, 20, 0.2, 0.3, 0.5)
+    all_push = BaselineForecast(10, 20, 0.0, 0.0, 1.0)
+    values = [(5, "equal", 20, ordinary), (6, "over", 27, all_push),
+              (7, "under", 17, ordinary), (8, "over", 24, ordinary),
+              (9, "under", 16, ordinary)]
+    report = ThresholdEvaluation(
+        20, 5, 5, tuple(ThresholdPrediction(decision(i, day(i)), forecast, actual, result)
+                        for i, result, actual, forecast in values),
+        None, None,
+    )
+    current = prop_quote(7)
+    result = benchmark_player_prop_market(
+        report,
+        [prop_quote(5), prop_quote(6), current,
+         prop_quote(7, quoted_at=day(7) - timedelta(minutes=40), over_decimal=2.0),
+         prop_quote(7, quoted_at=day(7) - timedelta(minutes=5), available_at=day(7)),
+         prop_quote(8, available_at=day(8)), prop_quote(9, line=20.5)],
+        source="fixture-book", max_quote_age=timedelta(hours=1),
+    )
+    assert result.forecast_count == 5
+    assert result.matched_quotes == (prop_quote(5), prop_quote(6), current)
+    assert result.push_count == result.no_decisive_probability_count == 1
+    assert result.market.count == result.model.count == 1
+    assert result.model.brier == pytest.approx(0.4 ** 2)
+    assert result.market.brier == pytest.approx((2 / 3) ** 2)
+
+
+def test_prop_market_benchmark_requires_same_player_source_and_fixture_mode():
+    d = decision(5, day(5))
+    prediction = ThresholdPrediction(d, BaselineForecast(2, 20, 0.5, 0.5, 0), 25, "over")
+    report = ThresholdEvaluation(20, 1, 1, (prediction,), None, None)
+    quote = prop_quote(5)
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1))
+    result = benchmark_player_prop_market(
+        report, [replace(quote, is_fixture=False), replace(quote, player_id="other"),
+                 replace(quote, source="other-book"), replace(quote, market="assists")],
+        **options,
+    )
+    assert result.matched_quotes == ()
+    assert result.market is result.model is None
+    with pytest.raises(ValueError, match="conflicting quotes"):
+        benchmark_player_prop_market(report, [quote, replace(quote, over_decimal=1.7)], **options)

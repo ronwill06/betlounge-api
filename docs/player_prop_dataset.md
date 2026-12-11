@@ -149,3 +149,19 @@ samples. The report lists prior probabilities in over, under and equality
 order and compares both variants' Brier score and log loss. Probability
 shrinkage is a research baseline whose calibration needs independent
 validation.
+
+### Paired market comparison
+
+Use `app.player_prop_market_benchmark.benchmark_player_prop_market` with a
+threshold evaluation and caller-supplied paired over/under decimal prices.
+Choose one source and maximum quote age before evaluation. Quotes must match
+the normalized game, player, statistic and exact line. Use paired prices
+from the same market snapshot with independently verified settlement rules.
+Only use this benchmark for markets where equality pushes.
+
+The benchmark selects the newest pair strictly available before the original
+decision. It normalizes inverse prices and compares the result with model
+probabilities conditional on an over or under result. Actual pushes and
+forecasts that assign zero probability to both over and under are counted
+separately and excluded from both sets of scores. The two scores use exactly
+the same eligible results. Absent or stale quotes reduce coverage.
