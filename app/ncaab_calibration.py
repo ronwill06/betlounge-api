@@ -219,3 +219,109 @@ def compare_calibrated_models(
         calibrated(baseline.logistic_probabilities),
         calibrated(baseline.xgboost_probabilities),
     )
+
+
+@dataclass(frozen=True)
+class CalibrationWindow:
+    calibration_cutoff: datetime
+    test_cutoff: datetime
+    test_end: datetime
+    labels_as_of: datetime
+
+    def __post_init__(self):
+        for cutoff in (self.calibration_cutoff, self.test_cutoff,
+                       self.test_end, self.labels_as_of):
+            _aware(cutoff)
+        if not self.calibration_cutoff < self.test_cutoff < self.test_end <= self.labels_as_of:
+            raise ValueError("cutoffs must satisfy calibration < test < test end <= labels")
+
+
+@dataclass(frozen=True)
+class CalibrationFold:
+    window: CalibrationWindow
+    fit_decisions: int
+    calibration_decisions: int
+    test_decisions: int
+    report: CalibrationReport
+
+
+@dataclass(frozen=True)
+class CalibrationMetrics:
+    uncalibrated: Metrics
+    calibrated: Metrics
+
+
+@dataclass(frozen=True)
+class WalkForwardCalibrationReport:
+    folds: tuple[CalibrationFold, ...]
+    elo: CalibrationMetrics
+    logistic: CalibrationMetrics
+    xgboost: CalibrationMetrics
+
+
+def _pool_metrics(parts: Iterable[Metrics]) -> Metrics:
+    parts = tuple(parts)
+    count = sum(part.count for part in parts)
+    return Metrics(
+        count,
+        sum(part.brier * part.count for part in parts) / count,
+        sum(part.log_loss * part.count for part in parts) / count,
+        sum(part.accuracy * part.count for part in parts) / count,
+    )
+
+
+def evaluate_walk_forward_calibration(
+    snapshots: Iterable[Snapshot], boxes: Iterable[BoxSnapshot],
+    decisions: Iterable[Decision], *, windows: Iterable[CalibrationWindow],
+    lookback: int = 10, config: EloConfig = EloConfig(),
+    include_fixtures: bool = False, min_fit: int = 20, min_calibration: int = 20,
+) -> WalkForwardCalibrationReport:
+    """Refit on each expanding history and score disjoint test periods."""
+    windows = tuple(windows)
+    if not windows:
+        raise ValueError("at least one calibration window is required")
+    for earlier, later in zip(windows, windows[1:]):
+        if (earlier.test_end > later.test_cutoff or
+                earlier.calibration_cutoff >= later.calibration_cutoff):
+            raise ValueError("windows must advance with disjoint test periods")
+
+    snapshots, boxes, decisions = tuple(snapshots), tuple(boxes), tuple(decisions)
+    if len({decision.game_id for decision in decisions}) != len(decisions):
+        raise ValueError("one decision per game")
+
+    folds = []
+    for window in windows:
+        fold_decisions = tuple(d for d in decisions if d.as_of < window.test_end)
+        fit, calibration, test = build_calibration_datasets(
+            snapshots, boxes, fold_decisions,
+            calibration_cutoff=window.calibration_cutoff,
+            test_cutoff=window.test_cutoff, labels_as_of=window.labels_as_of,
+            lookback=lookback, config=config, include_fixtures=include_fixtures,
+        )
+        try:
+            report = compare_calibrated_models(
+                fit.rows + calibration.rows + test.rows,
+                calibration_cutoff=window.calibration_cutoff,
+                test_cutoff=window.test_cutoff, include_fixtures=include_fixtures,
+                min_fit=min_fit, min_calibration=min_calibration,
+            )
+        except ValueError as exc:
+            raise ValueError(f"fold starting {window.test_cutoff.isoformat()}: {exc}") from exc
+
+        fit_decisions = sum(d.as_of < window.calibration_cutoff for d in fold_decisions)
+        test_decisions = sum(d.as_of >= window.test_cutoff for d in fold_decisions)
+        calibration_decisions = len(fold_decisions) - fit_decisions - test_decisions
+        folds.append(CalibrationFold(
+            window, fit_decisions, calibration_decisions, test_decisions, report,
+        ))
+
+    def pooled(model: str) -> CalibrationMetrics:
+        evaluations = [getattr(fold.report, model) for fold in folds]
+        return CalibrationMetrics(
+            _pool_metrics(evaluation.uncalibrated for evaluation in evaluations),
+            _pool_metrics(evaluation.calibrated for evaluation in evaluations),
+        )
+
+    return WalkForwardCalibrationReport(
+        tuple(folds), pooled("elo"), pooled("logistic"), pooled("xgboost"),
+    )
