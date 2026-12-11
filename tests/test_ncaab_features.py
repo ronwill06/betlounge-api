@@ -1,0 +1,120 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.ncaab_forecasting import FinalResult, Game
+from app.ncaab_features import BoxSnapshot, TeamBox, build_features
+
+BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
+HOME = TeamBox(25, 60, 8, 20, 12, 16, 10, 24, 12)
+AWAY = TeamBox(22, 58, 6, 19, 10, 14, 8, 22, 14)
+
+
+def game(day, home="A", away="B", season=2027, fixture=True, neutral=False):
+    start = BASE + timedelta(days=day)
+    return Game(f"g{day}", season, home, away, start,
+                start - timedelta(days=1), neutral, fixture)
+
+
+def final(g, home=70, away=60, hours=3):
+    return FinalResult(g, home, away, g.start + timedelta(hours=hours),
+                       "fixture://results", "synthetic timestamp")
+
+
+def box(r, h=HOME, a=AWAY, hours=4):
+    return BoxSnapshot(r, h, a, r.game.start + timedelta(hours=hours),
+                       "fixture://box", "synthetic timestamp")
+
+
+def features(history, boxes, target, **kw):
+    return build_features(history, boxes, target, as_of=target.start,
+                          include_fixtures=True, **kw)
+
+
+def test_four_factors_and_efficiency():
+    r = final(game(1))
+    f = features([r], [box(r)], game(3))
+    possession = (HOME.estimated_possessions + AWAY.estimated_possessions) / 2
+    assert f.home.games == f.home.box_games == 1
+    assert f.home.win_rate == 1
+    assert f.away.mean_margin == -10
+    assert f.home.rest_days_since_tipoff == 2
+    assert f.home.estimated_possessions_per_game == pytest.approx(possession)
+    assert f.home.offensive_rating == pytest.approx(7000 / possession)
+    assert f.home.defensive_rating == pytest.approx(6000 / possession)
+    assert f.home.efg_pct == pytest.approx(29 / 60)
+    assert f.home.turnover_pct == pytest.approx(12 / possession)
+    assert f.home.offensive_rebound_pct == pytest.approx(10 / 32)
+    assert f.home.free_throw_attempt_rate == pytest.approx(16 / 60)
+    assert f.home.opponent_efg_pct == f.away.efg_pct
+    assert f.numeric()["diff_offensive_rating"] == pytest.approx(1000 / possession)
+    assert f.numeric()["home_court"] == 1
+
+
+def test_missing_box_and_cold_start_are_explicit():
+    r = final(game(1))
+    f = features([r], [], game(3, away="C", neutral=True))
+    assert f.home.games == 1 and f.home.box_games == 0
+    assert f.away.games == 0 and f.away.win_rate is None
+    assert f.home.offensive_rating is None
+    assert f.numeric()["diff_win_rate"] is None
+    assert f.numeric()["home_court"] == 0
+
+
+def test_future_and_exact_cutoff_data_excluded():
+    r = final(game(1))
+    target = game(2)
+    late = box(r, hours=24)
+    future = final(game(3))
+    f = features([r, future], [late, box(future)], target)
+    assert f.home.games == 1 and f.home.box_games == 0
+    assert f.home.mean_margin == 10
+
+
+def test_correction_invalidates_nonmatching_box():
+    g = game(1)
+    r = final(g)
+    revised = final(g, home=69, hours=5)
+    f = features([r, revised], [box(r)], game(3))
+    assert f.home.mean_margin == 9
+    assert f.home.box_games == 0
+
+
+def test_lookback_and_season_isolation():
+    old = final(game(0, season=2026))
+    r1, r2 = final(game(1)), final(game(2), home=60, away=70)
+    f = features([r2, old, r1], [], game(3), lookback=1)
+    assert f.home.games == 1 and f.home.win_rate == 0
+    assert f.home.rest_days_since_tipoff == 1
+
+
+def test_opponent_strength_is_pregame_not_end_of_window():
+    r1 = final(game(1, home="B", away="C"))
+    r2 = final(game(2))
+    f = features([r1, r2], [], game(3))
+    # B beat C before facing A, so B was above the starting Elo of 1500.
+    assert f.home.mean_pregame_opponent_elo > 1500
+    assert f.home.games == 1
+
+
+def test_duplicate_and_conflicting_box_revisions():
+    r = final(game(1))
+    b = box(r)
+    assert features([r], [b, b], game(3)).home.box_games == 1
+    other = replace(b, home=replace(HOME, orb=11))
+    with pytest.raises(ValueError, match="conflicting box"):
+        features([r], [b, other], game(3))
+
+
+def test_invalid_box_and_fixture_isolation():
+    with pytest.raises(ValueError):
+        replace(HOME, three_pm=26)
+    r = final(game(1))
+    with pytest.raises(ValueError, match="reconcile"):
+        box(r, h=replace(HOME, ftm=11))
+    with pytest.raises(ValueError, match="availability"):
+        box(r, hours=2)
+    actual = final(game(0, fixture=False))
+    f = features([r, actual], [box(r), box(actual)], game(3))
+    assert f.home.games == 1 and f.home.box_games == 1
