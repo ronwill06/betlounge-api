@@ -146,3 +146,32 @@ when their values first appeared. Rerun coverage at the proposed split
 dates before fitting anything. Keep intermediate asset versions if doing
 ongoing research. The adapter makes no requests and does not establish the
 availability of schedules, player decisions, or market quotes.
+
+### Offline NFL release import
+
+Save the exact GitHub release API response and its referenced weekly CSV
+asset privately. Create a reviewed schedule JSON file with a nonempty
+`source_uri`, timezone-aware `reviewed_at`, and a `games` array containing
+`game_id` and timezone-aware `game_start`. Then run:
+
+```sh
+python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
+  import-nflverse-weekly \
+  --release-metadata ~/.betlounge-private/stats-player-release.json \
+  --asset ~/.betlounge-private/stats_player_week_2026.csv \
+  --asset-id GITHUB_ASSET_ID \
+  --schedules ~/.betlounge-private/nfl-game-starts.json \
+  --observed-at 2026-12-11T10:03:05Z --version 1
+```
+
+The command performs no network calls. It checks the GitHub asset metadata,
+size and digest, normalizes only the explicitly listed games, and appends one
+immutable version to the private player ledger. Its JSON result reports the
+asset and schedule-file digests, availability time, observations, excluded
+missing player IDs and whether a new version was inserted. It prints no rows,
+credentials or local paths. An exact retry is reported as already stored.
+
+The schedule file's source and review time are operator evidence. Its digest
+lets an evaluation record the exact file used, while the player ledger does
+not independently prove that schedule source. Keep the source file alongside
+the database. Use `--fixtures` only for synthetic tests.

@@ -1,0 +1,102 @@
+"""Import verified player-stat release files into the private research ledger."""
+
+import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from .nflverse_release import normalize_nflverse_weekly_release
+from .player_snapshot_store import PlayerSnapshotStore
+
+
+DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
+
+
+def instant(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("include a valid ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError("include an explicit UTC offset")
+    return parsed.astimezone(timezone.utc)
+
+
+def schedule_evidence(path: Path, *, observed_at: datetime) -> tuple[dict[str, datetime], str]:
+    """Load a reviewed game-start mapping and return its content digest."""
+    payload = path.read_bytes()
+    data = json.loads(payload)
+    if (not isinstance(data, dict) or not isinstance(data.get("source_uri"), str)
+            or not data["source_uri"].strip() or not isinstance(data.get("games"), list)
+            or not data["games"]):
+        raise ValueError("schedule evidence requires a source and nonempty games array")
+    reviewed_at = instant(data.get("reviewed_at"))
+    if reviewed_at > observed_at:
+        raise ValueError("schedule review cannot follow the import observation")
+    games: dict[str, datetime] = {}
+    for row in data["games"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("game_id"), str)
+                or not row["game_id"].strip() or not isinstance(row.get("game_start"), str)):
+            raise ValueError("each schedule row requires a game ID and game start")
+        game_id = row["game_id"].strip()
+        start = instant(row["game_start"])
+        if game_id in games:
+            raise ValueError("schedule evidence contains a duplicate game ID")
+        games[game_id] = start
+    return games, sha256(payload).hexdigest()
+
+
+def import_nflverse(
+    *, db: Path, release_metadata: Path, asset: Path, asset_id: int,
+    schedules: Path, observed_at: datetime, version: int, fixtures: bool = False,
+) -> dict:
+    release = json.loads(release_metadata.read_text(encoding="utf-8"))
+    starts, schedule_sha256 = schedule_evidence(schedules, observed_at=observed_at)
+    batch = normalize_nflverse_weekly_release(
+        asset.read_bytes(), release=release, asset_id=asset_id,
+        game_starts=starts, observed_at=observed_at, version=version,
+        is_fixture=fixtures,
+    )
+    inserted = PlayerSnapshotStore(db).append(batch.manifest, batch.observations)
+    return {
+        "inserted": inserted,
+        "games": len(starts),
+        "observations": len(batch.observations),
+        "missing_player_id_rows": batch.missing_player_id_rows,
+        "available_at": batch.manifest.available_at.isoformat(),
+        "asset_sha256": batch.asset_sha256,
+        "schedule_sha256": schedule_sha256,
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    nflverse = subparsers.add_parser("import-nflverse-weekly")
+    nflverse.add_argument("--release-metadata", type=Path, required=True)
+    nflverse.add_argument("--asset", type=Path, required=True)
+    nflverse.add_argument("--asset-id", type=int, required=True)
+    nflverse.add_argument("--schedules", type=Path, required=True)
+    nflverse.add_argument("--observed-at", type=instant, required=True)
+    nflverse.add_argument("--version", type=int, required=True)
+    nflverse.add_argument("--fixtures", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.asset_id <= 0 or args.version <= 0:
+            raise ValueError("asset ID and version must be positive")
+        result = import_nflverse(
+            db=args.db, release_metadata=args.release_metadata, asset=args.asset,
+            asset_id=args.asset_id, schedules=args.schedules,
+            observed_at=args.observed_at, version=args.version, fixtures=args.fixtures,
+        )
+        print(json.dumps(result, sort_keys=True))
+    except (OSError, ValueError, KeyError, TypeError, OverflowError,
+            json.JSONDecodeError, argparse.ArgumentTypeError):
+        parser.exit(1, "Player-data import failed. Check the private files and input schema.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
