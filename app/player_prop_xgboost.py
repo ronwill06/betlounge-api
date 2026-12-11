@@ -7,6 +7,7 @@ from typing import Iterable
 
 from .player_prop_dataset import PlayerDecision, build_chronological_datasets
 from .player_prop_features import FEATURE_VERSION
+from .player_prop_intervals import PlayerInterval, residual_radius
 from .player_snapshot_store import PlayerSnapshotStore
 
 MODEL_VERSION = "player_prop_xgboost_v1"
@@ -38,9 +39,6 @@ def compare_boosted_player_outcomes(
     lookback: int = 20, recent: int = 5, min_train: int = 30,
 ) -> BoostedPlayerReport:
     """Fit on frozen training rows and score identical labeled holdout rows."""
-    import numpy as np
-    from xgboost import XGBRegressor
-
     if type(min_train) is not int or min_train < 2:
         raise ValueError("minimum boosted training count must be at least two")
     datasets = build_chronological_datasets(
@@ -49,8 +47,23 @@ def compare_boosted_player_outcomes(
     )
     train = tuple(r for r in datasets.train.rows if r.features.outcome_mean is not None)
     holdout = tuple(r for r in datasets.test.rows if r.features.outcome_mean is not None)
+    predictions = _fit_and_predict(train, holdout, min_train=min_train)
+
+    return BoostedPlayerReport(
+        len(train), datasets.test.decisions, len(datasets.test.rows), predictions,
+        mean(abs(p.actual - p.rolling) for p in predictions) if predictions else None,
+        mean(abs(p.actual - p.boosted) for p in predictions) if predictions else None,
+    )
+
+
+def _fit_and_predict(train, holdout, *, min_train):
+    import numpy as np
+    from xgboost import XGBRegressor
+
     if len(train) < min_train:
         raise ValueError("insufficient labeled training rows with player history")
+    if not holdout:
+        return ()
 
     def matrix(rows):
         return np.asarray([
@@ -58,20 +71,75 @@ def compare_boosted_player_outcomes(
             for r in rows
         ], dtype=np.float64)
 
-    predictions = ()
-    if holdout:
-        model = XGBRegressor(
-            objective="reg:squarederror", n_estimators=100, max_depth=3,
-            learning_rate=0.05, min_child_weight=2, reg_lambda=1,
-            tree_method="hist", random_state=42, n_jobs=1,
-        )
-        model.fit(matrix(train), np.asarray([r.outcome.value for r in train]))
-        predictions = tuple(BoostedPlayerPrediction(
-            row.decision, row.outcome.value, row.features.outcome_mean, float(estimate),
-        ) for row, estimate in zip(holdout, model.predict(matrix(holdout)), strict=True))
+    model = XGBRegressor(
+        objective="reg:squarederror", n_estimators=100, max_depth=3,
+        learning_rate=0.05, min_child_weight=2, reg_lambda=1,
+        tree_method="hist", random_state=42, n_jobs=1,
+    )
+    model.fit(matrix(train), np.asarray([r.outcome.value for r in train]))
+    return tuple(BoostedPlayerPrediction(
+        row.decision, row.outcome.value, row.features.outcome_mean, float(estimate),
+    ) for row, estimate in zip(holdout, model.predict(matrix(holdout)), strict=True))
 
-    return BoostedPlayerReport(
-        len(train), datasets.test.decisions, len(datasets.test.rows), predictions,
-        mean(abs(p.actual - p.rolling) for p in predictions) if predictions else None,
-        mean(abs(p.actual - p.boosted) for p in predictions) if predictions else None,
+
+@dataclass(frozen=True)
+class PlayerIntervalScores:
+    radius: float
+    intervals: tuple[PlayerInterval, ...]
+    observed_coverage: float | None
+
+
+@dataclass(frozen=True)
+class BoostedPlayerIntervalComparison:
+    train_count: int
+    calibration_count: int
+    holdout_decisions: int
+    holdout_labeled: int
+    nominal_coverage: float
+    rolling: PlayerIntervalScores
+    boosted: PlayerIntervalScores
+
+
+def compare_boosted_player_intervals(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    train_cutoff: datetime, test_cutoff: datetime, labels_as_of: datetime,
+    nominal_coverage: float = 0.8, include_fixtures: bool = False,
+    lookback: int = 20, recent: int = 5, min_train: int = 30,
+) -> BoostedPlayerIntervalComparison:
+    """Fit first, estimate residual radii in a later period, then test both."""
+    if type(min_train) is not int or min_train < 2:
+        raise ValueError("minimum boosted training count must be at least two")
+    decisions = tuple(decisions)
+    options = dict(include_fixtures=include_fixtures, lookback=lookback, recent=recent)
+    final = build_chronological_datasets(
+        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **options,
+    ).test
+    earlier = build_chronological_datasets(
+        store, (d for d in decisions if d.as_of < test_cutoff),
+        train_cutoff=train_cutoff, labels_as_of=test_cutoff, **options,
+    )
+    train = tuple(r for r in earlier.train.rows if r.features.outcome_mean is not None)
+    calibration = tuple(r for r in earlier.test.rows if r.features.outcome_mean is not None)
+    holdout = tuple(r for r in final.rows if r.features.outcome_mean is not None)
+    forecasts = _fit_and_predict(train, calibration + holdout, min_train=min_train)
+    n = len(calibration)
+
+    def intervals(field: str) -> PlayerIntervalScores:
+        radius = residual_radius(
+            (abs(p.actual - getattr(p, field)) for p in forecasts[:n]), nominal_coverage,
+        )
+        rows = []
+        for p in forecasts[n:]:
+            center = getattr(p, field)
+            rows.append(PlayerInterval(
+                p.decision.player_id, p.decision.game_id, p.decision.as_of,
+                p.actual, center, center - radius, center + radius,
+            ))
+        return PlayerIntervalScores(
+            radius, tuple(rows), mean(p.covered for p in rows) if rows else None,
+        )
+
+    return BoostedPlayerIntervalComparison(
+        len(train), n, final.decisions, len(final.rows), nominal_coverage,
+        intervals("rolling"), intervals("boosted"),
     )

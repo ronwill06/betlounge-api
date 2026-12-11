@@ -36,6 +36,17 @@ class PlayerIntervalReport:
     observed_coverage: float | None
 
 
+def residual_radius(residuals: Iterable[float], nominal_coverage: float) -> float:
+    """Return the finite-sample order statistic for absolute residuals."""
+    if type(nominal_coverage) not in (float, int) or not 0 < nominal_coverage < 1:
+        raise ValueError("nominal coverage must be strictly between zero and one")
+    ordered = sorted(residuals)
+    rank = ceil((len(ordered) + 1) * nominal_coverage)
+    if rank > len(ordered):
+        raise ValueError("insufficient historical residuals for requested coverage")
+    return ordered[rank - 1]
+
+
 def evaluate_rolling_intervals(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
     train_cutoff: datetime, labels_as_of: datetime, nominal_coverage: float = 0.8,
@@ -47,21 +58,16 @@ def evaluate_rolling_intervals(
     information available before its decision and a label visible before the
     split. Temporal dependence can prevent the nominal coverage from holding.
     """
-    if type(nominal_coverage) not in (float, int) or not 0 < nominal_coverage < 1:
-        raise ValueError("nominal coverage must be strictly between zero and one")
     datasets = build_chronological_datasets(
         store, decisions, train_cutoff=train_cutoff, labels_as_of=labels_as_of,
         include_fixtures=include_fixtures, lookback=lookback, recent=1,
     )
-    residuals = sorted(
+    residuals = [
         abs(row.outcome.value - row.features.outcome_mean)
         for row in datasets.train.rows if row.features.outcome_mean is not None
-    )
+    ]
     count = len(residuals)
-    rank = ceil((count + 1) * nominal_coverage)
-    if rank > count:
-        raise ValueError("insufficient historical residuals for requested coverage")
-    radius = residuals[rank - 1]
+    radius = residual_radius(residuals, nominal_coverage)
 
     intervals = []
     for row in datasets.test.rows:

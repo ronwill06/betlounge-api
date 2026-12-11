@@ -180,3 +180,13 @@ The configuration uses a fixed seed and one CPU worker. No parameters are
 selected using the holdout. The output is an unrestricted point estimate.
 Conditional distributions, threshold probabilities and real-data model
 validation remain separate work.
+
+Use `compare_boosted_player_intervals` to fit XGBoost on the earliest
+period, estimate separate absolute-residual radii for the rolling and
+boosted models during a later calibration period, then compare interval
+coverage on the same final games. The calibration label view is frozen
+before the test cutoff. The final outcomes cannot update either model
+or radius. Both models use the existing finite-sample residual rank.
+Sparse calibration periods raise an error instead of producing an
+unsupported interval. Width is twice the reported radius. Serial
+dependence and changes in player roles can reduce coverage.
