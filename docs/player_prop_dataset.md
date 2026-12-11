@@ -165,3 +165,18 @@ probabilities conditional on an over or under result. Actual pushes and
 forecasts that assign zero probability to both over and under are counted
 separately and excluded from both sets of scores. The two scores use exactly
 the same eligible results. Absent or stale quotes reduce coverage.
+
+### Gradient-boosted point baseline
+
+Call `app.player_prop_xgboost.compare_boosted_player_outcomes` from the
+offline research environment. The fixed XGBoost regressor takes versioned
+pregame numeric features and fits outcome labels visible before the
+training cutoff. Missing inputs go to the model as missing values. The
+comparison requires rolling outcome history in each scored game so both
+models share the same holdout. It reports common-game MAE, training count,
+holdout coverage and model and feature versions.
+
+The configuration uses a fixed seed and one CPU worker. No parameters are
+selected using the holdout. The output is an unrestricted point estimate.
+Conditional distributions, threshold probabilities and real-data model
+validation remain separate work.
