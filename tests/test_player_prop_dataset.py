@@ -13,7 +13,7 @@ from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
 from app.player_prop_intervals import (
     PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
 )
-from app.player_prop_thresholds import evaluate_empirical_threshold
+from app.player_prop_thresholds import compare_empirical_shrinkage, evaluate_empirical_threshold
 from app.player_snapshot_store import PlayerSnapshotStore
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -378,3 +378,41 @@ def test_threshold_backtest_keeps_zero_probability_events_and_abstains(store):
     assert empty.holdout_labeled == 1
     assert empty.predictions == ()
     assert empty.brier is empty.log_loss is None
+
+
+def test_probability_shrinkage_uses_only_visible_prior_labels(store):
+    observations = [(0, 10, 0.2), (1, 30, 1.2), (3, 15, 3.2), (2, 40, 4.5), (5, 40, 5.2)]
+    for version, (game, points, available) in enumerate(observations, 1):
+        append_nba(store, game, day(game), points, version=version, available=day(available))
+    decisions = [decision(i, day(i)) for i in (1, 2, 3, 5, 6)]
+    options = dict(
+        line=20, prior_start=day(2), test_cutoff=day(4), labels_as_of=day(9),
+        include_fixtures=True, min_samples=1, min_prior=1,
+    )
+    result = compare_empirical_shrinkage(store, decisions, **options)
+    assert result.prior_count == 1
+    assert result.prior_probabilities == (0, 1, 0)
+    raw, = result.empirical.predictions
+    shrunk, = result.shrunk.predictions
+    assert result.empirical.holdout_decisions == result.shrunk.holdout_decisions == 2
+    assert raw.decision == shrunk.decision and raw.actual == shrunk.actual == 40
+    assert raw.forecast.sample_size == shrunk.forecast.sample_size == 4
+    assert raw.forecast.probability_over == 0.5
+    assert shrunk.forecast.probability_over == pytest.approx(2 / 9)
+    assert shrunk.forecast.probability_under == pytest.approx(7 / 9)
+    assert shrunk.forecast.probability_equal == 0
+    assert result.shrunk.log_loss == pytest.approx(-log(2 / 9))
+
+    append_nba(store, 3, day(3), 35, version=6, available=day(7))
+    append_nba(store, 5, day(5), 10, version=7, available=day(8))
+    revised = compare_empirical_shrinkage(store, decisions, **options)
+    assert revised.prior_probabilities == result.prior_probabilities
+    assert revised.shrunk.predictions == (replace(shrunk, actual=10, outcome="under"),)
+
+
+def test_probability_shrinkage_requires_a_usable_prior(store):
+    with pytest.raises(ValueError, match="insufficient eligible prior outcomes"):
+        compare_empirical_shrinkage(
+            store, (), line=20, prior_start=day(1), test_cutoff=day(3), labels_as_of=day(9),
+            include_fixtures=True,
+        )
