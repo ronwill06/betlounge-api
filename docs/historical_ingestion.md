@@ -116,3 +116,33 @@ outcomes within one source stream.
 Use a verified final box score for official attribution, especially when
 the batter or pitcher changes mid-appearance. The adapter makes no source
 requests and derives no denominators from Statcast pitch rows.
+
+## Timestamped nflverse weekly release assets
+
+Use `app.nflverse_release.normalize_nflverse_weekly_release` with the original
+CSV bytes and the GitHub API response for the public
+[nflverse `stats_player` release](https://api.github.com/repos/nflverse/nflverse-data/releases/tags/stats_player).
+Select the ID of the exact `stats_player_week_YYYY.csv` asset. Keep the verified
+release metadata and file together privately. Also supply:
+
+- `game_starts`, the required games by nflverse game ID with their independently
+  verified timezone-aware kickoff times.
+- `observed_at`, when the asset and its metadata were actually retrieved.
+- `version`, the next immutable version for this stream in the private ledger.
+
+The importer checks the asset's recorded size and SHA-256 against the CSV.
+It uses the later of the public release time and the asset's update time
+for the exact version's earliest admissible availability. The original
+digest stays on the result and the existing snapshot manifest stores the
+digest of the mapped rows. Rows without a player ID are counted and
+excluded. Every requested game needs at least one identified player.
+Import the result with
+`store.append(batch.manifest, batch.observations)`. Attribute the data
+to nflverse under its published CC BY 4.0 license.
+
+A release tag can outlive multiple replacements of an asset. A current
+CSV supplies no evidence of what its deleted predecessors contained or
+when their values first appeared. Rerun coverage at the proposed split
+dates before fitting anything. Keep intermediate asset versions if doing
+ongoing research. The adapter makes no requests and does not establish the
+availability of schedules, player decisions, or market quotes.
