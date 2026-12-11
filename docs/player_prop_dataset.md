@@ -538,3 +538,14 @@ score, log loss, accuracy and the counts of matched, scored and push rows.
 Pushes are excluded from probability scoring. The score is null when no
 decisive outcomes are available. The command uses only the saved data and
 leaves the default coverage report and cohort rules unchanged.
+
+Add `--compare-empirical` to compare the market with the player's empirical
+history on the **same** decisive decisions. Each forecast uses the exact
+matched line and the last 30 distinct games visible strictly before its
+decision, with a minimum of 10 games. Prespecify any overrides with
+`--empirical-lookback` and `--empirical-min-samples`. The empirical over rate
+is conditional on a non-push result. The report counts target pushes,
+insufficient history, and all-push history separately and returns null metrics
+for both forecasts if no rows qualify. The empirical probabilities are
+uncalibrated. This comparison measures forecast accuracy on the audited
+sample and excludes wagering returns.
