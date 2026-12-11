@@ -9,6 +9,8 @@ from urllib.error import HTTPError, URLError
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot
 from .ncaab_quote_ingestion import normalize_moneyline_capture
 from .ncaab_ingestion import fetch_games, materialize
+from .ncaab_logistic import Decision
+from .ncaab_market_benchmark import audit_pregame_moneyline_coverage
 from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
 from .api_quota import QuotaCache, QuotaUnavailable, RequestInProgress
 
@@ -65,6 +67,39 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
     }
 
 
+def audit_moneylines(
+    path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
+    include_fixtures: bool,
+) -> dict:
+    """Report coverage on an explicit, unfiltered set of historical decisions."""
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("coverage audit requires a nonempty decisions array")
+    decisions = []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("game_id"), str)
+                or not row["game_id"].strip() or not isinstance(row.get("as_of"), str)):
+            raise ValueError("each decision requires a game ID and ISO-8601 timestamp")
+        decisions.append(Decision(row["game_id"], instant(row["as_of"])))
+    cutoff = max(d.as_of for d in decisions)
+    schedules = store.before(as_of=cutoff, include_fixtures=include_fixtures)
+    captures = store.moneyline_captures_before(
+        source=source, as_of=cutoff, include_fixtures=include_fixtures,
+    )
+    coverage = audit_pregame_moneyline_coverage(
+        schedules, decisions, (quote for capture in captures for quote in capture.quotes),
+        source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
+    )
+    return {
+        "latest_decision_at": cutoff.isoformat(),
+        "decisions": coverage.decision_count,
+        "unavailable_schedules": len(coverage.unavailable_schedule_ids),
+        "eligible_schedules": coverage.eligible_schedule_count,
+        "missing_quotes": len(coverage.missing_quote_ids),
+        "matched_quotes": len(coverage.matched),
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_ROOT / "ncaab.sqlite3")
@@ -79,6 +114,11 @@ def main(argv=None) -> int:
     capture.add_argument("--reserve", type=int, default=0)
     moneylines = sub.add_parser("import-moneylines", help="Import validated prices from a local JSON file")
     moneylines.add_argument("--file", type=Path, required=True)
+    audit = sub.add_parser("audit-moneylines", help="Audit stored quote coverage for original decisions")
+    audit.add_argument("--decisions", type=Path, required=True)
+    audit.add_argument("--source", required=True)
+    audit.add_argument("--max-quote-age-minutes", type=int, required=True)
+    audit.add_argument("--fixtures", action="store_true")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -114,6 +154,12 @@ def main(argv=None) -> int:
                               "observed_at": response.observed_at.isoformat()}))
         elif args.command == "import-moneylines":
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
+        elif args.command == "audit-moneylines":
+            print(json.dumps(audit_moneylines(
+                args.decisions, SnapshotStore(args.db), source=args.source,
+                max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
+                include_fixtures=args.fixtures,
+            )))
         else:
             store = SnapshotStore(args.db)
             cutoff = args.as_of or datetime.now(timezone.utc)
@@ -127,9 +173,9 @@ def main(argv=None) -> int:
         parser.exit(1, str(exc) + "\n")
     except HTTPError as exc:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
-    except (URLError, OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError):
+    except (URLError, OSError, ValueError, KeyError, TypeError, OverflowError, argparse.ArgumentTypeError):
         # Avoid logging response bodies, credentials, or local manifest contents.
-        parser.exit(1, "Capture, import or replay failed. Check the private store, manifest and input schema.\n")
+        parser.exit(1, "NCAAB operation failed. Check the private store, arguments and input schema.\n")
     return 0
 
 
