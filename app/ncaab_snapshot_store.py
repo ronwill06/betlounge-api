@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
+from .historical_ingestion import AvailabilityBasis, SourceSnapshot
 from .ncaab_ingestion import Snapshot
+from .ncaab_market_benchmark import MoneylineQuote
+from .ncaab_quote_ingestion import DATASET, IngestedMoneylineSnapshot
 
 
 def _stamp(t: datetime) -> str:
@@ -28,6 +31,35 @@ def _decode(payload: str) -> Snapshot:
     for key in ("start", "observed_at"):
         row[key] = datetime.fromisoformat(row[key])
     return Snapshot(**row)
+
+
+def _encode_moneyline_capture(capture: IngestedMoneylineSnapshot) -> str:
+    manifest = asdict(capture.manifest)
+    manifest["observed_at"] = _stamp(capture.manifest.observed_at)
+    manifest["available_at"] = _stamp(capture.manifest.available_at)
+    manifest["availability_basis"] = capture.manifest.availability_basis.value
+    quotes = []
+    for quote in capture.quotes:
+        row = asdict(quote)
+        row["quoted_at"] = _stamp(quote.quoted_at)
+        row["available_at"] = _stamp(quote.available_at)
+        quotes.append(row)
+    return json.dumps({"manifest": manifest, "quotes": quotes}, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+
+
+def _decode_moneyline_capture(payload: str) -> IngestedMoneylineSnapshot:
+    batch = json.loads(payload)
+    manifest = batch["manifest"]
+    manifest["observed_at"] = datetime.fromisoformat(manifest["observed_at"])
+    manifest["available_at"] = datetime.fromisoformat(manifest["available_at"])
+    manifest["availability_basis"] = AvailabilityBasis(manifest["availability_basis"])
+    quotes = []
+    for row in batch["quotes"]:
+        row["quoted_at"] = datetime.fromisoformat(row["quoted_at"])
+        row["available_at"] = datetime.fromisoformat(row["available_at"])
+        quotes.append(MoneylineQuote(**row))
+    return IngestedMoneylineSnapshot(SourceSnapshot(**manifest), tuple(quotes))
 
 
 class SnapshotStore:
@@ -58,6 +90,18 @@ class SnapshotStore:
                 db.execute(f"""CREATE TRIGGER IF NOT EXISTS snapshots_no_{action.lower()}
                     BEFORE {action} ON snapshots BEGIN
                     SELECT RAISE(ABORT, 'snapshots are append-only'); END""")
+
+            db.execute("""CREATE TABLE IF NOT EXISTS moneyline_captures (
+                source TEXT NOT NULL, fixture INTEGER NOT NULL,
+                version INTEGER NOT NULL, available_at TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY (source, fixture, version)
+            )""")
+            db.execute("""CREATE INDEX IF NOT EXISTS moneyline_captures_cutoff
+                ON moneyline_captures(source, fixture, available_at)""")
+            for action in ("UPDATE", "DELETE"):
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS moneyline_captures_no_{action.lower()}
+                    BEFORE {action} ON moneyline_captures BEGIN
+                    SELECT RAISE(ABORT, 'moneyline captures are append-only'); END""")
 
     def _connect(self):
         # Closing explicitly also avoids retaining file locks.
@@ -100,3 +144,44 @@ class SnapshotStore:
                 (int(include_fixtures), _stamp(as_of)),
             ).fetchall()
         return tuple(_decode(row[0]) for row in rows)
+
+    def append_moneyline_capture(self, capture: IngestedMoneylineSnapshot) -> bool:
+        """Persist a validated capture atomically. An identical retry adds nothing."""
+        manifest = capture.manifest
+        if manifest.dataset != DATASET or any(
+            (q.source, q.is_fixture, q.available_at) !=
+            (manifest.provider, manifest.is_fixture, manifest.available_at)
+            for q in capture.quotes
+        ):
+            raise ValueError("moneyline capture does not match its manifest")
+        key = (manifest.provider, int(manifest.is_fixture), manifest.version)
+        payload = _encode_moneyline_capture(capture)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute(
+                "SELECT payload FROM moneyline_captures WHERE source=? AND fixture=? AND version=?",
+                key,
+            ).fetchone()
+            if old is not None:
+                if old[0] != payload:
+                    raise ValueError("moneyline capture versions are immutable")
+                return False
+            db.execute(
+                "INSERT INTO moneyline_captures VALUES (?, ?, ?, ?, ?)",
+                (*key, _stamp(manifest.available_at), payload),
+            )
+        return True
+
+    def moneyline_captures_before(
+        self, *, source: str, as_of: datetime, include_fixtures: bool = False,
+    ) -> tuple[IngestedMoneylineSnapshot, ...]:
+        """Return complete captures from one source strictly before the cutoff."""
+        if not isinstance(source, str) or not source.strip() or type(include_fixtures) is not bool:
+            raise ValueError("moneyline source and fixture mode required")
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT payload FROM moneyline_captures WHERE "
+                "source=? AND fixture=? AND available_at<? ORDER BY available_at, version",
+                (source, int(include_fixtures), _stamp(as_of)),
+            ).fetchall()
+        return tuple(_decode_moneyline_capture(row[0]) for row in rows)
