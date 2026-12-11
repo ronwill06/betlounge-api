@@ -106,3 +106,12 @@ timestamp rules. The reported totals assume the quoted payout was available
 for one unit. They omit execution limits, taxes, and void or cancellation
 rules. Real-data evaluation and independent validation are required before
 interpreting them as evidence of an edge.
+
+The paper report includes coverage and returns for each chronological test
+window. For each window, it retains the original cutoffs, holdout and
+quote-match counts, hypothetical selections, net returns and costs.
+Windows without a selection remain visible and have no per-unit return.
+The pooled per-unit return divides total net units by the number of
+hypothetical units across windows. A window with more selections therefore
+has more influence than a window with fewer. This shows how concentrated
+results are across time and does not model bankroll sizing or settlement order.
