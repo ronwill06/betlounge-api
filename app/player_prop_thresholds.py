@@ -14,9 +14,18 @@ from .prop_forecasting import BaselineForecast, Observation, empirical_forecast
 
 
 @dataclass(frozen=True)
+class BoostedThresholdForecast:
+    probability_over: float
+    probability_under: float
+    probability_equal: float
+    method: str = "player_prop_xgboost_threshold_v1"
+    calibrated: bool = False
+
+
+@dataclass(frozen=True)
 class ThresholdPrediction:
     decision: PlayerDecision
-    forecast: BaselineForecast
+    forecast: BaselineForecast | BoostedThresholdForecast
     actual: float
     outcome: str
 
@@ -56,8 +65,11 @@ def _predict(store, rows, *, line, include_fixtures, lookback, min_samples):
                 continue
 
             actual = row.outcome.value
-            outcome = "over" if actual > line else "under" if actual < line else "equal"
-            yield ThresholdPrediction(d, forecast, actual, outcome)
+            yield ThresholdPrediction(d, forecast, actual, _outcome(actual, line))
+
+
+def _outcome(actual: float, line: float) -> str:
+    return "over" if actual > line else "under" if actual < line else "equal"
 
 
 OUTCOMES = ("over", "under", "equal")
@@ -161,4 +173,67 @@ def compare_empirical_shrinkage(
     return ThresholdShrinkageComparison(
         count, (over, under, equal), raw,
         _evaluate(line, datasets.test, map(regularize, raw.predictions)),
+    )
+
+
+@dataclass(frozen=True)
+class BoostedThresholdComparison:
+    train_count: int
+    training_outcomes: tuple[str, ...]
+    empirical: ThresholdEvaluation
+    boosted: ThresholdEvaluation
+
+
+def compare_boosted_threshold_probabilities(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    line: float, test_cutoff: datetime, labels_as_of: datetime,
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+    min_train: int = 30,
+) -> BoostedThresholdComparison:
+    """Fit one fixed-line classifier and score it on the empirical cohort."""
+    import numpy as np
+    from xgboost import XGBClassifier
+
+    _validate_options(line, lookback, min_samples)
+    if type(min_train) is not int or min_train < 2:
+        raise ValueError("minimum boosted training count must be at least two")
+    datasets = build_chronological_datasets(
+        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of,
+        include_fixtures=include_fixtures, lookback=lookback, recent=min(5, lookback),
+    )
+    train = tuple(r for r in datasets.train.rows if r.features.outcome_games >= min_samples)
+    labels = tuple(_outcome(r.outcome.value, line) for r in train)
+    outcomes = tuple(side for side in OUTCOMES if side in labels)
+    if len(train) < min_train or len(outcomes) < 2:
+        raise ValueError("insufficient labeled history or threshold classes")
+
+    raw = _evaluate(line, datasets.test, _predict(
+        store, datasets.test.rows, line=line, include_fixtures=include_fixtures,
+        lookback=lookback, min_samples=min_samples,
+    ))
+    predictions = []
+    if raw.predictions:
+        def matrix(rows):
+            return np.asarray([
+                [np.nan if value is None else value for value in r.features.numeric().values()]
+                for r in rows
+            ], dtype=np.float64)
+
+        model = XGBClassifier(
+            n_estimators=100, max_depth=3, learning_rate=0.05,
+            min_child_weight=2, reg_lambda=1, tree_method="hist",
+            random_state=42, n_jobs=1,
+        )
+        model.fit(matrix(train), np.asarray([outcomes.index(label) for label in labels]))
+        by_decision = {row.decision.key: row for row in datasets.test.rows}
+        test = (by_decision[p.decision.key] for p in raw.predictions)
+        for prediction, values in zip(raw.predictions, model.predict_proba(matrix(test)), strict=True):
+            probabilities = dict(zip(outcomes, values, strict=True))
+            forecast = BoostedThresholdForecast(
+                *(float(probabilities.get(side, 0)) for side in OUTCOMES),
+            )
+            predictions.append(replace(prediction, forecast=forecast))
+
+    return BoostedThresholdComparison(
+        len(train), outcomes, raw, _evaluate(line, datasets.test, predictions),
     )

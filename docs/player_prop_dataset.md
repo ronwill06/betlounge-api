@@ -178,8 +178,8 @@ holdout coverage and model and feature versions.
 
 The configuration uses a fixed seed and one CPU worker. No parameters are
 selected using the holdout. The output is an unrestricted point estimate.
-Conditional distributions, threshold probabilities and real-data model
-validation remain separate work.
+Threshold probabilities use the separate classifier below. Real-data model
+validation remains open.
 
 Use `compare_boosted_player_intervals` to fit XGBoost on the earliest
 period, estimate separate absolute-residual radii for the rolling and
@@ -190,3 +190,20 @@ or radius. Both models use the existing finite-sample residual rank.
 Sparse calibration periods raise an error instead of producing an
 unsupported interval. Width is twice the reported radius. Serial
 dependence and changes in player roles can reduce coverage.
+
+### Boosted threshold probabilities
+
+Use `compare_boosted_threshold_probabilities` for a fixed XGBoost
+classifier at one prespecified line. It trains on eligible labels frozen
+before the test cutoff and uses versioned pregame numeric features.
+It compares multiclass Brier score and log loss against the empirical
+baseline on exactly the same held-out decisions. At least two outcome
+classes must occur in training. Absent training classes receive zero
+probability. A whole-number line with no training pushes therefore
+deserves particular scrutiny.
+
+The classifier uses fixed settings and yields research probabilities
+without a calibration step. Its evaluation can be passed to the paired
+market benchmark when the actual quote uses the same line and settlement
+rules. Validate it on real point-in-time data before interpreting any
+difference in scores.
