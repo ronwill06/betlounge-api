@@ -13,6 +13,7 @@ from .player_prop_market_benchmark import (
     audit_pregame_player_prop_coverage,
 )
 from .player_snapshot_store import PlayerSnapshotStore
+from .probability_metrics import Metrics, metrics
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,35 @@ class PlayerPropBacktestReadiness:
     quote_coverage: PregamePlayerPropCoverage
     market_ready: tuple[PlayerDecision, ...]
     efficiency_ready: tuple[PlayerDecision, ...]
+
+
+@dataclass(frozen=True)
+class ReadyPlayerPropMarketScore:
+    matched_count: int
+    push_count: int
+    scored_count: int
+    market: Metrics | None
+
+
+def score_ready_player_prop_market(
+    readiness: PlayerPropBacktestReadiness,
+) -> ReadyPlayerPropMarketScore:
+    """Score paired market probabilities conditional on a decisive outcome."""
+    outcomes = {match.decision: match.outcome.value for match in readiness.outcome_coverage.matched}
+    quotes = {match.decision: match.quote for match in readiness.quote_coverage.matched}
+    probabilities, labels = [], []
+    pushes = 0
+    for decision in readiness.market_ready:
+        actual, quote = outcomes[decision], quotes[decision]
+        if actual == quote.line:
+            pushes += 1
+            continue
+        probabilities.append(quote.over_probability)
+        labels.append(int(actual > quote.line))
+    return ReadyPlayerPropMarketScore(
+        len(readiness.market_ready), pushes, len(labels),
+        metrics(probabilities, labels) if labels else None,
+    )
 
 
 def audit_player_prop_backtest_readiness(

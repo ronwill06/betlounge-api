@@ -528,7 +528,13 @@ even when every match count is zero. It shows which months may need more
 archive coverage before a prespecified backtest.
 
 This audit forms a cohort but does not claim that the cohort is representative.
-It performs no imputation, feature building, model fitting, performance scoring
-or source requests. Prespecify the decision universe, line, quote source,
-freshness limit and label cutoff before using the resulting cohort in a
-backtest.
+Prespecify the decision universe, lines, quote source, freshness limit and
+label cutoff before using the resulting cohort in a backtest.
+
+Add `--score-market` to include a baseline for the audited cohort. It scores
+the paired prices as normalized two-way probabilities using the frozen
+outcomes and each decision's exact matched line. The report includes Brier
+score, log loss, accuracy and the counts of matched, scored and push rows.
+Pushes are excluded from probability scoring. The score is null when no
+decisive outcomes are available. The command uses only the saved data and
+leaves the default coverage report and cohort rules unchanged.

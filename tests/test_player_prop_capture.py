@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import json
+from math import log
 
 import pytest
 
@@ -706,6 +707,66 @@ def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys,
     with pytest.raises(SystemExit):
         main(args)
     assert "Player-prop audit failed" in capsys.readouterr().err
+
+
+def test_cli_scores_market_on_frozen_decisive_outcomes_and_matched_lines(tmp_path, capsys):
+    data = capture_data()
+    row, = data["rows"]
+    decision, = data["decisions"]
+    stats = [(20.5, 25), (12.5, 10), (15, 15), (22.5, 31)]
+    data["rows"] = []
+    data["decisions"] = []
+    audits, results = [], []
+    for index, (line, points) in enumerate(stats, 1):
+        raw_id = f"p{index}"
+        player_id = f"nba:nba_stats:player:{raw_id}"
+        current = {**decision, "player_id": player_id}
+        if index == 4:
+            current["as_of"] = AVAILABLE.isoformat()
+        over, under = (1.5, 3) if index == 1 else (2, 2)
+        data["rows"].append({
+            **row, "line": line, "player_id": player_id,
+            "over_decimal": over, "under_decimal": under,
+        })
+        data["decisions"].append(current)
+        audits.append({**current, "line": line})
+        results.append({
+            "GAME_ID": "g1", "PLAYER_ID": raw_id, "GAME_START": TIP.isoformat(),
+            "PTS": points, "MIN": 30,
+        })
+    data["manifest"]["content_sha256"] = sha256_rows(data["rows"])
+    argv = arguments(tmp_path)
+    (tmp_path / "capture.json").write_text(json.dumps(data))
+    assert main(argv) == 0
+    capsys.readouterr()
+    frozen_at = TIP + timedelta(hours=1)
+    manifest = SourceSnapshot(
+        "nba_stats", "player_game_logs", 1, "fixture://outcomes", "fixture://terms",
+        frozen_at, frozen_at, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(results), True,
+    )
+    assert PlayerSnapshotStore(argv[1]).append(
+        manifest, NbaGameLogAdapter().normalize(manifest, results),
+    )
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(audits))
+    args = [
+        *argv[:2], "audit-readiness", "--decisions", str(path), "--source", "fixture-book",
+        "--decision-lines", "--max-quote-age-minutes", "30", "--fixtures", "--score-market",
+        "--labels-as-of",
+    ]
+    assert main([*args, (frozen_at + timedelta(seconds=1)).isoformat()]) == 0
+    baseline = json.loads(capsys.readouterr().out)["market_score"]
+    assert baseline == {
+        "matched_count": 3, "push_count": 1, "scored_count": 2,
+        "market": {
+            "count": 2, "brier": pytest.approx((1 / 9 + 1 / 4) / 2),
+            "log_loss": pytest.approx(-(log(2 / 3) + log(0.5)) / 2), "accuracy": 0.5,
+        },
+    }
+    assert main([*args, frozen_at.isoformat()]) == 0
+    assert json.loads(capsys.readouterr().out)["market_score"] == {
+        "matched_count": 0, "push_count": 0, "scored_count": 0, "market": None,
+    }
 
 
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):
