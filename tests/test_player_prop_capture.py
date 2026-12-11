@@ -120,8 +120,42 @@ def test_cli_imports_odds_api_exact_pair_from_one_book_and_retries(tmp_path, cap
     assert quote.quoted_at == AVAILABLE - timedelta(minutes=1)
 
 
+def test_cli_audits_later_market_update_at_evidenced_availability(tmp_path, capsys):
+    data = odds_api_data()
+    market = data["snapshot"]["data"]["bookmakers"][0]["markets"][0]
+    update = AVAILABLE + timedelta(seconds=16)
+    observed = update + timedelta(seconds=14)
+    market["last_update"] = update.isoformat()
+    data["snapshot_sha256"] = sha256_rows([data["snapshot"]])
+    data["provenance"]["available_at"] = observed.isoformat()
+    data["provenance"]["observed_at"] = observed.isoformat()
+    db, args = odds_api_arguments(tmp_path, data)
+    assert main(args) == 0
+    capsys.readouterr()
+
+    capture, = PlayerSnapshotStore(db).player_prop_captures_before(
+        source="the-odds-api:example-book", as_of=TIP, include_fixtures=True,
+    )
+    quote, = capture.quotes
+    assert (quote.quoted_at, quote.available_at) == (update, observed)
+
+    decisions = tmp_path / "decisions.json"
+    audit = [
+        "--db", str(db), "audit", "--decisions", str(decisions),
+        "--source", "the-odds-api:example-book", "--line", "20.5",
+        "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+    for cutoff, expected in (
+        (update, 0), (observed, 0), (observed + timedelta(seconds=1), 1),
+    ):
+        data["decisions"][0]["as_of"] = cutoff.isoformat()
+        decisions.write_text(json.dumps(data["decisions"]))
+        assert main(audit) == 0
+        assert json.loads(capsys.readouterr().out)["matched_quotes"] == expected
+
+
 @pytest.mark.parametrize("problem", [
-    "different-lines", "future-update", "early-availability", "after-start",
+    "different-lines", "update-after-availability", "early-availability", "after-start",
     "different-start", "wrong-event", "wrong-player", "wrong-digest", "american",
 ])
 def test_cli_rejects_invalid_odds_api_snapshot_before_storage(tmp_path, capsys, problem):
@@ -130,7 +164,7 @@ def test_cli_rejects_invalid_odds_api_snapshot_before_storage(tmp_path, capsys, 
     market = event["bookmakers"][0]["markets"][0]
     if problem == "different-lines":
         market["outcomes"][0]["point"] = 21.5
-    elif problem == "future-update":
+    elif problem == "update-after-availability":
         market["last_update"] = (AVAILABLE + timedelta(seconds=1)).isoformat()
     elif problem == "early-availability":
         data["provenance"]["available_at"] = (AVAILABLE - timedelta(seconds=1)).isoformat()
