@@ -18,7 +18,7 @@ from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_empirical_shrinkage,
     evaluate_empirical_threshold,
 )
-from app.player_prop_xgboost import compare_boosted_player_outcomes
+from app.player_prop_xgboost import compare_boosted_player_intervals, compare_boosted_player_outcomes
 from app.player_snapshot_store import PlayerSnapshotStore
 from app.prop_forecasting import BaselineForecast
 
@@ -549,3 +549,35 @@ def test_boosted_player_outcomes_require_enough_labeled_history(store):
         compare_boosted_player_outcomes(
             store, (), train_cutoff=day(3), labels_as_of=day(9), include_fixtures=True,
         )
+
+
+def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(store):
+    scores = [10, 20, 15, 34, 26, 35, 30, 40, 50, 25]
+    for game, points in enumerate(scores):
+        available = day(7) if game == 6 else day(game + 0.2)
+        append_nba(store, game, day(game), points, version=game + 1, available=available)
+    decisions = [decision(i, day(i)) for i in (0, 1, 2, 3, 4, 5, 6, 8, 9)]
+    options = dict(
+        train_cutoff=day(4), test_cutoff=day(7), labels_as_of=day(13),
+        nominal_coverage=0.5, include_fixtures=True, min_train=3,
+    )
+    report = compare_boosted_player_intervals(store, decisions, **options)
+    assert (report.train_count, report.calibration_count) == (3, 2)
+    assert report.holdout_decisions == report.holdout_labeled == 2
+    for result in (report.rolling, report.boosted):
+        assert [row.game_id for row in result.intervals] == [
+            "nba:nba_stats:game:8", "nba:nba_stats:game:9",
+        ]
+        assert result.observed_coverage == sum(row.covered for row in result.intervals) / 2
+        assert result.intervals[0].upper - result.intervals[0].lower == pytest.approx(2 * result.radius)
+
+    append_nba(store, 4, day(4), 100, version=11, available=day(11))
+    append_nba(store, 8, day(8), 42, version=12, available=day(11.5))
+    revised = compare_boosted_player_intervals(store, decisions, **options)
+    for name in ("rolling", "boosted"):
+        before, after = getattr(report, name), getattr(revised, name)
+        assert after.radius == before.radius
+        assert after.intervals == (replace(before.intervals[0], actual=42), before.intervals[1])
+
+    with pytest.raises(ValueError, match="insufficient historical residuals"):
+        compare_boosted_player_intervals(store, decisions, **(options | {"nominal_coverage": 0.95}))
