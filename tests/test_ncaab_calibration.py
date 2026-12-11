@@ -18,7 +18,7 @@ from app.ncaab_market_benchmark import (
     MoneylineQuote, benchmark_moneyline, benchmark_walk_forward_moneyline,
 )
 
-from app.ncaab_paper_value import evaluate_paper_moneylines
+from app.ncaab_paper_value import PaperExecutionCosts, evaluate_paper_moneylines
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
 D1 = {2027: {1, 2}}
@@ -500,3 +500,57 @@ def test_paper_moneylines_handles_no_quotes_and_rejects_invalid_threshold(walk_f
     assert result.expected_units == result.realized_units == 0
     with pytest.raises(ValueError, match="nonnegative"):
         evaluate_paper_moneylines(report, (), minimum_expected_units=Decimal("-0.1"), **options)
+
+
+def test_paper_moneyline_costs_change_selection_and_account_for_wins_and_losses(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    first, second = report.folds
+    first = replace(first, report=replace(
+        first.report, elo=replace(first.report.elo, calibrated_probabilities=(0.75, 0.5)),
+    ))
+    second = replace(second, report=replace(
+        second.report, elo=replace(second.report.elo,
+                                  calibrated_probabilities=(0.5, 0.2, 0.5, 0.5, 0.5)),
+    ))
+    report = replace(report, folds=(first, second))
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=25),
+            available_at=at_day(i) - timedelta(minutes=10),
+            home_decimal=home, away_decimal=away,
+        )
+        for i, home, away in [(8, 1.48, 4.6), (12, 2, 1.6)]
+    ]
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1), model="elo")
+    gross = evaluate_paper_moneylines(report, quotes, minimum_expected_units=Decimal("0.02"), **options)
+    assert [d.side for d in gross.decisions] == ["away", "away"]
+    costs = PaperExecutionCosts(Decimal("0.01"), Decimal("0.2"))
+    net = evaluate_paper_moneylines(
+        report, quotes, minimum_expected_units=Decimal("0.02"), costs=costs, **options,
+    )
+    winner, loser = net.decisions
+    assert net.costs == costs
+    assert (winner.side, loser.side) == ("home", "away")
+    assert (winner.expected_cost_units, loser.expected_cost_units) == (
+        Decimal("0.082"), Decimal("0.106"),
+    )
+    assert (winner.realized_cost_units, loser.realized_cost_units) == (
+        Decimal("0.106"), Decimal("0.01"),
+    )
+    assert net.expected_cost_units == Decimal("0.188")
+    assert net.realized_cost_units == Decimal("0.116")
+    assert net.expected_units == Decimal("0.202")
+    assert net.realized_units == Decimal("-0.636")
+
+    stricter = evaluate_paper_moneylines(
+        report, quotes, minimum_expected_units=Decimal("0.028"), costs=costs, **options,
+    )
+    assert stricter.decisions == (loser,)
+
+
+def test_paper_execution_costs_reject_invalid_values():
+    for costs in ({"fixed_units": Decimal("-0.1")}, {"fixed_units": Decimal("NaN")},
+                  {"win_profit_rate": Decimal("1.01")}):
+        with pytest.raises(ValueError, match="cost"):
+            PaperExecutionCosts(**costs)
