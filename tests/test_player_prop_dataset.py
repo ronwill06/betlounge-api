@@ -16,7 +16,9 @@ from app.player_prop_intervals import (
 )
 from app.paper_execution import PaperExecutionCosts
 from app.player_prop_paper_value import evaluate_paper_player_props
-from app.player_prop_market_benchmark import PlayerPropQuote, benchmark_player_prop_market
+from app.player_prop_market_benchmark import (
+    PlayerPropQuote, benchmark_player_prop_market, compare_walk_forward_prop_market,
+)
 from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_boosted_threshold_probabilities,
     compare_calibrated_threshold_probabilities, compare_empirical_shrinkage,
@@ -24,7 +26,8 @@ from app.player_prop_thresholds import (
 )
 from app.player_prop_xgboost import compare_boosted_player_intervals, compare_boosted_player_outcomes
 from app.player_prop_threshold_walk_forward import (
-    ThresholdCalibrationWindow, compare_walk_forward_threshold_calibration,
+    ThresholdCalibrationWindow, WalkForwardThresholdComparison,
+    compare_walk_forward_threshold_calibration,
 )
 from app.player_snapshot_store import PlayerSnapshotStore
 from app.prop_forecasting import BaselineForecast
@@ -775,3 +778,40 @@ def test_walk_forward_threshold_calibration_rejects_overlap_and_identifies_spars
         compare_walk_forward_threshold_calibration(store, (), line=20, windows=windows)
     with pytest.raises(ValueError, match="window starting 2026-11-04.*insufficient"):
         compare_walk_forward_threshold_calibration(store, (), line=20, windows=windows[:1])
+
+
+def test_market_comparison_uses_one_common_decisive_cohort():
+    empirical = BaselineForecast(10, 20, 0.2, 0.3, 0.5)
+    boosted = BaselineForecast(10, 20, 0.3, 0.2, 0.5)
+    adjusted = BaselineForecast(10, 20, 0.2, 0.6, 0.2)
+    ties_only = BaselineForecast(10, 20, 0, 0, 1)
+    predictions = tuple(
+        ThresholdPrediction(decision(i, day(i)), empirical, actual, outcome)
+        for i, actual, outcome in [(5, 15, "under"), (6, 20, "equal"),
+                                   (7, 30, "over"), (8, 15, "under")]
+    )
+    raw = ThresholdEvaluation(20, 4, 4, predictions, None, None)
+    boost = replace(raw, predictions=tuple(replace(p, forecast=boosted) for p in predictions))
+    calibrated = replace(raw, predictions=tuple(
+        replace(p, forecast=ties_only if i == 2 else adjusted)
+        for i, p in enumerate(predictions)
+    ))
+    report = WalkForwardThresholdComparison((), raw, boost, calibrated)
+    quotes = [prop_quote(i) for i in (5, 6, 7)] + [prop_quote(8, available_at=day(8))]
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1))
+    result = compare_walk_forward_prop_market(report, iter(quotes), **options)
+    assert result.forecast_count == 4
+    assert result.matched_quotes == tuple(quotes[:3])
+    assert result.scored_quotes == (quotes[0],)
+    assert result.push_count == result.no_decisive_probability_count == 1
+    for m, probability in [(result.market, 2 / 3), (result.empirical, 0.4),
+                           (result.boosted, 0.6), (result.calibrated, 0.25)]:
+        assert m.count == 1
+        assert m.brier == pytest.approx(probability ** 2)
+
+    no_quotes = compare_walk_forward_prop_market(report, (), **options)
+    assert no_quotes.market is no_quotes.empirical is no_quotes.boosted is no_quotes.calibrated is None
+    with pytest.raises(ValueError, match="same line and labeled decisions"):
+        compare_walk_forward_prop_market(
+            replace(report, adjusted=replace(calibrated, line=20.5)), quotes, **options,
+        )
