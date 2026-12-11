@@ -15,7 +15,8 @@ from app.ncaab_calibration_uncertainty import bootstrap_calibration_differences
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_logistic import Decision, TrainingRow, metrics
 from app.ncaab_market_benchmark import (
-    MoneylineQuote, benchmark_moneyline, benchmark_walk_forward_moneyline,
+    MoneylineQuote, audit_pregame_moneyline_coverage, benchmark_moneyline,
+    benchmark_walk_forward_moneyline,
 )
 
 from app.ncaab_paper_uncertainty import bootstrap_paper_returns
@@ -643,3 +644,41 @@ def test_paper_bootstrap_is_seeded_and_pools_by_selections():
     incomplete = replace(paper, windows=paper.windows[:4])
     with pytest.raises(ValueError, match="five windows with paper selections"):
         bootstrap_paper_returns(incomplete)
+
+
+def test_moneyline_coverage_is_based_on_pregame_schedules_without_final_labels():
+    snapshots = tuple(row for i in (1, 3, 4, 5, 6) for row in capture(i, i))
+    schedules = {row.game_id: row for row in snapshots}
+    postponed = replace(schedules["fixture:cbbd:6"], status="postponed",
+                        observed_at=at_day(6) - timedelta(hours=2))
+    snapshots += (postponed,)
+    decisions = [
+        Decision(f"fixture:cbbd:{i}", at_day(i) + timedelta(hours=i == 5))
+        for i in range(1, 7)
+    ]
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=120 if i == 3 else 30),
+            available_at=at_day(i) - timedelta(minutes=0 if i == 4 else 10),
+        )
+        for i in range(1, 7)
+    ]
+    settings = dict(source="fixture-book", max_quote_age=timedelta(hours=1), include_fixtures=True)
+    audit = audit_pregame_moneyline_coverage(
+        iter(snapshots), reversed(decisions), iter(quotes), **settings,
+    )
+    assert audit.decision_count == 6
+    assert audit.eligible_schedule_count == 3
+    assert audit.unavailable_schedule_ids == ("fixture:cbbd:2", "fixture:cbbd:5", "fixture:cbbd:6")
+    assert audit.missing_quote_ids == ("fixture:cbbd:3", "fixture:cbbd:4")
+    match, = audit.matched
+    assert match.decision == decisions[0] and match.quote == quotes[0]
+
+    later = capture(1, 1, final=True) + capture(2, 2, final=True)
+    assert audit_pregame_moneyline_coverage(
+        snapshots + later, decisions, quotes, **settings,
+    ) == audit
+
+    with pytest.raises(ValueError, match="one decision per game"):
+        audit_pregame_moneyline_coverage(snapshots, decisions + decisions[:1], quotes, **settings)

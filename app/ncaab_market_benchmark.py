@@ -12,7 +12,8 @@ from .ncaab_calibration import (
     WalkForwardCalibrationReport, pool_metrics,
 )
 from .ncaab_forecasting import CalibrationBin, calibration_bins
-from .ncaab_logistic import Metrics, metrics
+from .ncaab_ingestion import Snapshot, materialize
+from .ncaab_logistic import Decision, Metrics, metrics
 
 
 @dataclass(frozen=True)
@@ -201,3 +202,67 @@ def benchmark_walk_forward_moneyline(
         _pool_reliability([benchmark.reliability for benchmark in scored]) if scored else None,
     )
     return WalkForwardMoneylineBenchmark(folds, pooled)
+
+
+@dataclass(frozen=True)
+class PregameMoneylineMatch:
+    decision: Decision
+    quote: MoneylineQuote
+
+
+@dataclass(frozen=True)
+class PregameMoneylineCoverage:
+    decision_count: int
+    unavailable_schedule_ids: tuple[str, ...]
+    missing_quote_ids: tuple[str, ...]
+    matched: tuple[PregameMoneylineMatch, ...]
+
+    @property
+    def eligible_schedule_count(self) -> int:
+        return self.decision_count - len(self.unavailable_schedule_ids)
+
+
+def audit_pregame_moneyline_coverage(
+    snapshots: Iterable[Snapshot], decisions: Iterable[Decision],
+    quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
+    include_fixtures: bool = False,
+) -> PregameMoneylineCoverage:
+    """Audit quote coverage across original decisions without needing final labels."""
+    if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
+        raise ValueError("quote source and positive maximum age required")
+    if type(include_fixtures) is not bool:
+        raise ValueError("fixture mode must be boolean")
+    decisions = tuple(decisions)
+    game_ids = {d.game_id for d in decisions}
+    if len(game_ids) != len(decisions):
+        raise ValueError("one decision per game")
+    schedules = defaultdict(list)
+    for snapshot in snapshots:
+        if snapshot.game_id in game_ids and snapshot.is_fixture == include_fixtures:
+            schedules[snapshot.game_id].append(snapshot)
+    by_game = defaultdict(list)
+    for quote in quotes:
+        if quote.game_id in game_ids and quote.source == source:
+            by_game[quote.game_id].append(quote)
+
+    unavailable, missing, matched = [], [], []
+    for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
+        game_id = decision.game_id
+        history = materialize(
+            schedules[game_id], as_of=decision.as_of, include_fixtures=include_fixtures,
+        )
+        if not history.games or history.games[0].start < decision.as_of:
+            unavailable.append(game_id)
+            continue
+        quote = latest_visible_quote(
+            by_game[game_id], as_of=decision.as_of, max_quote_age=max_quote_age,
+            is_fixture=include_fixtures, market_id=game_id,
+        )
+        if quote is None:
+            missing.append(game_id)
+        else:
+            matched.append(PregameMoneylineMatch(decision, quote))
+
+    return PregameMoneylineCoverage(
+        len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
+    )

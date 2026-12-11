@@ -128,3 +128,19 @@ At least five windows with selections are required. These are descriptive
 intervals for the prespecified policy and existing fits. Shared teams,
 seasons and overlapping training histories can correlate windows, so the
 intervals may understate uncertainty. They do not estimate future returns.
+
+### Coverage before results are available
+
+Call `audit_pregame_moneyline_coverage` with the original decision
+universe, the schedule snapshots and paired quotes from one source. It
+replays each schedule as of the decision and reports three groups.
+These are unavailable or ineligible schedules, eligible schedules without
+a usable quote, and matched decisions. It applies the same quote
+visibility, age and fixture rules as the scoring benchmark.
+
+Run the audit before narrowing the sample to games with final results.
+Compare it with the scored benchmark's coverage to see how much data
+was lost to missing results or model inputs. Later schedule revisions
+and outcomes cannot rewrite this diagnostic. A pregame match alone
+does not verify the source's settlement or prove the quoted price
+was executable.
