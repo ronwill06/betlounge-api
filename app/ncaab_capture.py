@@ -1,4 +1,4 @@
-"""Run bounded NCAAB captures from a terminal with CBBD_API_KEY configured."""
+"""Capture, import and replay NCAAB data in the private archive."""
 import argparse
 import json
 import os
@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
+from .historical_ingestion import AvailabilityBasis, SourceSnapshot
+from .ncaab_quote_ingestion import normalize_moneyline_capture
 from .ncaab_ingestion import fetch_games, materialize
 from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
 from .api_quota import QuotaCache, QuotaUnavailable, RequestInProgress
@@ -41,6 +43,28 @@ def membership(path: Path, season: int) -> dict[int, set[int]]:
     return {season: set(ids)}
 
 
+def import_moneylines(path: Path, store: SnapshotStore) -> dict:
+    """Validate and store one caller-mapped capture from a private JSON file."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or not isinstance(data.get("manifest"), dict)
+            or not isinstance(data.get("rows"), list)):
+        raise ValueError("moneyline capture requires a manifest and rows")
+    fields = dict(data["manifest"])
+    for key in ("observed_at", "available_at"):
+        if not isinstance(fields.get(key), str):
+            raise ValueError("manifest timestamps must use ISO-8601 strings")
+        fields[key] = instant(fields[key])
+    fields["availability_basis"] = AvailabilityBasis(fields["availability_basis"])
+    manifest = SourceSnapshot(**fields)
+    schedules = store.before(as_of=manifest.available_at, include_fixtures=manifest.is_fixture)
+    capture = normalize_moneyline_capture(manifest, data["rows"], schedules=schedules)
+    inserted = store.append_moneyline_capture(capture)
+    return {
+        "inserted": inserted, "quotes": len(capture.quotes),
+        "available_at": manifest.available_at.isoformat(),
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_ROOT / "ncaab.sqlite3")
@@ -53,6 +77,8 @@ def main(argv=None) -> int:
     capture.add_argument("--quota-db", type=Path, default=DEFAULT_ROOT / "api-quota.sqlite3")
     capture.add_argument("--cache-seconds", type=int, default=300)
     capture.add_argument("--reserve", type=int, default=0)
+    moneylines = sub.add_parser("import-moneylines", help="Import validated prices from a local JSON file")
+    moneylines.add_argument("--file", type=Path, required=True)
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -86,6 +112,8 @@ def main(argv=None) -> int:
             print(json.dumps({"received": len(rows), "inserted": inserted,
                               "cache_hit": response.cache_hit,
                               "observed_at": response.observed_at.isoformat()}))
+        elif args.command == "import-moneylines":
+            print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         else:
             store = SnapshotStore(args.db)
             cutoff = args.as_of or datetime.now(timezone.utc)
@@ -101,7 +129,7 @@ def main(argv=None) -> int:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
     except (URLError, OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError):
         # Avoid logging response bodies, credentials, or local manifest contents.
-        parser.exit(1, "Capture/replay failed; check the private store, manifest, and provider schema.\n")
+        parser.exit(1, "Capture, import or replay failed. Check the private store, manifest and input schema.\n")
     return 0
 
 
