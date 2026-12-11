@@ -18,6 +18,7 @@ from app.ncaab_market_benchmark import (
     MoneylineQuote, benchmark_moneyline, benchmark_walk_forward_moneyline,
 )
 
+from app.ncaab_paper_uncertainty import bootstrap_paper_returns
 from app.ncaab_paper_value import PaperExecutionCosts, evaluate_paper_moneylines
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -593,3 +594,52 @@ def test_paper_returns_keep_chronological_coverage_and_weight_by_units(walk_forw
     assert [w.returns.selections for w in none.windows] == [0, 0]
     assert all(w.returns.expected_units_per_unit is None for w in none.windows)
     assert none.returns.realized_units_per_unit is None
+
+
+def test_paper_bootstrap_is_seeded_and_pools_by_selections():
+    snapshots, decisions = [], []
+    for i in range(1, 23):
+        snapshots.extend(capture(i, i))
+        snapshots.extend(capture(i, i, final=True, home_won=i % 4 < 2))
+        decisions.append(Decision(f"fixture:cbbd:{i}", at_day(i)))
+    windows = tuple(
+        CalibrationWindow(at_day(start - 4), at_day(start), at_day(end), at_day(end))
+        for start, end in [(9, 11), (11, 14), (14, 17), (17, 19), (19, 23)]
+    )
+    report = evaluate_walk_forward_calibration(
+        snapshots, (), decisions, windows=windows,
+        include_fixtures=True, min_fit=2, min_calibration=2,
+    )
+    folds = tuple(replace(fold, report=replace(fold.report, elo=replace(
+        fold.report.elo, calibrated_probabilities=(0.5,) * fold.report.test_count,
+    ))) for fold in report.folds)
+    report = replace(report, folds=folds)
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=25),
+            available_at=at_day(i) - timedelta(minutes=10),
+            home_decimal=2.4, away_decimal=2.4,
+        )
+        for i in (9, 11, 12, 14, 17, 19)
+    ]
+    paper = evaluate_paper_moneylines(
+        report, quotes, source="fixture-book", max_quote_age=timedelta(hours=1),
+        model="elo", minimum_expected_units=Decimal(0),
+    )
+    uncertainty = bootstrap_paper_returns(paper, resamples=300, seed=42)
+    assert uncertainty == bootstrap_paper_returns(paper, resamples=300, seed=42)
+    assert (uncertainty.window_count, uncertainty.active_window_count) == (5, 5)
+    assert uncertainty.selection_count == 6
+    assert uncertainty.empty_draws == 0
+    assert uncertainty.realized_per_unit.point == paper.returns.realized_units_per_unit == Decimal("0.2")
+    gap = uncertainty.realized_minus_expected_per_unit
+    assert gap.lower < gap.point == 0 < gap.upper
+    assert uncertainty.realized_per_unit.lower >= Decimal(-1)
+    assert uncertainty.realized_per_unit.upper <= Decimal("1.4")
+
+    with pytest.raises(ValueError, match="at least 200 resamples"):
+        bootstrap_paper_returns(paper, resamples=100)
+    incomplete = replace(paper, windows=paper.windows[:4])
+    with pytest.raises(ValueError, match="five windows with paper selections"):
+        bootstrap_paper_returns(incomplete)
