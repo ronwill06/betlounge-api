@@ -54,10 +54,28 @@ the prior feature milestone. MLB plate appearances and batters faced remain
 unavailable in the current normalization adapter. No opportunity labels
 are invented for them.
 
-Next: implement and compare offline outcome/volume and conditional
-efficiency baselines, beginning with supported NBA/NFL observations, and
-fill authorized MLB opportunity data gaps. Evaluate uncertainty and
-calibration on chronological unseen data before production integration.
+The first offline benchmark uses supported NBA/NFL observations. Follow-up
+work includes authorized MLB opportunity data and evaluation of uncertainty
+and calibration on chronological unseen data.
 
 Run `python -m pytest tests/test_player_prop_dataset.py` and the full suite.
 No API requests, secrets, live forecasts, deployment or trades are included.
+
+## First holdout benchmark
+
+Call `app.player_prop_baselines.compare_player_baselines` with the same store,
+decisions and cutoffs. It compares the rolling historical outcome mean with
+a two-stage estimate that multiplies predicted opportunity by predicted
+outcome per opportunity. Both components blend pregame player history with
+a stream prior weighted as five games. The opportunity prior averages
+observed training opportunities including explicit zero. The efficiency
+prior pools outcomes and opportunities over positive-opportunity training
+rows. The benchmark requires positive training opportunity labels.
+
+Both MAEs use the same labeled holdout rows with the necessary pregame
+history. Check the decision count, labeled count and prediction count
+together. Missing history leads to abstention, and the current game's
+observed opportunity is never a prediction input. Later holdout decisions
+may use earlier results that were already visible at their decision times.
+The comparison measures point-estimate errors. It leaves uncertainty,
+probability calibration and market benchmarking to later milestones.
