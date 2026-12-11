@@ -111,6 +111,14 @@ class ModelCalibration:
 
 
 @dataclass(frozen=True)
+class CalibrationTestGame:
+    game_id: str
+    decision_at: datetime
+    home_won: int
+    is_fixture: bool
+
+
+@dataclass(frozen=True)
 class CalibrationReport:
     fit_count: int
     calibration_count: int
@@ -125,6 +133,7 @@ class CalibrationReport:
     method: str = "platt_logit_l2"
     calibration_version: str = CALIBRATION_VERSION
     calibrated: bool = True
+    test_games: tuple[CalibrationTestGame, ...] = ()
 
 
 def _logit_matrix(probabilities):
@@ -218,6 +227,9 @@ def compare_calibrated_models(
         calibrated(elo_probabilities),
         calibrated(baseline.logistic_probabilities),
         calibrated(baseline.xgboost_probabilities),
+        test_games=tuple(CalibrationTestGame(
+            row.game_id, row.decision_at, row.home_won, row.is_fixture,
+        ) for row in split.test),
     )
 
 
