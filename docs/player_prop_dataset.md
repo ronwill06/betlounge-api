@@ -364,6 +364,21 @@ Store the original response and evidence privately for reproducibility.
 
 ### Importing a saved EndzoneAPI NFL passing-yards snapshot
 
+To download one response, export `ENDZONEAPI_API_KEY` from your local shell.
+Create the private output directory first and use a new filename. The command
+makes one provider request, which can consume plan credits.
+
+```sh
+mkdir -p -m 700 ~/.betlounge-private
+python -m app.endzone_fetch --game-id 2025_01_KC_LAC --bookmaker draftkings \
+  --output ~/.betlounge-private/endzone-response.json
+```
+
+The download prints only its UTC observation time, snapshot digest and row
+count. It writes the original response with private file permissions.
+Downloading a completed game records when you retrieved the response. Use
+separate evidence to establish that its quotes were available before kickoff.
+
 Save one [EndzoneAPI `get_player_props` REST response](https://endzoneapi.com/docs/get-player-props)
 for a single NFL game, using `market: "player_pass_yds"`. In the same private
 envelope format, set `snapshot` to the full response including its `data` key,
