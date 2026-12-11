@@ -379,10 +379,22 @@ python -m app.endzone_fetch --game-id 2025_01_KC_LAC --bookmaker draftkings \
   --output ~/.betlounge-private/endzone-response.json
 ```
 
-The download prints only its UTC observation time, snapshot digest and row
-count. It writes the original response with private file permissions.
+The download prints its UTC observation time, snapshot digest, row count and
+any requested decision cutoff. It writes the original response with private
+file permissions.
 Downloading a completed game records when you retrieved the response. Use
 separate evidence to establish that its quotes were available before kickoff.
+
+For a prospective capture, add `--decision-cutoff` with the planned decision
+time as an ISO-8601 timestamp including its offset. The downloader checks the
+deadline before the request and requires the completed response to arrive
+strictly before that deadline. It also checks that the deadline is at or
+before the response's scheduled kickoff, and that each quote timestamp is
+at or before observation. Keep the original response and receipt. With a
+trusted local clock, the receipt's `observed_at` can be used for both
+`observed_at` and `available_at` with `availability_basis` set to
+`first_observed_at`. Keep separate evidence for the decision's schedule
+and identities.
 
 Use the checksum from the download to check the selected market's rows
 against a proposed decision window:

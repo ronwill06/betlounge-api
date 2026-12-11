@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 from urllib.error import HTTPError
@@ -120,3 +120,54 @@ def test_provider_failures_do_not_publish_output(tmp_path, monkeypatch, capsys, 
     expected = "HTTP 401" if problem == "rejected-key" else "download failed"
     assert expected in error
     assert not output.exists()
+
+
+@pytest.mark.parametrize("problem", [None, "expired", "arrived-at-cutoff",
+                                     "kickoff-before-cutoff", "provider-time-in-future"])
+def test_prospective_download_requires_observation_before_cutoff(
+    tmp_path, monkeypatch, capsys, problem,
+):
+    monkeypatch.setenv("ENDZONEAPI_API_KEY", KEY)
+    cutoff = datetime(2030, 1, 1, 17, tzinfo=timezone.utc)
+    started = cutoff if problem == "expired" else cutoff - timedelta(seconds=10)
+    observed = cutoff if problem == "arrived-at-cutoff" else cutoff - timedelta(seconds=1)
+    kickoff = cutoff + timedelta(minutes=60)
+    if problem == "kickoff-before-cutoff":
+        kickoff = cutoff - timedelta(seconds=1)
+    quoted = cutoff if problem == "provider-time-in-future" else cutoff - timedelta(minutes=5)
+    instants = iter((started, observed))
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            assert tz == timezone.utc
+            return next(instants)
+
+    monkeypatch.setattr(endzone_fetch, "datetime", Clock)
+    data = payload()
+    data["data"]["props"][0].update(
+        scheduled_start=kickoff.isoformat(), captured_at=quoted.isoformat(),
+    )
+    calls = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            calls.append(request)
+            return BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr(endzone_fetch, "build_opener", lambda handler: Opener())
+    output = tmp_path / "prospective.json"
+    args = [*arguments(output), "--decision-cutoff", cutoff.isoformat()]
+    if problem is None:
+        assert endzone_fetch.main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["observed_at"] == observed.isoformat()
+        assert report["decision_cutoff"] == cutoff.isoformat()
+        assert output.exists()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            endzone_fetch.main(args)
+        assert exc.value.code == 1
+        assert not output.exists()
+        assert KEY not in capsys.readouterr().err
+    assert len(calls) == (0 if problem == "expired" else 1)
