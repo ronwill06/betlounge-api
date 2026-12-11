@@ -163,3 +163,18 @@ mapping against schedules visible before that availability time, rejects
 post-tip captures and retains the manifest alongside the quote records.
 Pass the quotes to the existing coverage and scoring functions. The
 importer makes no provider requests.
+
+### Replaying stored quote archives
+
+Store normalized batches with `SnapshotStore.append_moneyline_capture`
+in the same private SQLite database as the schedule archive.
+The table is append-only. Retrying the identical source, fixture mode
+and version adds nothing, and a conflicting rewrite raises an error.
+Existing schedule rows keep their original storage and replay behavior.
+
+Use `moneyline_captures_before` with the source and a timezone-aware
+cutoff to recover both prices and manifests. Captures at the cutoff are
+excluded. Separate real and fixture queries, and pass the recovered
+quotes through the benchmark's per-decision visibility and age checks.
+The database preserves caller-supplied provenance and does not establish
+whether an archive is authorized or its availability evidence is correct.
