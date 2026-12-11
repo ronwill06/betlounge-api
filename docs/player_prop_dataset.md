@@ -98,3 +98,19 @@ unclipped because markets such as NFL rushing yards can be negative.
 The nominal level is a research target. Serial dependence, sparse player
 histories, or changes in playing time can reduce observed coverage. This
 benchmark does not convert intervals to market probabilities.
+
+### Walk-forward interval evaluation
+
+Pass chronologically ordered `PlayerIntervalWindow(train_cutoff, test_end,
+labels_as_of)` records to `evaluate_walk_forward_intervals`. Each window
+refits the residual radius on the expanding history before its training
+cutoff and evaluates the half-open interval `[train_cutoff, test_end)`.
+Test windows must be disjoint. Results from an earlier window can enter a
+later window's residual history once those results are visible. Every fold
+retains its own training and scoring label cutoffs.
+
+Compare pooled coverage with mean interval width, which measures the
+practical cost of wider bounds. Both metrics weight each scored interval
+equally. Unlabeled or history-free decisions contribute to the coverage
+counts for diagnosing attrition. If a window lacks eligible residuals, the
+evaluation raises an error identifying that window.
