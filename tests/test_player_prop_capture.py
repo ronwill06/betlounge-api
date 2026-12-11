@@ -194,3 +194,33 @@ def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys
     result = json.loads(capsys.readouterr().out)
     assert result["missing_outcomes"] == 1
     assert result["market_ready"] == result["efficiency_ready"] == 0
+
+    original, = data["decisions"]
+    boundary = {
+        **original, "game_id": "nba:nba_stats:game:g2",
+        "as_of": "2026-10-31T19:30:00-07:00",
+    }
+    early = {
+        **original, "game_id": "nba:nba_stats:game:g3",
+        "as_of": "2026-10-31T23:55:00Z",
+    }
+    for decision in (boundary, early):
+        decision["schedule_available_at"] = "2026-10-31T20:00:00Z"
+    path.write_text(json.dumps([original, boundary, early]))
+    assert main([*args, "--by-month"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    months = result["by_month"]
+    assert months == [
+        {
+            "month": "2026-10", "decisions": 1, "matched_outcomes": 0,
+            "matched_quotes": 0, "market_ready": 0, "efficiency_ready": 0,
+        },
+        {
+            "month": "2026-11", "decisions": 2, "matched_outcomes": 1,
+            "matched_quotes": 1, "market_ready": 1, "efficiency_ready": 1,
+        },
+    ]
+    for field in ("decisions", "matched_outcomes", "matched_quotes", "market_ready",
+                  "efficiency_ready"):
+        assert sum(month[field] for month in months) == result[field]
+    assert "nba:nba_stats:" not in json.dumps(result)
