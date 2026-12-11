@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .db import get_db
+from .market_edge_api import router as market_edge_router
 from .models import PropOffer, PropProjection
 from .schemas import MarketsOut, PropPickOut, SearchOut
 from .scoring import score_pick
@@ -27,6 +28,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(market_edge_router)
 
 
 def _round2(value: float) -> float:
