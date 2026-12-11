@@ -1,6 +1,7 @@
 from dataclasses import replace
 from math import log
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -13,6 +14,8 @@ from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
 from app.player_prop_intervals import (
     PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
 )
+from app.paper_execution import PaperExecutionCosts
+from app.player_prop_paper_value import evaluate_paper_player_props
 from app.player_prop_market_benchmark import PlayerPropQuote, benchmark_player_prop_market
 from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_boosted_threshold_probabilities,
@@ -665,4 +668,59 @@ def test_calibrated_thresholds_require_diverse_calibration_labels(store):
             store, [decision(i, day(i)) for i in range(len(scores))],
             line=20.5, train_cutoff=day(4), test_cutoff=day(7), labels_as_of=day(9),
             include_fixtures=True, min_samples=1, min_train=3, min_calibration=2,
+        )
+
+
+def test_paper_player_props_price_pushes_and_charge_costs_at_settlement():
+    forecast = BaselineForecast(10, 20, 0.6, 0.2, 0.2)
+    predictions = tuple(
+        ThresholdPrediction(decision(i, day(i)), forecast, actual, outcome)
+        for i, actual, outcome in [(5, 25, "over"), (6, 20, "equal"), (7, 17, "under"), (8, 25, "over")]
+    )
+    report = ThresholdEvaluation(20, 4, 4, predictions, None, None)
+    quotes = [prop_quote(i, over_decimal=2.0) for i in (5, 6, 7)]
+    quotes.append(prop_quote(8, over_decimal=4.0, available_at=day(8)))
+    options = dict(
+        source="fixture-book", max_quote_age=timedelta(hours=1),
+        costs=PaperExecutionCosts(Decimal("0.05"), Decimal("0.1")),
+    )
+    replay = evaluate_paper_player_props(
+        report, quotes, minimum_expected_units=Decimal("0.2"), **options,
+    )
+    assert replay.forecast_count == 4 and replay.quote_matched_count == 3
+    assert replay.push_count == 1
+    assert [p.side for p in replay.decisions] == ["over"] * 3
+    assert [p.settlement for p in replay.decisions] == ["win", "push", "loss"]
+    assert [p.realized_units for p in replay.decisions] == [
+        Decimal("0.85"), Decimal("-0.05"), Decimal("-1.05"),
+    ]
+    assert replay.expected_units == Decimal("0.87")
+    assert replay.realized_units == Decimal("-0.25")
+    edge_at_threshold = evaluate_paper_player_props(
+        report, quotes, minimum_expected_units=Decimal("0.29"), **options,
+    )
+    assert edge_at_threshold.quote_matched_count == 3
+    assert edge_at_threshold.decisions == ()
+
+    changed = replace(report, predictions=(replace(predictions[0], actual=20, outcome="equal"),
+                                           *predictions[1:]))
+    changed_replay = evaluate_paper_player_props(
+        changed, quotes, minimum_expected_units=Decimal("0.2"), **options,
+    )
+    assert changed_replay.expected_units == replay.expected_units
+    assert changed_replay.decisions == (
+        replace(replay.decisions[0], settlement="push", realized_units=Decimal("-0.05")),
+        *replay.decisions[1:],
+    )
+
+
+def test_paper_player_props_rejects_duplicate_decisions():
+    prediction = ThresholdPrediction(
+        decision(5, day(5)), BaselineForecast(10, 20, 0.6, 0.2, 0.2), 25, "over",
+    )
+    report = ThresholdEvaluation(20, 2, 2, (prediction, prediction), None, None)
+    with pytest.raises(ValueError, match="duplicate forecast"):
+        evaluate_paper_player_props(
+            report, [prop_quote(5)], source="fixture-book",
+            max_quote_age=timedelta(hours=1), minimum_expected_units=Decimal(0),
         )
