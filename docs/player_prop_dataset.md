@@ -348,11 +348,14 @@ python -m app.player_prop_capture \
 ```
 
 The importer generates the source `the-odds-api:<bookmaker>`. It pairs the
-two sides by exact player and line within one market update, requires
-that update to be no later than the snapshot, and requires evidenced
-availability at or after the snapshot and before game start. Use an earlier
-availability than first observation only when independently substantiated.
-The audit still requires availability strictly before each decision.
+two sides by exact player and line within one market update. Evidenced
+availability must be at or after both the snapshot timestamp and the selected
+market's `last_update`, and before game start. The provider's example response
+has a market update after the enclosing snapshot timestamp. If the same
+ordering occurs in a capture, the earlier snapshot timestamp is insufficient
+evidence of availability. Use an earlier availability than first observation
+only when independently substantiated. The audit still requires availability
+strictly before each decision.
 Store the original response and evidence privately for reproducibility.
 
 ### Offline quote coverage audit

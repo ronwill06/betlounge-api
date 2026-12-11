@@ -60,8 +60,8 @@ def map_nba_points_snapshot(
     book = _one(event.get("bookmakers"), bookmaker)
     market = _one(book.get("markets"), "player_points")
     quoted_at = _timestamp(market.get("last_update"), "market last_update")
-    if quoted_at > snapshot_at:
-        raise ValueError("market update is later than the snapshot")
+    if quoted_at > available_at:
+        raise ValueError("capture availability cannot precede the market update")
 
     pairs: dict[tuple[str, float], dict[str, float]] = defaultdict(dict)
     for outcome in _objects(market.get("outcomes")):
