@@ -1,0 +1,160 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.ncaab_calibration import (
+    build_calibration_datasets,
+    chronological_calibration_split,
+    compare_calibrated_models,
+)
+from app.ncaab_ingestion import normalize_games
+from app.ncaab_logistic import Decision, TrainingRow
+
+BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
+D1 = {2027: {1, 2}}
+
+
+def row(i, *, delay=3, fixture=True):
+    decision = BASE + timedelta(hours=6 * i)
+    won = i % 2
+    return TrainingRow(
+        f"g{i}", decision, decision + timedelta(hours=delay),
+        (("efficiency_difference", 8.0 if won else -8.0),
+         ("optional_box", None if i % 3 else 4.0)),
+        won, 0.7 if won else 0.3, fixture,
+    )
+
+
+def cutoffs():
+    return (BASE + timedelta(hours=6 * 40),
+            BASE + timedelta(hours=6 * 60))
+
+
+def test_three_period_calibration_uses_common_final_holdout():
+    calibration_cutoff, test_cutoff = cutoffs()
+    report = compare_calibrated_models(
+        [row(i) for i in range(72)],
+        calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True,
+    )
+    assert (report.fit_count, report.calibration_count, report.test_count) == (40, 20, 12)
+    assert report.calibration_game_ids == tuple(f"g{i}" for i in range(40, 60))
+    assert report.test_game_ids == tuple(f"g{i}" for i in range(60, 72))
+    for model in (report.elo, report.logistic, report.xgboost):
+        assert model.uncalibrated.count == model.calibrated.count == 12
+        assert len(model.calibrated_probabilities) == 12
+        assert all(0 <= probability <= 1 for probability in model.calibrated_probabilities)
+    assert report.calibrated
+
+
+def test_final_labels_cannot_change_models_or_calibrators():
+    rows = [row(i) for i in range(72)]
+    calibration_cutoff, test_cutoff = cutoffs()
+    first = compare_calibrated_models(
+        rows, calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True,
+    )
+    changed = rows[:60] + [replace(r, home_won=1-r.home_won) for r in rows[60:]]
+    second = compare_calibrated_models(
+        changed, calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True,
+    )
+    for name in ("elo", "logistic", "xgboost"):
+        a, b = getattr(first, name), getattr(second, name)
+        assert a.uncalibrated_probabilities == pytest.approx(b.uncalibrated_probabilities)
+        assert a.calibrated_probabilities == pytest.approx(b.calibrated_probabilities)
+        assert a.slope == pytest.approx(b.slope)
+        assert a.intercept == pytest.approx(b.intercept)
+
+
+def test_one_final_feature_change_does_not_change_other_predictions():
+    rows = [row(i) for i in range(72)]
+    calibration_cutoff, test_cutoff = cutoffs()
+    first = compare_calibrated_models(
+        rows, calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True,
+    )
+    changed = rows[:-1] + [replace(
+        rows[-1], features=(("efficiency_difference", 1e8),
+                            ("optional_box", 1e8)),
+    )]
+    second = compare_calibrated_models(
+        changed, calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True,
+    )
+    for name in ("logistic", "xgboost"):
+        assert (getattr(first, name).calibrated_probabilities[:-1] ==
+                pytest.approx(getattr(second, name).calibrated_probabilities[:-1]))
+
+
+def test_delayed_labels_are_excluded_at_each_boundary():
+    rows = [row(i, delay=12 if i in (39, 59) else 3) for i in range(72)]
+    calibration_cutoff, test_cutoff = cutoffs()
+    report = compare_calibrated_models(
+        rows, calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True, min_calibration=10,
+    )
+    assert report.fit_count == 39
+    assert report.calibration_count == 19
+    assert report.unavailable_fit_labels == 1
+    assert report.unavailable_calibration_labels == 1
+
+
+def test_invalid_cutoffs_modes_and_samples_are_rejected():
+    rows = [row(i) for i in range(72)]
+    calibration_cutoff, test_cutoff = cutoffs()
+    with pytest.raises(ValueError, match="precede"):
+        chronological_calibration_split(
+            rows, calibration_cutoff=test_cutoff, test_cutoff=calibration_cutoff,
+            include_fixtures=True,
+        )
+    with pytest.raises(ValueError, match="mixed"):
+        chronological_calibration_split(
+            rows[:-1] + [replace(rows[-1], is_fixture=False)],
+            calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+            include_fixtures=True,
+        )
+    one_class = rows[:40] + [replace(r, home_won=1) for r in rows[40:60]] + rows[60:]
+    with pytest.raises(ValueError, match="insufficient"):
+        compare_calibrated_models(
+            one_class, calibration_cutoff=calibration_cutoff,
+            test_cutoff=test_cutoff, include_fixtures=True,
+        )
+
+
+def capture(day, game_id, *, final=False, home_won=True, available=None):
+    tip = BASE + timedelta(days=day)
+    payload = dict(
+        id=game_id, season=2027, homeTeamId=1, awayTeamId=2,
+        startDate=tip.isoformat(), startTimeTbd=False, neutralSite=False,
+        status="final" if final else "scheduled",
+        homePoints=(80 if home_won else 70) if final else None,
+        awayPoints=(70 if home_won else 80) if final else None,
+    )
+    observed = available or tip + timedelta(hours=3 if final else -24)
+    return normalize_games(
+        [payload], observed_at=observed, d1_teams=D1, is_fixture=True,
+    )
+
+
+def test_dataset_builder_freezes_each_partition_label_view():
+    snapshots = (
+        capture(1, 1) + capture(1, 1, final=True) +
+        capture(1, 1, final=True, home_won=False, available=BASE + timedelta(days=4)) +
+        capture(5, 2) + capture(5, 2, final=True) +
+        capture(5, 2, final=True, home_won=False, available=BASE + timedelta(days=8)) +
+        capture(9, 3) + capture(9, 3, final=True, home_won=False)
+    )
+    fit, calibration, test = build_calibration_datasets(
+        snapshots, [],
+        [Decision("fixture:cbbd:1", BASE + timedelta(days=1)),
+         Decision("fixture:cbbd:2", BASE + timedelta(days=5)),
+         Decision("fixture:cbbd:3", BASE + timedelta(days=9))],
+        calibration_cutoff=BASE + timedelta(days=3),
+        test_cutoff=BASE + timedelta(days=7),
+        labels_as_of=BASE + timedelta(days=12), include_fixtures=True,
+    )
+    assert [r.home_won for r in fit.rows] == [1]
+    assert [r.home_won for r in calibration.rows] == [1]
+    assert [r.home_won for r in test.rows] == [0]
