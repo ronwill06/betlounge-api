@@ -204,7 +204,7 @@ def train_and_compare(rows: Iterable[TrainingRow], *, train_cutoff: datetime,
     pipe = make_pipeline(
         SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
         StandardScaler(),
-        LogisticRegression(C=regularization_c, penalty="l2", solver="lbfgs", max_iter=1000),
+        LogisticRegression(C=regularization_c, solver="lbfgs", max_iter=1000),
     )
     pipe.fit(matrix(train), [r.home_won for r in train])
     predictions = tuple(float(v) for v in pipe.predict_proba(matrix(test))[:, 1])

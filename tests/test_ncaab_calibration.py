@@ -4,9 +4,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.ncaab_calibration import (
+    CalibrationWindow,
     build_calibration_datasets,
     chronological_calibration_split,
     compare_calibrated_models,
+    evaluate_walk_forward_calibration,
 )
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_logistic import Decision, TrainingRow
@@ -158,3 +160,91 @@ def test_dataset_builder_freezes_each_partition_label_view():
     assert [r.home_won for r in fit.rows] == [1]
     assert [r.home_won for r in calibration.rows] == [1]
     assert [r.home_won for r in test.rows] == [0]
+
+
+def at_day(day):
+    return BASE + timedelta(days=day)
+
+
+@pytest.fixture
+def walk_forward_inputs():
+    snapshots = []
+    decisions = []
+    for day in range(1, 17):
+        snapshots.extend(capture(day, day))
+        snapshots.extend(capture(
+            day, day, final=True, home_won=day % 2 == 0,
+            available=at_day(12) if day == 10 else None,
+        ))
+        decisions.append(Decision(f"fixture:cbbd:{day}", at_day(day)))
+    windows = (
+        CalibrationWindow(at_day(4), at_day(8), at_day(11), at_day(11)),
+        CalibrationWindow(at_day(7), at_day(11), at_day(16), at_day(17)),
+    )
+    return snapshots, decisions, windows
+
+
+def walk_forward(inputs):
+    snapshots, decisions, windows = inputs
+    return evaluate_walk_forward_calibration(
+        iter(snapshots), iter(()), iter(decisions), windows=iter(windows),
+        include_fixtures=True, min_fit=2, min_calibration=2,
+    )
+
+
+def test_walk_forward_scores_unique_test_games_and_weights_by_coverage(walk_forward_inputs):
+    result = walk_forward(walk_forward_inputs)
+    first, second = result.folds
+    assert (first.fit_decisions, second.fit_decisions) == (3, 6)
+    assert (first.calibration_decisions, second.calibration_decisions) == (4, 4)
+    assert (first.test_decisions, second.test_decisions) == (3, 5)
+    assert first.report.test_game_ids == ("fixture:cbbd:8", "fixture:cbbd:9")
+    assert second.report.test_game_ids == tuple(f"fixture:cbbd:{i}" for i in range(11, 16))
+    assert "fixture:cbbd:8" in second.report.calibration_game_ids
+    assert "fixture:cbbd:10" not in second.report.calibration_game_ids
+    for name in ("elo", "logistic", "xgboost"):
+        for mode in ("uncalibrated", "calibrated"):
+            pooled = getattr(getattr(result, name), mode)
+            a = getattr(getattr(first.report, name), mode)
+            b = getattr(getattr(second.report, name), mode)
+            assert pooled.count == a.count + b.count == 7
+            for metric in ("brier", "log_loss", "accuracy"):
+                assert getattr(pooled, metric) == pytest.approx(
+                    (2 * getattr(a, metric) + 5 * getattr(b, metric)) / 7
+                )
+
+
+def test_walk_forward_later_scoring_cutoff_cannot_refit_models(walk_forward_inputs):
+    snapshots, decisions, windows = walk_forward_inputs
+    original = walk_forward(walk_forward_inputs)
+    revised = walk_forward((snapshots, decisions, (
+        replace(windows[0], labels_as_of=at_day(12.5)), windows[1],
+    )))
+    assert revised.folds[0].report.test_game_ids[-1] == "fixture:cbbd:10"
+    assert revised.folds[1] == original.folds[1]
+    for name in ("elo", "logistic", "xgboost"):
+        before = getattr(original.folds[0].report, name)
+        after = getattr(revised.folds[0].report, name)
+        assert before.uncalibrated_probabilities == after.uncalibrated_probabilities[:2]
+        assert before.calibrated_probabilities == after.calibrated_probabilities[:2]
+        assert (before.slope, before.intercept) == (after.slope, after.intercept)
+
+
+def test_walk_forward_rejects_overlapping_windows_and_duplicate_games(walk_forward_inputs):
+    snapshots, decisions, windows = walk_forward_inputs
+    overlap = replace(windows[1], test_cutoff=at_day(10))
+    for invalid in ((windows[0], overlap), windows[::-1]):
+        with pytest.raises(ValueError, match="disjoint test periods"):
+            walk_forward((snapshots, decisions, invalid))
+    with pytest.raises(ValueError, match="one decision per game"):
+        walk_forward((snapshots, decisions + [decisions[-1]], windows))
+    with pytest.raises(ValueError, match="at least one"):
+        walk_forward((snapshots, decisions, ()))
+
+
+def test_walk_forward_reports_window_if_fit_is_insufficient(walk_forward_inputs):
+    snapshots, decisions, windows = walk_forward_inputs
+    with pytest.raises(ValueError, match="fold starting 2026-11-09.*insufficient"):
+        evaluate_walk_forward_calibration(
+            snapshots, (), decisions, windows=windows, include_fixtures=True,
+        )
