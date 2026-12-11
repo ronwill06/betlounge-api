@@ -8,7 +8,7 @@ Use `build_calibration_datasets` to construct the three periods from independent
 
 Install the optional research dependencies with `python -m pip install -e '.[dev]'`. Run `python -m pytest tests/test_ncaab_calibration.py` and the full suite. Tests use synthetic fixtures only and cover delayed-label exclusion, frozen label views, common holdouts, repeatability and invariance to final-period labels.
 
-Real historical coverage, authorized box-score ingestion, calibration confidence intervals, model persistence and independent market benchmarking remain pending. No provider calls, credentials, trades, deployment or production API changes are part of this module.
+Real historical coverage, authorized box-score ingestion, model persistence and independent market benchmarking remain pending. No provider calls, credentials, trades, deployment or production API changes are part of this module.
 
 ## Walk-forward evaluation
 
@@ -27,3 +27,20 @@ weight. Compare decision counts with scored counts to see coverage. A fold
 with insufficient usable data fails with its test start and the reason.
 Pooled results describe this prespecified procedure. Reserve independent
 data for decisions about model selection or calibration settings.
+
+## Uncertainty in calibration score changes
+
+Pass a walk-forward report with at least five disjoint test windows to
+`app.ncaab_calibration_uncertainty.bootstrap_calibration_differences`. It
+reports the calibrated-minus-uncalibrated changes in Brier score and log
+loss for each model. Negative differences favor calibration. The point
+estimates are weighted by scored game count, as in the walk-forward report.
+
+Each bootstrap draw samples whole test windows with replacement, keeping
+the raw and calibrated scores paired and weighting by the games represented
+in the draw. The seed and number of draws are recorded. The 95% percentile
+intervals are exploratory and conditional on the existing fits. They
+preserve dependence within a window, while shared teams, seasons and
+overlapping training histories can induce dependence across windows. Five
+windows is an execution minimum. Real evaluation needs substantially more
+independent temporal coverage.

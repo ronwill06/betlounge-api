@@ -10,6 +10,7 @@ from app.ncaab_calibration import (
     compare_calibrated_models,
     evaluate_walk_forward_calibration,
 )
+from app.ncaab_calibration_uncertainty import bootstrap_calibration_differences
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_logistic import Decision, TrainingRow
 
@@ -248,3 +249,44 @@ def test_walk_forward_reports_window_if_fit_is_insufficient(walk_forward_inputs)
         evaluate_walk_forward_calibration(
             snapshots, (), decisions, windows=windows, include_fixtures=True,
         )
+
+
+def test_bootstrap_matches_game_weighted_holdout_with_stable_seed():
+    snapshots, decisions = [], []
+    for i in range(1, 23):
+        snapshots.extend(capture(i, i))
+        snapshots.extend(capture(i, i, final=True, home_won=i % 4 < 2))
+        decisions.append(Decision(f"fixture:cbbd:{i}", at_day(i)))
+    windows = tuple(
+        CalibrationWindow(at_day(start - 4), at_day(start),
+                          at_day(end), at_day(end))
+        for start, end in [(9, 11), (11, 14), (14, 17), (17, 19), (19, 23)]
+    )
+    report = evaluate_walk_forward_calibration(
+        snapshots, (), decisions, windows=windows,
+        include_fixtures=True, min_fit=2, min_calibration=2,
+    )
+    result = bootstrap_calibration_differences(report, resamples=300, seed=42)
+    assert result == bootstrap_calibration_differences(report, resamples=300, seed=42)
+    assert (result.fold_count, result.game_count, result.resamples, result.seed) == (5, 14, 300, 42)
+    for name in ("elo", "logistic", "xgboost"):
+        pooled = getattr(report, name)
+        bounds = getattr(result, name)
+        for metric in ("brier", "log_loss"):
+            interval = getattr(bounds, metric)
+            assert interval.difference == pytest.approx(
+                getattr(pooled.calibrated, metric) - getattr(pooled.uncalibrated, metric)
+            )
+            fold_differences = [
+                getattr(getattr(fold.report, name).calibrated, metric)
+                - getattr(getattr(fold.report, name).uncalibrated, metric)
+                for fold in report.folds
+            ]
+            assert interval.lower >= min(fold_differences) - 1e-12
+            assert interval.upper <= max(fold_differences) + 1e-12
+            assert interval.lower <= interval.upper
+
+    with pytest.raises(ValueError, match="five test folds"):
+        bootstrap_calibration_differences(replace(report, folds=report.folds[:4]))
+    with pytest.raises(ValueError, match="at least 200 resamples"):
+        bootstrap_calibration_differences(report, resamples=10)
