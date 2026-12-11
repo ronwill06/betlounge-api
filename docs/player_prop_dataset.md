@@ -265,3 +265,33 @@ The scored cohort excludes pushes and any prediction for which one
 variant assigns zero probability to both decisive outcomes. It reports
 those exclusions and retains the exact matched and scored quotes. This
 keeps probability score differences from reflecting different samples.
+
+### Importing archived player-prop prices
+
+Use `app.player_prop_quote_ingestion.normalize_player_prop_capture` to turn one
+authorized capture into the paired prices accepted by market comparisons
+and paper replay. Keep a separate capture for each sportsbook or market
+source. Supply a `SourceSnapshot` with dataset `player_prop_quotes`, the
+benchmark's stable source identifier as its provider, the original source
+and terms references, evidenced availability, and the SHA-256 digest from
+`sha256_rows` over the mapped JSON rows. Keep the original payload and its
+timestamp evidence privately. Use the first observation time if earlier
+availability cannot be independently substantiated.
+
+Each row contains the normalized `sport`, `game_id`, `player_id`, `market`,
+exact numeric `line`, timezone-aware ISO-8601 `quoted_at`, `over_decimal`,
+`under_decimal`, and `settlement` set to `over_under_equality_push`. Both prices
+must be from the same sportsbook, line and timestamped capture. Supply
+`settlement_rules_uri` for the applicable rule version. The caller verifies
+the source rights, rules and original provider-to-player/game mapping.
+Pick'em multipliers and markets with incompatible settlement are outside
+this contract.
+
+Pass the independently evidenced `PlayerDecision` records as `decisions`.
+The capture must be available before game start, and the schedule and
+identity evidence must be available by capture availability. Conflicting
+duplicates raise an error. Exact repeats are collapsed. Pass the result's
+`quotes` to the benchmark with `source=batch.manifest.provider`. The existing
+benchmark applies its exact line, freshness and strict decision cutoff
+checks, so a pregame capture that was first available at or after the
+forecast decision remains ineligible for that decision.
