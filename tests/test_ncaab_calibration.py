@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import pytest
 
+from app.historical_ingestion import AvailabilityBasis, SourceSnapshot, sha256_rows
 from app.ncaab_calibration import (
     CalibrationWindow,
     build_calibration_datasets,
@@ -20,6 +21,7 @@ from app.ncaab_market_benchmark import (
 )
 
 from app.ncaab_paper_uncertainty import bootstrap_paper_returns
+from app.ncaab_quote_ingestion import DATASET, SETTLEMENT, normalize_moneyline_capture
 from app.ncaab_paper_value import PaperExecutionCosts, evaluate_paper_moneylines
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -682,3 +684,44 @@ def test_moneyline_coverage_is_based_on_pregame_schedules_without_final_labels()
 
     with pytest.raises(ValueError, match="one decision per game"):
         audit_pregame_moneyline_coverage(snapshots, decisions + decisions[:1], quotes, **settings)
+
+
+def test_moneyline_capture_retains_evidence_and_enters_pregame_audit():
+    schedules = capture(1, 1)
+    schedule, = schedules
+    available = at_day(1) - timedelta(minutes=15)
+    row = dict(
+        game_id=schedule.game_id, home_id=schedule.home_id, away_id=schedule.away_id,
+        quoted_at=(available - timedelta(minutes=5)).isoformat(),
+        home_decimal=1.5, away_decimal=2.6, settlement=SETTLEMENT,
+    )
+
+    def manifest(rows, as_of=available):
+        return SourceSnapshot(
+            "fixture-book", DATASET, 1, "fixture://quote-capture", "fixture://terms",
+            as_of, as_of, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+
+    source = manifest([row, row])
+    batch = normalize_moneyline_capture(source, [row, row], schedules=schedules)
+    assert batch.manifest == source
+    quote, = batch.quotes
+    assert quote.available_at == available
+    assert quote.source == "fixture-book" and quote.is_fixture
+    audit = audit_pregame_moneyline_coverage(
+        schedules, [Decision(schedule.game_id, schedule.start)], batch.quotes,
+        source="fixture-book", max_quote_age=timedelta(hours=1), include_fixtures=True,
+    )
+    match, = audit.matched
+    assert match.quote == quote
+    with pytest.raises(ValueError, match="before tipoff"):
+        normalize_moneyline_capture(manifest([row], schedule.start), [row], schedules=schedules)
+    with pytest.raises(ValueError, match="digest"):
+        normalize_moneyline_capture(source, [row], schedules=schedules)
+    for rows, message in (
+        ([dict(row, home_id=schedule.away_id, away_id=schedule.home_id)], "home and away teams"),
+        ([dict(row, settlement="regulation")], "settlement"),
+        ([row, dict(row, away_decimal=2.8)], "conflicting paired prices"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            normalize_moneyline_capture(manifest(rows), rows, schedules=schedules)
