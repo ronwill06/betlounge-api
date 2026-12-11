@@ -176,3 +176,51 @@ def test_moneyline_archive_rejects_conflicts_and_sql_rewrites(tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             db.execute("UPDATE moneyline_captures SET payload='invalid'")
     assert store.moneyline_captures_before(source="test-book", as_of=TIP) == (original,)
+
+
+def test_offline_moneyline_import_uses_stored_schedule_and_is_idempotent(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("CBBD_API_KEY", raising=False)
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    available = TIP - timedelta(minutes=15)
+    row = dict(
+        game_id=schedule.game_id, home_id=schedule.home_id, away_id=schedule.away_id,
+        quoted_at=(available - timedelta(minutes=1)).isoformat(),
+        home_decimal=2.2, away_decimal=1.8, settlement=SETTLEMENT,
+    )
+    manifest = dict(
+        provider="test-book", dataset=DATASET, version=1,
+        source_uri="https://example.test/private-quotes",
+        terms_uri="https://example.test/terms", observed_at=available.isoformat(),
+        available_at=available.isoformat(),
+        availability_basis=AvailabilityBasis.FIRST_OBSERVED_AT.value,
+        content_sha256=sha256_rows([row]), is_fixture=False,
+    )
+    data = {"manifest": manifest, "rows": [row]}
+    path = tmp_path / "moneylines.json"
+    path.write_text(json.dumps(data))
+    args = ["--db", str(store.path), "import-moneylines", "--file", str(path)]
+
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert "private-quotes" not in capsys.readouterr().err
+    assert store.moneyline_captures_before(source="test-book", as_of=TIP) == ()
+
+    store.append([schedule])
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "inserted": True, "quotes": 1, "available_at": available.isoformat(),
+    }
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] is False
+    capture, = store.moneyline_captures_before(source="test-book", as_of=TIP)
+    assert capture.manifest.content_sha256 == manifest["content_sha256"]
+    assert capture.quotes[0].home_decimal == 2.2
+
+    data["rows"][0]["away_decimal"] = 1.9
+    path.write_text(json.dumps(data))
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert store.moneyline_captures_before(source="test-book", as_of=TIP) == (capture,)

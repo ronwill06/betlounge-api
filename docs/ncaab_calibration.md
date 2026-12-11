@@ -178,3 +178,19 @@ excluded. Separate real and fixture queries, and pass the recovered
 quotes through the benchmark's per-decision visibility and age checks.
 The database preserves caller-supplied provenance and does not establish
 whether an archive is authorized or its availability evidence is correct.
+
+To load a mapped archive from the terminal, put the `SourceSnapshot`
+fields in the file's `manifest` object and the paired price records in
+`rows`. Use ISO-8601 strings with offsets for both manifest timestamps
+and the enum value for `availability_basis`. The digest is the output
+of `sha256_rows` for the mapped `rows` array, in its original order.
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  import-moneylines --file ~/.betlounge-private/moneyline-capture.json
+```
+
+The command uses the selected database's existing pregame schedule
+archive. It prints the insertion status, quote count and availability
+time. An exact retry is reported as already stored. The import can run
+offline without a provider API key.
