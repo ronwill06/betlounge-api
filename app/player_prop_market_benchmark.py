@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import isfinite
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from .market_quotes import latest_visible_quote, normalized_two_way_probability
 from .player_prop_dataset import PlayerDecision
@@ -70,7 +70,7 @@ class PregamePlayerPropCoverage:
 
 def audit_pregame_player_prop_coverage(
     decisions: Iterable[PlayerDecision], quotes: Iterable[PlayerPropQuote], *,
-    source: str, line: float, max_quote_age: timedelta,
+    source: str, line: float | Mapping[PlayerDecision, float], max_quote_age: timedelta,
     include_fixtures: bool = False,
 ) -> PregamePlayerPropCoverage:
     """Audit exact-line quote coverage at each original pregame decision.
@@ -79,9 +79,8 @@ def audit_pregame_player_prop_coverage(
     before each decision and enforces the same age, source, identity and
     fixture rules as the market benchmark.
     """
-    if (not isinstance(source, str) or not source.strip()
-            or not isfinite(line) or max_quote_age <= timedelta(0)):
-        raise ValueError("quote source, finite line and positive maximum age required")
+    if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
+        raise ValueError("quote source and positive maximum age required")
     if type(include_fixtures) is not bool:
         raise ValueError("fixture mode must be boolean")
     decisions = tuple(decisions)
@@ -91,11 +90,21 @@ def audit_pregame_player_prop_coverage(
     if any(decision.is_fixture != include_fixtures for decision in decisions):
         raise ValueError("decision and fixture modes disagree")
 
-    key_set = set(keys)
+    if isinstance(line, Mapping):
+        if set(line) != set(decisions):
+            raise ValueError("supply exactly one line per decision")
+        decision_lines = tuple(line[decision] for decision in decisions)
+    else:
+        if not isfinite(line):
+            raise ValueError("quote lines must be finite")
+        decision_lines = (line,) * len(decisions)
+    if any(not isfinite(value) for value in decision_lines):
+        raise ValueError("quote lines must be finite")
+    lines_by_key = dict(zip(keys, decision_lines, strict=True))
     by_market = defaultdict(list)
     for quote in quotes:
         key = (quote.player_id, quote.game_id, quote.market)
-        if key in key_set and quote.source == source and quote.line == line:
+        if quote.source == source and quote.line == lines_by_key.get(key):
             by_market[key].append(quote)
 
     missing, matched = [], []

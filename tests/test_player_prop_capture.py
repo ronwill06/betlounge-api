@@ -660,6 +660,54 @@ def test_cli_audits_stored_quotes_at_each_original_decision(tmp_path, capsys):
     )
 
 
+@pytest.mark.parametrize("command", ["audit", "audit-readiness"])
+def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys, command):
+    data = capture_data()
+    row, = data["rows"]
+    decision, = data["decisions"]
+    second_player = "nba:nba_stats:player:p2"
+    early_player = "nba:nba_stats:player:p3"
+    data["rows"].extend([
+        {**row, "player_id": second_player, "line": 18.5},
+        {**row, "player_id": early_player, "line": 10.5},
+        {**row, "line": 21.5, "quoted_at": AVAILABLE.isoformat()},
+    ])
+    data["decisions"].extend([
+        {**decision, "player_id": second_player},
+        {**decision, "player_id": early_player, "as_of": AVAILABLE.isoformat()},
+    ])
+    data["manifest"]["content_sha256"] = sha256_rows(data["rows"])
+    argv = arguments(tmp_path)
+    (tmp_path / "capture.json").write_text(json.dumps(data))
+    assert main(argv) == 0
+    capsys.readouterr()
+
+    path = tmp_path / "decisions.json"
+    decisions = [
+        {**item, "line": line} for item, line in zip(data["decisions"], (20.5, 18.5, 10.5))
+    ]
+    path.write_text(json.dumps(decisions))
+    args = [*argv[:2], command, "--decisions", str(path), "--source", "fixture-book",
+            "--decision-lines", "--max-quote-age-minutes", "30", "--fixtures"]
+    if command == "audit-readiness":
+        args.extend(["--labels-as-of", (TIP + timedelta(hours=2)).isoformat()])
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["matched_quotes"], report["missing_quotes"]) == (2, 1)
+
+    decisions[0]["line"] = 22.5
+    path.write_text(json.dumps(decisions))
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["matched_quotes"], report["missing_quotes"]) == (1, 2)
+
+    decisions[0].pop("line")
+    path.write_text(json.dumps(decisions))
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "Player-prop audit failed" in capsys.readouterr().err
+
+
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):
     argv = arguments(tmp_path)
     assert main(argv) == 0

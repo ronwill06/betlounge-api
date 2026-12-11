@@ -495,6 +495,13 @@ fit a model, make network requests or print private identifiers. Missing quote
 coverage is not imputed; it remains an explicit blocker for representative
 market backtesting.
 
+To audit different lines on the same slate, add a finite numeric `line` to
+each item in the decisions JSON and use `--decision-lines` in place of
+`--line`. This works for both `audit` and `audit-readiness`. Record each line
+with its original decision so the audit can check that exact line using the
+existing pregame cutoff and freshness rule. The command does not select a
+line from the quote or outcome archive.
+
 ### Joint backtest-readiness audit
 
 After importing outcomes and paired prices, measure their overlap on the same

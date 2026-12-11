@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from .player_prop_dataset import (
     PlayerDecision, PlayerOutcomeCoverage, audit_player_outcome_coverage,
@@ -27,7 +27,7 @@ class PlayerPropBacktestReadiness:
 def audit_player_prop_backtest_readiness(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision],
     quotes: Iterable[PlayerPropQuote], *, labels_as_of: datetime,
-    source: str, line: float, max_quote_age: timedelta,
+    source: str, line: float | Mapping[PlayerDecision, float], max_quote_age: timedelta,
     include_fixtures: bool = False,
 ) -> PlayerPropBacktestReadiness:
     """Find the exact decision cohort with both frozen outcomes and prices."""

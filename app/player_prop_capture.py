@@ -10,7 +10,7 @@ from .endzone_player_props import (
     DEFAULT_MARKET as ENDZONE_DEFAULT_MARKET, ENDZONE_MARKETS,
     inspect_endzone_timing, map_endzone_yardage,
 )
-from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, sha256_rows
+from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, _number, sha256_rows
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
@@ -166,23 +166,35 @@ def _decision_rows(rows: object) -> tuple[PlayerDecision, ...]:
     return tuple(_decision(row) for row in rows)
 
 
-def _decisions(path: Path) -> tuple[PlayerDecision, ...]:
-    return _decision_rows(json.loads(path.read_text(encoding="utf-8")))
+def _audit_inputs(
+    path: Path, line: float | None,
+) -> tuple[tuple[PlayerDecision, ...], float | dict[PlayerDecision, float]]:
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if line is not None:
+        return _decision_rows(rows), line
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) for row in rows)):
+        raise ValueError("a nonempty decisions array is required")
+    decisions = tuple(_decision({k: v for k, v in row.items() if k != "line"}) for row in rows)
+    return decisions, {
+        decision: _number(row["line"], "line")
+        for decision, row in zip(decisions, rows, strict=True)
+    }
 
 
 def audit_quotes(
-    *, db: Path, path: Path, source: str, line: float,
+    *, db: Path, path: Path, source: str, line: float | None,
     max_quote_age: timedelta, include_fixtures: bool,
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
-    decisions = _decisions(path)
+    decisions, lines = _audit_inputs(path, line)
     cutoff = max(decision.as_of for decision in decisions)
     captures = PlayerSnapshotStore(db).player_prop_captures_before(
         source=source, as_of=cutoff, include_fixtures=include_fixtures,
     )
     quotes = tuple(quote for capture in captures for quote in capture.quotes)
     coverage = audit_pregame_player_prop_coverage(
-        decisions, quotes, source=source, line=line,
+        decisions, quotes, source=source, line=lines,
         max_quote_age=max_quote_age, include_fixtures=include_fixtures,
     )
     return {
@@ -218,10 +230,10 @@ def _readiness_by_month(
 
 def audit_readiness(
     *, db: Path, path: Path, labels_as_of: datetime, source: str,
-    line: float, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
+    line: float | None, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
-    decisions = _decisions(path)
+    decisions, lines = _audit_inputs(path, line)
     cutoff = max(decision.as_of for decision in decisions)
     store = PlayerSnapshotStore(db)
     captures = store.player_prop_captures_before(
@@ -230,7 +242,7 @@ def audit_readiness(
     quotes = tuple(quote for capture in captures for quote in capture.quotes)
     readiness = audit_player_prop_backtest_readiness(
         store, decisions, quotes, labels_as_of=labels_as_of,
-        source=source, line=line, max_quote_age=max_quote_age,
+        source=source, line=lines, max_quote_age=max_quote_age,
         include_fixtures=include_fixtures,
     )
     outcomes, quote_coverage = readiness.outcome_coverage, readiness.quote_coverage
@@ -279,7 +291,9 @@ def main(argv=None) -> int:
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
-    audit.add_argument("--line", type=float, required=True)
+    audit_line = audit.add_mutually_exclusive_group(required=True)
+    audit_line.add_argument("--line", type=float)
+    audit_line.add_argument("--decision-lines", action="store_true", help="Use the line on each decision")
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
     readiness = sub.add_parser(
@@ -288,7 +302,11 @@ def main(argv=None) -> int:
     readiness.add_argument("--decisions", type=Path, required=True)
     readiness.add_argument("--labels-as-of", type=instant, required=True)
     readiness.add_argument("--source", required=True)
-    readiness.add_argument("--line", type=float, required=True)
+    readiness_line = readiness.add_mutually_exclusive_group(required=True)
+    readiness_line.add_argument("--line", type=float)
+    readiness_line.add_argument(
+        "--decision-lines", action="store_true", help="Use the line on each decision",
+    )
     readiness.add_argument("--max-quote-age-minutes", type=int, required=True)
     readiness.add_argument("--fixtures", action="store_true")
     readiness.add_argument(
