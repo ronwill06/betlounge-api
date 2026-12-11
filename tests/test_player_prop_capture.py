@@ -4,7 +4,7 @@ import json
 import pytest
 
 from app.historical_ingestion import (
-    AvailabilityBasis, NbaGameLogAdapter, SourceSnapshot, sha256_rows,
+    AvailabilityBasis, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot, sha256_rows,
 )
 from app.player_prop_capture import main
 from app.player_snapshot_store import PlayerSnapshotStore
@@ -97,6 +97,83 @@ def odds_api_arguments(tmp_path, data):
     path.write_text(json.dumps(data))
     db = tmp_path / "private" / "players.sqlite3"
     return db, ["--db", str(db), "import-odds-api", "--file", str(path)]
+
+
+def nfl_odds_api_data():
+    data = odds_api_data()
+    game_id = "nfl:nflverse:game:g1"
+    player_id = "nfl:nflverse:player:p1"
+    data.update(market_key="player_pass_yds", game_id=game_id,
+                players={"Example Player": player_id})
+    data["decisions"][0].update(
+        sport="NFL", provider="nflverse", dataset="player_stats",
+        game_id=game_id, player_id=player_id, market="passing_yards",
+    )
+    event = data["snapshot"]["data"]
+    event["sport_key"] = "americanfootball_nfl"
+    market = event["bookmakers"][0]["markets"][0]
+    market["key"] = "player_pass_yds"
+    for outcome in market["outcomes"]:
+        outcome["point"] = 245.5
+    data["snapshot_sha256"] = sha256_rows([data["snapshot"]])
+    return data
+
+
+def test_cli_matches_imported_passing_yards_quote_to_frozen_nflverse_outcome(tmp_path, capsys):
+    data = nfl_odds_api_data()
+    db, args = odds_api_arguments(tmp_path, data)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["quotes"] == 1
+
+    rows = [{
+        "game_id": "g1", "player_id": "p1", "game_start": TIP.isoformat(),
+        "passing_yards": 250, "attempts": 32, "played": True,
+    }]
+    postgame = TIP + timedelta(hours=4)
+    manifest = SourceSnapshot(
+        "nflverse", "player_stats", 1, "fixture://nfl-outcomes", "fixture://terms",
+        postgame, postgame, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+    )
+    store = PlayerSnapshotStore(db)
+    store.append(manifest, NflverseAdapter().normalize_player_stats(manifest, rows))
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(data["decisions"]))
+    audit = [
+        "--db", str(db), "audit-readiness", "--decisions", str(path),
+        "--source", "the-odds-api:example-book", "--line", "245.5",
+        "--max-quote-age-minutes", "30", "--fixtures", "--labels-as-of",
+    ]
+    assert main([*audit, postgame.isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["matched_quotes"] == 1 and report["matched_outcomes"] == 0
+    assert report["market_ready"] == 0
+    assert main([*audit, (postgame + timedelta(seconds=1)).isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["market_ready"] == report["efficiency_ready"] == 1
+
+
+@pytest.mark.parametrize("problem", ["wrong-sport", "wrong-decision-market",
+                                     "alternate-market", "unsupported-selector"])
+def test_cli_rejects_other_markets_for_passing_yards(tmp_path, capsys, problem):
+    data = nfl_odds_api_data()
+    event = data["snapshot"]["data"]
+    if problem == "wrong-sport":
+        event["sport_key"] = "americanfootball_ncaaf"
+    elif problem == "wrong-decision-market":
+        data["decisions"][0]["market"] = "rushing_yards"
+    elif problem == "alternate-market":
+        event["bookmakers"][0]["markets"][0]["key"] = "player_pass_yds_alternate"
+    else:
+        data["market_key"] = "player_pass_yds_alternate"
+    data["snapshot_sha256"] = sha256_rows([data["snapshot"]])
+    db, args = odds_api_arguments(tmp_path, data)
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 1
+    assert not db.exists()
+    assert capsys.readouterr().err == (
+        "Player-prop import failed. Check the private file and input schema.\n"
+    )
 
 
 def test_cli_imports_odds_api_exact_pair_from_one_book_and_retries(tmp_path, capsys):

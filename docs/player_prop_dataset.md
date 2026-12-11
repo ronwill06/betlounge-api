@@ -322,19 +322,23 @@ Keep the original authorized payload, mapping work and evidence privately.
 The importer verifies internal consistency and timing. It cannot establish
 source rights, identity mapping, timestamp authenticity or settlement rules.
 
-### Importing a saved Odds API NBA points snapshot
+### Importing a saved Odds API player-prop snapshot
 
 Use one saved [historical event odds response](https://the-odds-api.com/liveapi/guides/v4/#get-historical-event-odds)
-requested with `markets=player_points`, `oddsFormat=decimal` and ISO timestamps.
+requested with one supported market, `oddsFormat=decimal` and ISO timestamps.
 Keep it in a private JSON envelope with these fields:
 
 - `snapshot` contains the original response, and `snapshot_sha256` contains
   `sha256_rows([snapshot])`. Declare `odds_format` as `decimal`.
+- `market_key` selects `player_points` for NBA points (the default) or
+  `player_pass_yds` for NFL passing yards. Request the same full-game
+  over/under market from the provider.
 - `bookmaker` selects one exact provider bookmaker key. `event_id` and
   `game_id` map the provider's event ID to BetLounge's game ID. `players`
   maps the selected exact provider outcome descriptions to BetLounge player
-  IDs. Supply the matching NBA points `decisions` with independent
-  pregame schedule evidence.
+  IDs. Supply matching `decisions` with independent pregame schedule
+  evidence. For NFL passing yards, map to the game and player IDs used
+  by the selected NFL outcome source, such as nflverse.
 - `provenance` supplies `version`, `source_uri`, `terms_uri`, `observed_at`,
   `available_at`, `availability_basis` and `is_fixture` for the manifest.
   Use a unique version per bookmaker source and keep credentials out of
