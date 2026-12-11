@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
-from .endzone_player_props import map_endzone_passing_yards
+from .endzone_player_props import inspect_endzone_timing, map_endzone_passing_yards
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, sha256_rows
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision
@@ -243,6 +243,11 @@ def main(argv=None) -> int:
     endzone.add_argument(
         "--validate-only", action="store_true", help="Check the capture before accessing the ledger",
     )
+    inspect = sub.add_parser("inspect-endzone", help="Screen capture timing in a saved response")
+    inspect.add_argument("--snapshot-file", type=Path, required=True)
+    inspect.add_argument("--snapshot-sha256", required=True)
+    inspect.add_argument("--decision-lead-minutes", type=int, required=True)
+    inspect.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -272,6 +277,13 @@ def main(argv=None) -> int:
                 db=args.db, path=args.file, validate_only=args.validate_only,
                 snapshot_path=args.snapshot_file,
             )
+        elif args.command == "inspect-endzone":
+            result = inspect_endzone_timing(
+                json.loads(args.snapshot_file.read_text(encoding="utf-8")),
+                snapshot_sha256=args.snapshot_sha256,
+                decision_lead=timedelta(minutes=args.decision_lead_minutes),
+                max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
+            )
         elif args.command == "audit":
             result = audit_quotes(
                 db=args.db, path=args.decisions, source=args.source, line=args.line,
@@ -289,7 +301,7 @@ def main(argv=None) -> int:
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):
-        action = "import" if args.command.startswith("import") else "audit"
+        action = args.command.split("-", 1)[0]
         parser.exit(1, f"Player-prop {action} failed. Check the private file and input schema.\n")
     return 0
 
