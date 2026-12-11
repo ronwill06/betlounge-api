@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from math import isfinite
 from typing import Iterable
 
+from .market_quotes import latest_visible_quote, normalized_two_way_probability
 from .ncaab_calibration import (
     CalibrationMetrics, CalibrationReport, CalibrationWindow,
     WalkForwardCalibrationReport, pool_metrics,
@@ -37,8 +38,7 @@ class MoneylineQuote:
 
     @property
     def home_probability(self) -> float:
-        home, away = 1 / self.home_decimal, 1 / self.away_decimal
-        return home / (home + away)
+        return normalized_two_way_probability(self.home_decimal, self.away_decimal)
 
 
 @dataclass(frozen=True)
@@ -85,19 +85,15 @@ def benchmark_moneyline(
 
     positions, matched, missing, labels = [], [], [], []
     for position, game in enumerate(report.test_games):
-        eligible = {}
-        for quote in by_game[game.game_id]:
-            if (quote.is_fixture != game.is_fixture or quote.available_at >= game.decision_at
-                    or game.decision_at - quote.quoted_at > max_quote_age):
-                continue
-            key = (quote.quoted_at, quote.available_at)
-            if eligible.setdefault(key, quote) != quote:
-                raise ValueError(f"conflicting quotes for {game.game_id}")
-        if not eligible:
+        quote = latest_visible_quote(
+            by_game[game.game_id], as_of=game.decision_at, max_quote_age=max_quote_age,
+            is_fixture=game.is_fixture, market_id=game.game_id,
+        )
+        if quote is None:
             missing.append(game.game_id)
             continue
         positions.append(position)
-        matched.append(eligible[max(eligible)])
+        matched.append(quote)
         labels.append(game.home_won)
 
     if not labels:
