@@ -8,6 +8,7 @@ import pytest
 
 from app.historical_ingestion import (
     AvailabilityBasis,
+    MlbGameTotalsAdapter,
     MlbStatcastAdapter,
     NbaGameLogAdapter,
     NflverseAdapter,
@@ -261,3 +262,38 @@ def test_snapshot_rejects_fixture_label_mismatch():
             snapshot,
             source_uri="https://example.test/statcast.csv",
         )
+
+
+def test_mlb_game_totals_preserve_explicit_zeros_and_optional_counts():
+    fixture, _ = load_fixture("mlb_statcast.json")
+    row = dict(game_id="doubleheader-2", player_id="batter", played=True, is_final=True,
+               game_start="2025-06-01T23:30:00+00:00", plate_appearances=4, hits=0)
+    pitcher = dict(row, player_id="pitcher", plate_appearances=None, hits=None,
+                   batters_faced=18, pitcher_strikeouts=6)
+    inactive = dict(row, player_id="bench", played=False)
+    rows = [row, row.copy(), pitcher, inactive]
+    manifest = replace(
+        fixture, provider="fixture_box_scores", dataset=MlbGameTotalsAdapter.DATASET,
+        content_sha256=sha256_rows(rows),
+        observed_at=datetime(2025, 6, 2, 6, tzinfo=timezone.utc),
+        available_at=datetime(2025, 6, 2, 6, tzinfo=timezone.utc),
+    )
+    observations = MlbGameTotalsAdapter().normalize(manifest, iter(rows))
+    assert {r.market: r.value for r in observations} == {
+        "plate_appearances": 4, "hits": 0, "batters_faced": 18, "pitcher_strikeouts": 6,
+    }
+    assert {r.game_id for r in observations} == {"mlb:fixture_box_scores:game:doubleheader-2"}
+    assert {r.snapshot_id for r in observations} == {manifest.snapshot_id}
+    with pytest.raises(ValueError, match="digest"):
+        MlbGameTotalsAdapter().normalize(manifest, rows[:1])
+
+    for invalid, message in (
+        ([dict(row, plate_appearances=3.5)], "integer count"),
+        ([dict(pitcher, batters_faced=-3)], "integer count"),
+        ([dict(row, is_final=False)], "final game"),
+        ([row, dict(row, hits=1)], "conflicting duplicate"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            MlbGameTotalsAdapter().normalize(
+                replace(manifest, content_sha256=sha256_rows(invalid)), invalid,
+            )

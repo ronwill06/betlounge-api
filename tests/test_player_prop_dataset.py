@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.historical_ingestion import (
-    AvailabilityBasis, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
+    AvailabilityBasis, MlbGameTotalsAdapter, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
@@ -416,3 +416,34 @@ def test_probability_shrinkage_requires_a_usable_prior(store):
             store, (), line=20, prior_start=day(1), test_cutoff=day(3), labels_as_of=day(9),
             include_fixtures=True,
         )
+
+
+def test_mlb_game_total_opportunities_pair_with_frozen_outcomes(store):
+    adapter = MlbGameTotalsAdapter()
+    for version, game, available, appearances, hits in (
+        (1, 0, 0.2, 4, 2), (2, 1, 1.2, 5, 1), (3, 1, 4, 3, 2), (4, 5, 5.2, 4, 1),
+    ):
+        rows = [dict(game_id=str(game), player_id="p", game_start=day(game).isoformat(),
+                     is_final=True, played=True, plate_appearances=appearances, hits=hits)]
+        snapshot = SourceSnapshot(
+            "fixture_box_scores", adapter.DATASET, version,
+            "fixture://mlb-box", "fixture://terms", day(available), day(available),
+            AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(snapshot, adapter.normalize(snapshot, rows))
+    decisions = [
+        PlayerDecision(
+            "MLB", "fixture_box_scores", adapter.DATASET, "mlb:fixture_box_scores:player:p",
+            f"mlb:fixture_box_scores:game:{game}", "hits", day(game), day(game),
+            day(game - 0.1), "fixture://schedule", True,
+        )
+        for game in (1, 5)
+    ]
+    datasets = split(store, decisions)
+    train, test = datasets.train.rows[0], datasets.test.rows[0]
+    assert train.opportunity.value == 5
+    assert train.efficiency_label == pytest.approx(1 / 5)
+    assert train.features.efficiency_per_opportunity == pytest.approx(2 / 4)
+    assert test.features.efficiency_per_opportunity == pytest.approx(4 / 7)
+    assert test.opportunity.value == 4
+    assert test.efficiency_label == pytest.approx(1 / 4)

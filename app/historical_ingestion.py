@@ -489,6 +489,50 @@ class NflverseAdapter:
         return sorted(output, key=lambda item: item.logical_key)
 
 
+class MlbGameTotalsAdapter:
+    """Normalize caller-mapped final box-score totals from an authorized source."""
+
+    DATASET = "mlb_player_game_totals"
+    MARKETS = (
+        "plate_appearances", "hits", "total_bases", "home_runs", "batter_strikeouts",
+        "walks", "batters_faced", "pitcher_strikeouts", "hits_allowed",
+    )
+
+    def normalize(
+        self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
+    ) -> list[NormalizedObservation]:
+        if snapshot.dataset != self.DATASET:
+            raise ValueError(f"snapshot dataset must be {self.DATASET}")
+        rows = tuple(rows)
+        if sha256_rows(rows) != snapshot.content_sha256:
+            raise ValueError("snapshot content digest does not match supplied rows")
+        starts = {}
+        output = []
+        for row in _dedupe_rows(rows, ("game_id", "player_id")):
+            if row.get("is_final") is not True or type(row.get("played")) is not bool:
+                raise ValueError("final game and explicit participation status required")
+            if not row["played"]:
+                continue
+
+            game_id = _identifier(row["game_id"], "game_id")
+            player_id = _identifier(row["player_id"], "player_id")
+            start = _timestamp(row.get("game_start"), "game_start")
+            if starts.setdefault(game_id, start) != start:
+                raise ValueError("conflicting game_start values in MLB totals")
+            record_id = _source_id(snapshot.provider, snapshot.dataset, game_id, player_id)
+            for market in self.MARKETS:
+                if row.get(market) is None:
+                    continue
+                count = _number(row[market], market)
+                if count < 0 or not count.is_integer():
+                    raise ValueError(f"{market} must be a nonnegative integer count")
+                output.append(_observation(
+                    snapshot, sport="MLB", raw_game_id=game_id, raw_player_id=player_id,
+                    market=market, game_start=start, value=count, source_record_id=record_id,
+                ))
+        return sorted(output, key=lambda item: item.logical_key)
+
+
 class MlbStatcastAdapter:
     """Aggregate authorized Statcast pitch-event payloads; performs no fetching."""
 

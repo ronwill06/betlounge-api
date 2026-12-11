@@ -50,12 +50,12 @@ final stats, and an explicit pregame decision universe. This is not a
 market settlement or injury/DNP model.
 
 Defaults of 20 historical games and five recent games are inherited from
-the prior feature milestone. MLB plate appearances and batters faced remain
-unavailable in the current normalization adapter. No opportunity labels
-are invented for them.
+the prior feature milestone. MLB plate appearances and batters faced are
+available when explicitly present in an authorized final game-totals
+snapshot. The Statcast pitch-event stream still lacks these totals.
 
 The first offline benchmark uses supported NBA/NFL observations. Follow-up
-work includes authorized MLB opportunity data and evaluation of uncertainty
+work includes validating authorized MLB opportunity coverage and evaluating uncertainty
 and calibration on chronological unseen data.
 
 Run `python -m pytest tests/test_player_prop_dataset.py` and the full suite.
