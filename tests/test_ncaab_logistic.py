@@ -113,3 +113,20 @@ def test_insufficient_training_and_metrics():
     assert m.brier == .25
     assert m.log_loss == pytest.approx(.69314718)
     assert m.accuracy == .5
+
+
+def test_training_label_view_is_frozen_before_later_correction():
+    from app.ncaab_logistic import build_train_test_datasets
+    initial = capture(1, 1) + capture(1, 1, final=True)
+    correction = capture(1, 1, final=True, home_won=False,
+                         available=BASE + timedelta(days=4))
+    future = capture(5, 2) + capture(5, 2, final=True)
+    train, test = build_train_test_datasets(
+        initial + correction + future, [],
+        [Decision("fixture:cbbd:1", BASE + timedelta(days=1)),
+         Decision("fixture:cbbd:2", BASE + timedelta(days=5))],
+        train_cutoff=BASE + timedelta(days=3),
+        labels_as_of=BASE + timedelta(days=7), include_fixtures=True)
+    assert train.rows[0].home_won == 1
+    assert test.rows[0].home_won == 1
+    assert dict(test.rows[0].features)["home_win_rate"] == 0
