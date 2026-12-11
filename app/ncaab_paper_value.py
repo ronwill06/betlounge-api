@@ -10,12 +10,27 @@ from .ncaab_market_benchmark import MoneylineQuote, benchmark_walk_forward_money
 
 
 @dataclass(frozen=True)
+class PaperExecutionCosts:
+    fixed_units: Decimal = Decimal(0)
+    win_profit_rate: Decimal = Decimal(0)
+
+    def __post_init__(self):
+        for value in (self.fixed_units, self.win_profit_rate):
+            if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
+                raise ValueError("paper costs must be finite nonnegative Decimal values")
+        if self.win_profit_rate > 1:
+            raise ValueError("win-profit cost rate cannot exceed one")
+
+
+@dataclass(frozen=True)
 class PaperMoneylineDecision:
     quote: MoneylineQuote
     side: Literal["home", "away"]
     probability: float
     expected_units: Decimal
     realized_units: Decimal
+    expected_cost_units: Decimal = Decimal(0)
+    realized_cost_units: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -27,14 +42,17 @@ class PaperMoneylineReport:
     decisions: tuple[PaperMoneylineDecision, ...]
     expected_units: Decimal
     realized_units: Decimal
+    costs: PaperExecutionCosts = PaperExecutionCosts()
+    expected_cost_units: Decimal = Decimal(0)
+    realized_cost_units: Decimal = Decimal(0)
 
 
 def evaluate_paper_moneylines(
     report: WalkForwardCalibrationReport, quotes: Iterable[MoneylineQuote], *,
     source: str, max_quote_age: timedelta, model: Literal["elo", "logistic", "xgboost"],
-    minimum_expected_units: Decimal,
+    minimum_expected_units: Decimal, costs: PaperExecutionCosts = PaperExecutionCosts(),
 ) -> PaperMoneylineReport:
-    """Replay at most one hypothetical unit per game on unadjusted payout odds."""
+    """Replay at most one hypothetical unit per game, net of assumed costs."""
     if model not in ("elo", "logistic", "xgboost"):
         raise ValueError("unknown NCAAB model")
     if (not isinstance(minimum_expected_units, Decimal)
@@ -57,17 +75,25 @@ def evaluate_paper_moneylines(
             away_odds = Decimal(str(quote.away_decimal))
             home = Decimal(str(home_prob))
             away = 1 - home
-            home_ev = home * home_odds - 1
-            away_ev = away * away_odds - 1
+            home_win_cost = (home_odds - 1) * costs.win_profit_rate
+            away_win_cost = (away_odds - 1) * costs.win_profit_rate
+            home_ev = home * (home_odds - home_win_cost) - 1 - costs.fixed_units
+            away_ev = away * (away_odds - away_win_cost) - 1 - costs.fixed_units
             if max(home_ev, away_ev) <= minimum_expected_units:
                 continue
             if home_ev >= away_ev:
                 side, probability, odds, expected = "home", home, home_odds, home_ev
+                win_cost = home_win_cost
             else:
                 side, probability, odds, expected = "away", away, away_odds, away_ev
+                win_cost = away_win_cost
             won = game.home_won == (side == "home")
+            expected_cost = costs.fixed_units + probability * win_cost
+            realized_cost = costs.fixed_units + (win_cost if won else 0)
+            gross_result = odds - 1 if won else Decimal(-1)
             decisions.append(PaperMoneylineDecision(
-                quote, side, float(probability), expected, odds - 1 if won else Decimal(-1),
+                quote, side, float(probability), expected, gross_result - realized_cost,
+                expected_cost, realized_cost,
             ))
 
     return PaperMoneylineReport(
@@ -75,4 +101,7 @@ def evaluate_paper_moneylines(
         len(benchmark.pooled.matched_quotes), tuple(decisions),
         sum((d.expected_units for d in decisions), Decimal(0)),
         sum((d.realized_units for d in decisions), Decimal(0)),
+        costs,
+        sum((d.expected_cost_units for d in decisions), Decimal(0)),
+        sum((d.realized_cost_units for d in decisions), Decimal(0)),
     )

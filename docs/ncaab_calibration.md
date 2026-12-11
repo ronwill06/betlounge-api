@@ -88,14 +88,21 @@ sensitive to small samples. They do not include games with no eligible quote.
 `app.ncaab_paper_value.evaluate_paper_moneylines` replays at most one
 hypothetical unit per quote-matched game. Prespecify the calibrated model,
 source, maximum quote age, and nonnegative expected-return threshold
-before examining the holdout. A side qualifies only when its model
-probability times the quoted decimal odds, minus one, exceeds the
-threshold. If both sides qualify, the higher expected return wins, with
-home as the tie-breaker. Outcomes affect realized returns only.
+before examining the holdout. A side qualifies only when its expected
+return after the assumed costs exceeds the threshold. If both sides
+qualify, the higher net expected return wins, with home as the
+tie-breaker. Outcomes affect realized returns only.
+
+Set optional `PaperExecutionCosts` before evaluation. A fixed cost is
+charged on every hypothetical unit. A win-profit rate applies only to
+payout profit, excluding the returned stake. Expected cost averages the
+win-only charge using the forecast probability. The replay reports
+expected and realized net units as well as both cost totals. The default
+assumptions are zero costs. This sensitivity input models no particular
+provider fee schedule.
 
 Use verified two-way full-game winner quotes under the benchmark's
 timestamp rules. The reported totals assume the quoted payout was available
-for one unit. They omit fees, execution limits, taxes, and void or
-cancellation rules. Treat them as research results conditional on the
-eligible games and selected quotes. Real-data evaluation and independent
-validation are required before interpreting them as evidence of an edge.
+for one unit. They omit execution limits, taxes, and void or cancellation
+rules. Real-data evaluation and independent validation are required before
+interpreting them as evidence of an edge.
