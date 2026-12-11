@@ -7,7 +7,7 @@ from math import isfinite
 from typing import Iterable
 
 from .market_quotes import latest_visible_quote, normalized_two_way_probability
-from .player_prop_thresholds import ThresholdEvaluation
+from .player_prop_thresholds import ThresholdEvaluation, ThresholdPrediction
 from .probability_metrics import Metrics, metrics
 
 
@@ -53,11 +53,11 @@ class PropMarketBenchmark:
     market: Metrics | None
 
 
-def benchmark_player_prop_market(
+def match_player_prop_quotes(
     report: ThresholdEvaluation, quotes: Iterable[PlayerPropQuote], *,
     source: str, max_quote_age: timedelta,
-) -> PropMarketBenchmark:
-    """Compare two-way probabilities for an exact line whose equality pushes."""
+) -> Iterable[tuple[ThresholdPrediction, PlayerPropQuote]]:
+    """Match one eligible price pair to each original forecast decision."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
         raise ValueError("quote source and positive maximum age required")
     by_market = defaultdict(list)
@@ -65,17 +65,32 @@ def benchmark_player_prop_market(
         if quote.source == source and quote.line == report.line:
             by_market[quote.game_id, quote.player_id, quote.market].append(quote)
 
-    matched, labels, market_probabilities, model_probabilities = [], [], [], []
-    pushes = no_decisive_probability = 0
+    seen = set()
     for prediction in report.predictions:
         decision = prediction.decision
         key = (decision.game_id, decision.player_id, decision.market)
+        if key in seen:
+            raise ValueError("duplicate forecast market decision")
+        seen.add(key)
         quote = latest_visible_quote(
             by_market[key], as_of=decision.as_of, max_quote_age=max_quote_age,
             is_fixture=decision.is_fixture, market_id=key,
         )
         if quote is None:
             continue
+        yield prediction, quote
+
+
+def benchmark_player_prop_market(
+    report: ThresholdEvaluation, quotes: Iterable[PlayerPropQuote], *,
+    source: str, max_quote_age: timedelta,
+) -> PropMarketBenchmark:
+    """Compare two-way probabilities for an exact line whose equality pushes."""
+    matched, labels, market_probabilities, model_probabilities = [], [], [], []
+    pushes = no_decisive_probability = 0
+    for prediction, quote in match_player_prop_quotes(
+        report, quotes, source=source, max_quote_age=max_quote_age,
+    ):
         matched.append(quote)
         if prediction.outcome == "equal":
             pushes += 1

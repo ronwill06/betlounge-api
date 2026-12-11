@@ -222,3 +222,23 @@ classes absent during training. The calibration period needs at least
 the requested number of labeled decisions for trained classes and at
 least two such classes. Final held-out metrics and authorized real data
 are still needed to judge whether calibration helps.
+
+### Paper replay with pushes
+
+`app.player_prop_paper_value.evaluate_paper_player_props` uses the same
+pregame quote matching as the market benchmark. Choose a forecast
+variant, quote source, maximum age, net expected-unit threshold and
+cost assumptions before evaluating the holdout. The replay selects at
+most one hypothetical unit per player and statistic decision.
+
+Use only paired prices whose verified settlement rules return the stake
+when the statistic equals the line. Expected net units retain the
+unconditional win, loss and equality probabilities. A win pays quoted
+profit less the assumed win-profit cost, a loss loses one unit, and a
+push returns the stake. Any fixed cost is charged in all three cases.
+Selections use predictions and pregame prices. Observed outcomes enter
+only at settlement.
+
+Totals are conditional on matched quotes and the stated costs. Multiple
+players in a game can be correlated. The replay has no execution model
+and does not cover voids, limits or changes in player availability.
