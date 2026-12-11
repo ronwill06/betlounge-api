@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -16,6 +17,8 @@ from app.ncaab_logistic import Decision, TrainingRow, metrics
 from app.ncaab_market_benchmark import (
     MoneylineQuote, benchmark_moneyline, benchmark_walk_forward_moneyline,
 )
+
+from app.ncaab_paper_value import evaluate_paper_moneylines
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
 D1 = {2027: {1, 2}}
@@ -445,3 +448,55 @@ def test_walk_forward_reliability_weights_bins_by_games(walk_forward_inputs):
     )
     assert bin_.observed_win_rate == pytest.approx(2 / 3)
     assert benchmark_walk_forward_moneyline(report, (), **options).pooled.reliability is None
+
+
+def test_paper_moneylines_select_before_using_outcomes(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    first, second = report.folds
+    first = replace(first, report=replace(
+        first.report, elo=replace(first.report.elo, calibrated_probabilities=(0.75, 0.5)),
+    ))
+    second = replace(second, report=replace(
+        second.report, elo=replace(second.report.elo,
+                                  calibrated_probabilities=(0.25, 0.5, 0.75, 0.5, 0.5)),
+    ))
+    report = replace(report, folds=(first, second))
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=25),
+            available_at=at_day(i) if i == 13 else at_day(i) - timedelta(minutes=10),
+            home_decimal=odds, away_decimal=odds,
+        )
+        for i, odds in [(8, 2.0), (11, 2.0), (12, 2.4), (13, 2.0)]
+    ]
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1),
+                   model="elo", minimum_expected_units=Decimal("0.2"))
+    result = evaluate_paper_moneylines(report, iter(quotes), **options)
+    assert (result.holdout_games, result.quote_matched_games) == (7, 3)
+    assert [(d.quote.game_id, d.side) for d in result.decisions] == [
+        ("fixture:cbbd:8", "home"), ("fixture:cbbd:11", "away"),
+    ]
+    assert result.expected_units == 1
+    assert result.realized_units == 2
+
+    flipped = replace(report, folds=tuple(replace(fold, report=replace(
+        fold.report, test_games=tuple(replace(g, home_won=1 - g.home_won)
+                                      for g in fold.report.test_games),
+    )) for fold in report.folds))
+    checked = evaluate_paper_moneylines(flipped, quotes, **options)
+    assert checked.decisions == tuple(replace(d, realized_units=Decimal(-1))
+                                      for d in result.decisions)
+    assert checked.expected_units == result.expected_units
+    assert checked.realized_units == -2
+
+
+def test_paper_moneylines_handles_no_quotes_and_rejects_invalid_threshold(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1), model="elo")
+    result = evaluate_paper_moneylines(report, (), minimum_expected_units=Decimal(0), **options)
+    assert result.quote_matched_games == 0
+    assert result.decisions == ()
+    assert result.expected_units == result.realized_units == 0
+    with pytest.raises(ValueError, match="nonnegative"):
+        evaluate_paper_moneylines(report, (), minimum_expected_units=Decimal("-0.1"), **options)

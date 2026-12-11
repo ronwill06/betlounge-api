@@ -82,3 +82,20 @@ Walk-forward reports combine the underlying counts within each band. For
 example, a band containing 20 matched games contributes twice as much as
 the same band containing 10. These tables are descriptive and especially
 sensitive to small samples. They do not include games with no eligible quote.
+
+### Paper evaluation of a fixed policy
+
+`app.ncaab_paper_value.evaluate_paper_moneylines` replays at most one
+hypothetical unit per quote-matched game. Prespecify the calibrated model,
+source, maximum quote age, and nonnegative expected-return threshold
+before examining the holdout. A side qualifies only when its model
+probability times the quoted decimal odds, minus one, exceeds the
+threshold. If both sides qualify, the higher expected return wins, with
+home as the tie-breaker. Outcomes affect realized returns only.
+
+Use verified two-way full-game winner quotes under the benchmark's
+timestamp rules. The reported totals assume the quoted payout was available
+for one unit. They omit fees, execution limits, taxes, and void or
+cancellation rules. Treat them as research results conditional on the
+eligible games and selected quotes. Real-data evaluation and independent
+validation are required before interpreting them as evidence of an edge.
