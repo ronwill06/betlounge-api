@@ -206,6 +206,45 @@ def test_cli_validates_endzone_without_opening_ledger(tmp_path, capsys, monkeypa
     assert imported == report
 
 
+def test_cli_uses_saved_endzone_response_and_matches_embedded_import(tmp_path, capsys):
+    data = endzone_data()
+    db, args = endzone_arguments(tmp_path, data)
+    assert main([*args, "--validate-only"]) == 0
+    embedded = json.loads(capsys.readouterr().out)
+
+    raw_file = tmp_path / "response.json"
+    raw_file.write_text(json.dumps(data.pop("snapshot"), indent=2))
+    _, args = endzone_arguments(tmp_path, data)
+    args.extend(["--snapshot-file", str(raw_file)])
+    assert main([*args, "--validate-only"]) == 0
+    assert json.loads(capsys.readouterr().out) == embedded
+    assert not db.exists()
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        **{key: value for key, value in embedded.items() if key != "validated"},
+        "inserted": True,
+    }
+
+
+@pytest.mark.parametrize("problem", ["digest-mismatch", "two-snapshots", "missing-file"])
+def test_cli_rejects_unverified_endzone_response_file(tmp_path, capsys, problem):
+    data = endzone_data()
+    response = data["snapshot"] if problem == "two-snapshots" else data.pop("snapshot")
+    raw_file = tmp_path / "response.json"
+    if problem == "digest-mismatch":
+        response["data"]["props"][0]["line"] = 250.5
+    if problem != "missing-file":
+        raw_file.write_text(json.dumps(response))
+    db, args = endzone_arguments(tmp_path, data)
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--snapshot-file", str(raw_file), "--validate-only"])
+    assert exc.value.code == 1
+    assert not db.exists()
+    assert capsys.readouterr().err == (
+        "Player-prop import failed. Check the private file and input schema.\n"
+    )
+
+
 @pytest.mark.parametrize("validate_only", [False, True])
 @pytest.mark.parametrize("field,value", [
     ("captured_at", (AVAILABLE + timedelta(seconds=1)).isoformat()),
