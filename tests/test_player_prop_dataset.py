@@ -9,7 +9,9 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
-from app.player_prop_intervals import evaluate_rolling_intervals
+from app.player_prop_intervals import (
+    PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
+)
 from app.player_snapshot_store import PlayerSnapshotStore
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -282,3 +284,50 @@ def test_interval_rejects_insufficient_residuals_and_invalid_coverage(store):
         intervals(store, decisions, coverage=0.8)
     with pytest.raises(ValueError, match="nominal coverage"):
         intervals(store, decisions, coverage=float("nan"))
+
+
+def test_interval_walk_forward_refits_and_pools_disjoint_windows(store):
+    scores = [10, 30, 20, 60, 5, 25, 100, 25]
+    for game, points in enumerate(scores):
+        append_nba(store, game, day(game), points, version=game + 1, available=day(game + 0.2))
+    decisions = [decision(i, day(i)) for i in range(len(scores))]
+    windows = [
+        PlayerIntervalWindow(day(3), day(5), day(5)),
+        PlayerIntervalWindow(day(5), day(8), day(9)),
+    ]
+    report = evaluate_walk_forward_intervals(
+        store, iter(decisions), windows=iter(windows),
+        nominal_coverage=0.5, include_fixtures=True,
+    )
+    first, second = (fold.report for fold in report.folds)
+    assert (first.residual_count, second.residual_count) == (2, 4)
+    assert first.radius == 20
+    assert second.radius == 25
+    assert [p.game_id for p in first.intervals + second.intervals] == [
+        f"nba:nba_stats:game:{i}" for i in range(3, 8)
+    ]
+    assert report.holdout_decisions == report.holdout_labeled == report.scored_intervals == 5
+    assert report.observed_coverage == pytest.approx(2 / 5)
+    assert report.mean_width == 46
+
+    # A late scoring correction changes labels in the first fold view,
+    # without altering any earlier bound or the next fold's fitted radius.
+    append_nba(store, 3, day(3), 40, version=9, available=day(8.5))
+    revised = evaluate_walk_forward_intervals(
+        store, decisions, windows=[replace(windows[0], labels_as_of=day(9)), windows[1]],
+        nominal_coverage=0.5, include_fixtures=True,
+    )
+    assert revised.folds[0].report.intervals[0] == replace(first.intervals[0], actual=40)
+    assert revised.folds[1] == report.folds[1]
+    assert revised.observed_coverage == pytest.approx(3 / 5)
+
+
+def test_interval_walk_forward_rejects_overlap_and_reports_sparse_window(store):
+    windows = [
+        PlayerIntervalWindow(day(2), day(5), day(6)),
+        PlayerIntervalWindow(day(4), day(7), day(8)),
+    ]
+    with pytest.raises(ValueError, match="disjoint"):
+        evaluate_walk_forward_intervals(store, (), windows=windows)
+    with pytest.raises(ValueError, match="window starting 2026-11-03.*insufficient"):
+        evaluate_walk_forward_intervals(store, (), windows=windows[:1])

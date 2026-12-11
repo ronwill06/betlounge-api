@@ -82,3 +82,72 @@ def evaluate_rolling_intervals(
         train_cutoff, nominal_coverage, radius, count, datasets.test.decisions,
         len(datasets.test.rows), tuple(intervals), observed_coverage,
     )
+
+
+@dataclass(frozen=True)
+class PlayerIntervalWindow:
+    train_cutoff: datetime
+    test_end: datetime
+    labels_as_of: datetime
+
+    def __post_init__(self):
+        for cutoff in (self.train_cutoff, self.test_end, self.labels_as_of):
+            if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
+                raise ValueError("timezone-aware cutoffs required")
+        if not self.train_cutoff < self.test_end <= self.labels_as_of:
+            raise ValueError("cutoffs must satisfy train < test end <= labels")
+
+
+@dataclass(frozen=True)
+class PlayerIntervalFold:
+    window: PlayerIntervalWindow
+    report: PlayerIntervalReport
+
+
+@dataclass(frozen=True)
+class PlayerIntervalWalkForwardReport:
+    folds: tuple[PlayerIntervalFold, ...]
+    holdout_decisions: int
+    holdout_labeled: int
+    scored_intervals: int
+    observed_coverage: float | None
+    mean_width: float | None
+
+
+def evaluate_walk_forward_intervals(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    windows: Iterable[PlayerIntervalWindow], nominal_coverage: float = 0.8,
+    include_fixtures: bool = False, lookback: int = 20,
+) -> PlayerIntervalWalkForwardReport:
+    """Freeze one radius per cutoff and pool scores over disjoint test periods."""
+    windows = tuple(windows)
+    if not windows:
+        raise ValueError("at least one interval window is required")
+    if any(a.test_end > b.train_cutoff for a, b in zip(windows, windows[1:])):
+        raise ValueError("interval test windows must be ordered and disjoint")
+
+    decisions = tuple(decisions)
+    folds = []
+    for window in windows:
+        try:
+            report = evaluate_rolling_intervals(
+                store, (d for d in decisions if d.as_of < window.test_end),
+                train_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
+                nominal_coverage=nominal_coverage, include_fixtures=include_fixtures,
+                lookback=lookback,
+            )
+        except ValueError as exc:
+            raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
+        folds.append(PlayerIntervalFold(window, report))
+
+    scored = sum(len(fold.report.intervals) for fold in folds)
+    covered = sum(interval.covered for fold in folds for interval in fold.report.intervals)
+    total_width = sum(2 * fold.report.radius * len(fold.report.intervals) for fold in folds)
+    return PlayerIntervalWalkForwardReport(
+        tuple(folds),
+        sum(fold.report.holdout_decisions for fold in folds),
+        sum(fold.report.holdout_labeled for fold in folds),
+        scored,
+        covered / scored if scored else None,
+        total_width / scored if scored else None,
+    )
