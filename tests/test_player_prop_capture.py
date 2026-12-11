@@ -709,11 +709,11 @@ def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys,
     assert "Player-prop audit failed" in capsys.readouterr().err
 
 
-def test_cli_scores_market_on_frozen_decisive_outcomes_and_matched_lines(tmp_path, capsys):
+def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, capsys):
     data = capture_data()
     row, = data["rows"]
     decision, = data["decisions"]
-    stats = [(20.5, 25), (12.5, 10), (15, 15), (22.5, 31)]
+    stats = [(20, 25), (12.5, 10), (15, 15), (22.5, 31), (30, 32)]
     data["rows"] = []
     data["decisions"] = []
     audits, results = [], []
@@ -740,13 +740,27 @@ def test_cli_scores_market_on_frozen_decisive_outcomes_and_matched_lines(tmp_pat
     assert main(argv) == 0
     capsys.readouterr()
     frozen_at = TIP + timedelta(hours=1)
-    manifest = SourceSnapshot(
-        "nba_stats", "player_game_logs", 1, "fixture://outcomes", "fixture://terms",
-        frozen_at, frozen_at, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(results), True,
-    )
-    assert PlayerSnapshotStore(argv[1]).append(
-        manifest, NbaGameLogAdapter().normalize(manifest, results),
-    )
+    store = PlayerSnapshotStore(argv[1])
+
+    def append_results(version, available_at, rows):
+        manifest = SourceSnapshot(
+            "nba_stats", "player_game_logs", version, "fixture://outcomes", "fixture://terms",
+            available_at, available_at, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        assert store.append(manifest, NbaGameLogAdapter().normalize(manifest, rows))
+
+    history = [
+        {
+            "GAME_ID": f"history-{index}", "PLAYER_ID": player_id,
+            "GAME_START": (TIP - timedelta(days=index)).isoformat(), "PTS": points, "MIN": 30,
+        }
+        for player_id, values in (("p1", [19, 20, 21, 22, 23]), ("p5", [30, 30, 30, 30, 30]))
+        for index, points in enumerate(values, 1)
+    ]
+    append_results(1, TIP - timedelta(hours=1), history)
+    # This revision becomes available at the exact decision cutoff and must be excluded.
+    append_results(2, TIP - timedelta(minutes=5), [{**history[0], "PTS": 29}])
+    append_results(3, frozen_at, results)
     path = tmp_path / "decisions.json"
     path.write_text(json.dumps(audits))
     args = [
@@ -757,16 +771,46 @@ def test_cli_scores_market_on_frozen_decisive_outcomes_and_matched_lines(tmp_pat
     assert main([*args, (frozen_at + timedelta(seconds=1)).isoformat()]) == 0
     baseline = json.loads(capsys.readouterr().out)["market_score"]
     assert baseline == {
-        "matched_count": 3, "push_count": 1, "scored_count": 2,
+        "matched_count": 4, "push_count": 1, "scored_count": 3,
         "market": {
-            "count": 2, "brier": pytest.approx((1 / 9 + 1 / 4) / 2),
-            "log_loss": pytest.approx(-(log(2 / 3) + log(0.5)) / 2), "accuracy": 0.5,
+            "count": 3, "brier": pytest.approx((1 / 9 + 2 / 4) / 3),
+            "log_loss": pytest.approx(-(log(2 / 3) + 2 * log(0.5)) / 3),
+            "accuracy": pytest.approx(2 / 3),
         },
     }
     assert main([*args, frozen_at.isoformat()]) == 0
     assert json.loads(capsys.readouterr().out)["market_score"] == {
         "matched_count": 0, "push_count": 0, "scored_count": 0, "market": None,
     }
+
+    frozen_cutoff = (frozen_at + timedelta(seconds=1)).isoformat()
+    paired_args = [*args, frozen_cutoff, "--compare-empirical", "--empirical-lookback", "5"]
+    assert main([*paired_args, "--empirical-min-samples", "5"]) == 0
+    paired = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert paired == {
+        "matched_count": 4, "push_count": 1, "insufficient_history_count": 1,
+        "all_push_history_count": 1, "scored_count": 1, "lookback": 5, "min_samples": 5,
+        "market": {
+            "count": 1, "brier": pytest.approx(1 / 9),
+            "log_loss": pytest.approx(-log(2 / 3)), "accuracy": 1,
+        },
+        "empirical": {
+            "count": 1, "brier": pytest.approx(1 / 16),
+            "log_loss": pytest.approx(-log(3 / 4)), "accuracy": 1,
+        },
+    }
+
+    assert main([*args, frozen_cutoff, "--compare-empirical"]) == 0
+    empty = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert empty == {
+        "matched_count": 4, "push_count": 1, "insufficient_history_count": 3,
+        "all_push_history_count": 0, "scored_count": 0, "lookback": 30, "min_samples": 10,
+        "market": None, "empirical": None,
+    }
+
+    with pytest.raises(SystemExit):
+        main([*paired_args, "--empirical-min-samples", "6"])
+    assert "Player-prop audit failed" in capsys.readouterr().err
 
 
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):

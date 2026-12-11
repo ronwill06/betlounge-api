@@ -18,7 +18,7 @@ from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
     PlayerPropBacktestReadiness, audit_player_prop_backtest_readiness,
-    score_ready_player_prop_market,
+    compare_ready_player_prop_empirical, score_ready_player_prop_market,
 )
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -233,7 +233,8 @@ def _readiness_by_month(
 def audit_readiness(
     *, db: Path, path: Path, labels_as_of: datetime, source: str,
     line: float | None, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
-    score_market: bool = False,
+    score_market: bool = False, compare_empirical: bool = False,
+    empirical_lookback: int = 30, empirical_min_samples: int = 10,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     decisions, lines = _audit_inputs(path, line)
@@ -269,6 +270,11 @@ def audit_readiness(
         result["by_month"] = _readiness_by_month(decisions, readiness)
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
+    if compare_empirical:
+        result["empirical_comparison"] = asdict(compare_ready_player_prop_empirical(
+            store, readiness, include_fixtures=include_fixtures,
+            lookback=empirical_lookback, min_samples=empirical_min_samples,
+        ))
     return result
 
 
@@ -320,6 +326,12 @@ def main(argv=None) -> int:
     readiness.add_argument(
         "--score-market", action="store_true", help="Score the market on the audited cohort",
     )
+    readiness.add_argument(
+        "--compare-empirical", action="store_true",
+        help="Compare the market and historical baseline on the same decisive outcomes",
+    )
+    readiness.add_argument("--empirical-lookback", type=int, default=30)
+    readiness.add_argument("--empirical-min-samples", type=int, default=10)
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
@@ -353,6 +365,9 @@ def main(argv=None) -> int:
                 include_fixtures=args.fixtures,
                 by_month=args.by_month,
                 score_market=args.score_market,
+                compare_empirical=args.compare_empirical,
+                empirical_lookback=args.empirical_lookback,
+                empirical_min_samples=args.empirical_min_samples,
             )
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,

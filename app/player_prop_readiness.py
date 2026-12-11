@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import groupby
 from typing import Iterable, Mapping
 
 from .player_prop_dataset import (
@@ -14,6 +15,7 @@ from .player_prop_market_benchmark import (
 )
 from .player_snapshot_store import PlayerSnapshotStore
 from .probability_metrics import Metrics, metrics
+from .prop_forecasting import Observation, empirical_forecast
 
 
 @dataclass(frozen=True)
@@ -33,16 +35,33 @@ class ReadyPlayerPropMarketScore:
     market: Metrics | None
 
 
+@dataclass(frozen=True)
+class ReadyPlayerPropEmpiricalComparison:
+    matched_count: int
+    push_count: int
+    insufficient_history_count: int
+    all_push_history_count: int
+    scored_count: int
+    lookback: int
+    min_samples: int
+    market: Metrics | None
+    empirical: Metrics | None
+
+
+def _matched_decisions(readiness: PlayerPropBacktestReadiness):
+    outcomes = {match.decision: match.outcome.value for match in readiness.outcome_coverage.matched}
+    quotes = {match.decision: match.quote for match in readiness.quote_coverage.matched}
+    for decision in readiness.market_ready:
+        yield decision, quotes[decision], outcomes[decision]
+
+
 def score_ready_player_prop_market(
     readiness: PlayerPropBacktestReadiness,
 ) -> ReadyPlayerPropMarketScore:
     """Score paired market probabilities conditional on a decisive outcome."""
-    outcomes = {match.decision: match.outcome.value for match in readiness.outcome_coverage.matched}
-    quotes = {match.decision: match.quote for match in readiness.quote_coverage.matched}
     probabilities, labels = [], []
     pushes = 0
-    for decision in readiness.market_ready:
-        actual, quote = outcomes[decision], quotes[decision]
+    for _, quote, actual in _matched_decisions(readiness):
         if actual == quote.line:
             pushes += 1
             continue
@@ -51,6 +70,63 @@ def score_ready_player_prop_market(
     return ReadyPlayerPropMarketScore(
         len(readiness.market_ready), pushes, len(labels),
         metrics(probabilities, labels) if labels else None,
+    )
+
+
+def compare_ready_player_prop_empirical(
+    store: PlayerSnapshotStore, readiness: PlayerPropBacktestReadiness, *,
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+) -> ReadyPlayerPropEmpiricalComparison:
+    """Score the market and empirical history on the same decisive decisions."""
+    if type(lookback) is not int or type(min_samples) is not int or not 1 <= min_samples <= lookback:
+        raise ValueError("invalid sample requirements")
+
+    def history_cutoff(match):
+        decision = match[0]
+        return decision.as_of, decision.provider, decision.dataset
+
+    market, empirical, labels = [], [], []
+    pushes = insufficient_history = all_push_history = 0
+    decisive = []
+    for decision, quote, actual in _matched_decisions(readiness):
+        if actual == quote.line:
+            pushes += 1
+        else:
+            decisive.append((decision, quote, actual))
+
+    for (as_of, provider, dataset), matches in groupby(
+        sorted(decisive, key=history_cutoff), key=history_cutoff,
+    ):
+        history = [
+            Observation(row.sport, row.game_id, row.player_id, row.market,
+                        row.game_start, row.available_at, row.value)
+            for row in store.point_in_time(
+                provider=provider, dataset=dataset, as_of=as_of, include_fixtures=include_fixtures,
+            )
+        ]
+        for decision, quote, actual in matches:
+            forecast = empirical_forecast(
+                history, sport=decision.sport, player_id=decision.player_id, market=decision.market,
+                as_of=as_of, target_game_id=decision.game_id, line=quote.line,
+                lookback=lookback, min_samples=min_samples,
+            )
+            if forecast is None:
+                insufficient_history += 1
+                continue
+            decisive_probability = forecast.probability_over + forecast.probability_under
+            if decisive_probability == 0:
+                all_push_history += 1
+                continue
+            empirical.append(forecast.probability_over / decisive_probability)
+            market.append(quote.over_probability)
+            labels.append(int(actual > quote.line))
+
+    return ReadyPlayerPropEmpiricalComparison(
+        matched_count=len(readiness.market_ready), push_count=pushes,
+        insufficient_history_count=insufficient_history, all_push_history_count=all_push_history,
+        scored_count=len(labels), lookback=lookback, min_samples=min_samples,
+        market=metrics(market, labels) if labels else None,
+        empirical=metrics(empirical, labels) if labels else None,
     )
 
 
