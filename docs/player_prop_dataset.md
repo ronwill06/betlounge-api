@@ -207,3 +207,18 @@ without a calibration step. Its evaluation can be passed to the paired
 market benchmark when the actual quote uses the same line and settlement
 rules. Validate it on real point-in-time data before interpreting any
 difference in scores.
+
+For a separate chronological calibration comparison, use
+`compare_calibrated_threshold_probabilities`. Fit the classifier before
+`train_cutoff`, select a temperature on decisions from `[train_cutoff,
+test_cutoff)` with labels visible before `test_cutoff`, then score all
+methods on the same final decisions. The fixed temperature grid includes
+the original model. Calibration selects the lowest multiclass log loss
+and favors the original model in a tie. Final outcomes are used for
+scoring only.
+
+Temperature scaling reweights classes without giving probability to
+classes absent during training. The calibration period needs at least
+the requested number of labeled decisions for trained classes and at
+least two such classes. Final held-out metrics and authorized real data
+are still needed to judge whether calibration helps.

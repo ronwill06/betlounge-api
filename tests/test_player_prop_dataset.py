@@ -16,7 +16,7 @@ from app.player_prop_intervals import (
 from app.player_prop_market_benchmark import PlayerPropQuote, benchmark_player_prop_market
 from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_boosted_threshold_probabilities,
-    compare_empirical_shrinkage,
+    compare_calibrated_threshold_probabilities, compare_empirical_shrinkage,
     evaluate_empirical_threshold,
 )
 from app.player_prop_xgboost import compare_boosted_player_intervals, compare_boosted_player_outcomes
@@ -622,4 +622,47 @@ def test_boosted_thresholds_abstain_when_only_one_class_is_observed(store):
             store, [decision(i, day(i)) for i in range(4)], line=20,
             test_cutoff=day(4), labels_as_of=day(9), include_fixtures=True,
             min_samples=1, min_train=2,
+        )
+
+
+def test_calibrated_thresholds_freeze_temperature_before_final_holdout(store):
+    scores = [10, 20, 15, 34, 26, 35, 20, 12, 50, 25]
+    # Game 6 reports after game 7 and exactly at the test cutoff.
+    availability = {6: 8, 7: 7.8}
+    games = sorted(range(len(scores)), key=lambda i: availability.get(i, i + 0.2))
+    for version, game in enumerate(games, 1):
+        append_nba(store, game, day(game), scores[game], version=version,
+                   available=day(availability.get(game, game + 0.2)))
+    decisions = [decision(i, day(i)) for i in range(10)]
+    options = dict(
+        line=20, train_cutoff=day(4), test_cutoff=day(8), labels_as_of=day(13),
+        include_fixtures=True, min_samples=1, min_train=3, min_calibration=3,
+    )
+    original = compare_calibrated_threshold_probabilities(store, decisions, **options)
+    assert (original.train_count, original.calibration_count) == (3, 3)
+    assert original.temperature in (0.5, 0.75, 1.0, 1.5, 2.0)
+    assert len(original.adjusted.predictions) == len(original.boosted.predictions) == 2
+    for raw, adjusted in zip(original.boosted.predictions, original.adjusted.predictions):
+        assert raw.decision == adjusted.decision and raw.actual == adjusted.actual
+        p = adjusted.forecast
+        assert p.calibrated
+        assert p.probability_over + p.probability_under + p.probability_equal == pytest.approx(1)
+
+    append_nba(store, 4, day(4), 5, version=11, available=day(11))
+    append_nba(store, 8, day(8), 20, version=12, available=day(11.5))
+    revised = compare_calibrated_threshold_probabilities(store, decisions, **options)
+    assert revised.temperature == original.temperature
+    a, b = original.adjusted.predictions
+    assert revised.adjusted.predictions == (replace(a, actual=20, outcome="equal"), b)
+
+
+def test_calibrated_thresholds_require_diverse_calibration_labels(store):
+    scores = [10, 20, 15, 34, 26, 35, 30, 50]
+    for i, points in enumerate(scores):
+        append_nba(store, i, day(i), points, version=i + 1, available=day(i + 0.2))
+    with pytest.raises(ValueError, match="calibration labels"):
+        compare_calibrated_threshold_probabilities(
+            store, [decision(i, day(i)) for i in range(len(scores))],
+            line=20.5, train_cutoff=day(4), test_cutoff=day(7), labels_as_of=day(9),
+            include_fixtures=True, min_samples=1, min_train=3, min_calibration=2,
         )

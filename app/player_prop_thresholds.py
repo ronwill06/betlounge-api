@@ -76,6 +76,10 @@ OUTCOMES = ("over", "under", "equal")
 PRIOR_WEIGHT = 5
 
 
+def _probabilities(forecast):
+    return forecast.probability_over, forecast.probability_under, forecast.probability_equal
+
+
 def _evaluate(
     line: float, test: PlayerDataset, predictions: Iterable[ThresholdPrediction],
 ) -> ThresholdEvaluation:
@@ -83,9 +87,7 @@ def _evaluate(
     brier_terms, losses = [], []
     for prediction in predictions:
         forecast = prediction.forecast
-        probabilities = (
-            forecast.probability_over, forecast.probability_under, forecast.probability_equal,
-        )
+        probabilities = _probabilities(forecast)
         brier_terms.append(sum(
             (p - (side == prediction.outcome)) ** 2
             for side, p in zip(OUTCOMES, probabilities)
@@ -191,9 +193,6 @@ def compare_boosted_threshold_probabilities(
     min_train: int = 30,
 ) -> BoostedThresholdComparison:
     """Fit one fixed-line classifier and score it on the empirical cohort."""
-    import numpy as np
-    from xgboost import XGBClassifier
-
     _validate_options(line, lookback, min_samples)
     if type(min_train) is not int or min_train < 2:
         raise ValueError("minimum boosted training count must be at least two")
@@ -201,18 +200,31 @@ def compare_boosted_threshold_probabilities(
         store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of,
         include_fixtures=include_fixtures, lookback=lookback, recent=min(5, lookback),
     )
-    train = tuple(r for r in datasets.train.rows if r.features.outcome_games >= min_samples)
+    raw = _evaluate(line, datasets.test, _predict(
+        store, datasets.test.rows, line=line, include_fixtures=include_fixtures,
+        lookback=lookback, min_samples=min_samples,
+    ))
+    count, outcomes, predictions = _fit_boosted_thresholds(
+        datasets.train.rows, datasets.test.rows, raw.predictions,
+        line=line, min_samples=min_samples, min_train=min_train,
+    )
+    return BoostedThresholdComparison(
+        count, outcomes, raw, _evaluate(line, datasets.test, predictions),
+    )
+
+
+def _fit_boosted_thresholds(training_rows, test_rows, empirical, *, line, min_samples, min_train):
+    import numpy as np
+    from xgboost import XGBClassifier
+
+    train = tuple(r for r in training_rows if r.features.outcome_games >= min_samples)
     labels = tuple(_outcome(r.outcome.value, line) for r in train)
     outcomes = tuple(side for side in OUTCOMES if side in labels)
     if len(train) < min_train or len(outcomes) < 2:
         raise ValueError("insufficient labeled history or threshold classes")
 
-    raw = _evaluate(line, datasets.test, _predict(
-        store, datasets.test.rows, line=line, include_fixtures=include_fixtures,
-        lookback=lookback, min_samples=min_samples,
-    ))
     predictions = []
-    if raw.predictions:
+    if empirical:
         def matrix(rows):
             return np.asarray([
                 [np.nan if value is None else value for value in r.features.numeric().values()]
@@ -225,15 +237,84 @@ def compare_boosted_threshold_probabilities(
             random_state=42, n_jobs=1,
         )
         model.fit(matrix(train), np.asarray([outcomes.index(label) for label in labels]))
-        by_decision = {row.decision.key: row for row in datasets.test.rows}
-        test = (by_decision[p.decision.key] for p in raw.predictions)
-        for prediction, values in zip(raw.predictions, model.predict_proba(matrix(test)), strict=True):
+        by_decision = {row.decision.key: row for row in test_rows}
+        test = (by_decision[p.decision.key] for p in empirical)
+        for prediction, values in zip(empirical, model.predict_proba(matrix(test)), strict=True):
             probabilities = dict(zip(outcomes, values, strict=True))
             forecast = BoostedThresholdForecast(
                 *(float(probabilities.get(side, 0)) for side in OUTCOMES),
             )
             predictions.append(replace(prediction, forecast=forecast))
 
-    return BoostedThresholdComparison(
-        len(train), outcomes, raw, _evaluate(line, datasets.test, predictions),
+    return len(train), outcomes, tuple(predictions)
+
+
+TEMPERATURES = (1.0, 0.75, 1.5, 0.5, 2.0)
+
+
+@dataclass(frozen=True)
+class ThresholdCalibrationComparison:
+    train_count: int
+    calibration_count: int
+    temperature: float
+    empirical: ThresholdEvaluation
+    boosted: ThresholdEvaluation
+    adjusted: ThresholdEvaluation
+
+
+def _temperature_adjusted(prediction: ThresholdPrediction, temperature: float) -> ThresholdPrediction:
+    weights = tuple(p ** (1 / temperature) for p in _probabilities(prediction.forecast))
+    scale = sum(weights)
+    forecast = BoostedThresholdForecast(
+        *(weight / scale for weight in weights),
+        method="player_prop_xgboost_temperature_v1", calibrated=True,
+    )
+    return replace(prediction, forecast=forecast)
+
+
+def compare_calibrated_threshold_probabilities(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    line: float, train_cutoff: datetime, test_cutoff: datetime, labels_as_of: datetime,
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+    min_train: int = 30, min_calibration: int = 20,
+) -> ThresholdCalibrationComparison:
+    """Fit the classifier, choose a temperature later, then score a final holdout."""
+    _validate_options(line, lookback, min_samples)
+    if type(min_train) is not int or min_train < 2 or type(min_calibration) is not int or min_calibration < 2:
+        raise ValueError("minimum training and calibration sizes must be at least two")
+
+    decisions = tuple(decisions)
+    dataset_options = dict(include_fixtures=include_fixtures, lookback=lookback, recent=min(5, lookback))
+    test = build_chronological_datasets(
+        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **dataset_options,
+    ).test
+    earlier = build_chronological_datasets(
+        store, (d for d in decisions if d.as_of < test_cutoff),
+        train_cutoff=train_cutoff, labels_as_of=test_cutoff, **dataset_options,
+    )
+    calibration = earlier.test
+    options = dict(line=line, include_fixtures=include_fixtures, lookback=lookback, min_samples=min_samples)
+    baseline_calibration = tuple(_predict(store, calibration.rows, **options))
+    baseline_test = tuple(_predict(store, test.rows, **options))
+    count, outcomes, forecasts = _fit_boosted_thresholds(
+        earlier.train.rows, calibration.rows + test.rows, baseline_calibration + baseline_test,
+        line=line, min_samples=min_samples, min_train=min_train,
+    )
+    n = len(baseline_calibration)
+    calibration_forecasts = forecasts[:n]
+    usable = [p for p in calibration_forecasts if p.outcome in outcomes]
+    if len(usable) < min_calibration or len({p.outcome for p in usable}) < 2:
+        raise ValueError("insufficient calibration labels or observed classes")
+
+    def log_loss_at(temperature):
+        return _evaluate(line, calibration, (
+            _temperature_adjusted(p, temperature) for p in calibration_forecasts
+        )).log_loss
+
+    temperature = min(TEMPERATURES, key=log_loss_at)
+    test_forecasts = forecasts[n:]
+    return ThresholdCalibrationComparison(
+        count, n, temperature, _evaluate(line, test, baseline_test),
+        _evaluate(line, test, test_forecasts),
+        _evaluate(line, test, (_temperature_adjusted(p, temperature) for p in test_forecasts)),
     )
