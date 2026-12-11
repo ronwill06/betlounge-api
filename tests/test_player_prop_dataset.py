@@ -15,7 +15,8 @@ from app.player_prop_intervals import (
 )
 from app.player_prop_market_benchmark import PlayerPropQuote, benchmark_player_prop_market
 from app.player_prop_thresholds import (
-    ThresholdEvaluation, ThresholdPrediction, compare_empirical_shrinkage,
+    ThresholdEvaluation, ThresholdPrediction, compare_boosted_threshold_probabilities,
+    compare_empirical_shrinkage,
     evaluate_empirical_threshold,
 )
 from app.player_prop_xgboost import compare_boosted_player_intervals, compare_boosted_player_outcomes
@@ -581,3 +582,44 @@ def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(s
 
     with pytest.raises(ValueError, match="insufficient historical residuals"):
         compare_boosted_player_intervals(store, decisions, **(options | {"nominal_coverage": 0.95}))
+
+
+def test_boosted_thresholds_compare_common_games_and_freeze_training(store):
+    scores = [10, 20, 15, 34, 26, 35, 20, 40, 50, 25]
+    for game, points in enumerate(scores):
+        available = day(7) if game == 6 else day(game + 0.2)
+        append_nba(store, game, day(game), points, version=game + 1, available=available)
+    decisions = [decision(i, day(i)) for i in (0, 1, 2, 3, 4, 5, 6, 8, 9)]
+    options = dict(
+        test_cutoff=day(7), labels_as_of=day(13), include_fixtures=True,
+        lookback=5, min_samples=1, min_train=3,
+    )
+    report = compare_boosted_threshold_probabilities(store, decisions, line=20, **options)
+    assert report.train_count == 5
+    assert report.training_outcomes == ("over", "under", "equal")
+    assert len(report.empirical.predictions) == len(report.boosted.predictions) == 2
+    for raw, boosted in zip(report.empirical.predictions, report.boosted.predictions):
+        assert raw.decision == boosted.decision and raw.actual == boosted.actual
+        p = boosted.forecast
+        assert p.probability_over + p.probability_under + p.probability_equal == pytest.approx(1)
+        assert p.probability_equal > 0
+    binary = compare_boosted_threshold_probabilities(store, decisions, line=20.5, **options)
+    assert binary.training_outcomes == ("over", "under")
+    assert all(p.forecast.probability_equal == 0 for p in binary.boosted.predictions)
+
+    append_nba(store, 3, day(3), 10, version=11, available=day(11))
+    append_nba(store, 8, day(8), 20, version=12, available=day(11.5))
+    revised = compare_boosted_threshold_probabilities(store, decisions, line=20, **options)
+    first, second = report.boosted.predictions
+    assert revised.boosted.predictions == (replace(first, actual=20, outcome="equal"), second)
+
+
+def test_boosted_thresholds_abstain_when_only_one_class_is_observed(store):
+    for i in range(4):
+        append_nba(store, i, day(i), 10, version=i + 1, available=day(i + 0.2))
+    with pytest.raises(ValueError, match="threshold classes"):
+        compare_boosted_threshold_probabilities(
+            store, [decision(i, day(i)) for i in range(4)], line=20,
+            test_cutoff=day(4), labels_as_of=day(9), include_fixtures=True,
+            min_samples=1, min_train=2,
+        )
