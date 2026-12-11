@@ -213,3 +213,32 @@ def train_and_compare(rows: Iterable[TrainingRow], *, train_cutoff: datetime,
                           metrics(predictions, y),
                           metrics((r.elo_probability for r in test), y),
                           predictions, tuple(r.game_id for r in test))
+
+
+def build_train_test_datasets(
+    snapshots: Iterable[Snapshot], boxes: Iterable[BoxSnapshot],
+    decisions: Iterable[Decision], *, train_cutoff: datetime, labels_as_of: datetime,
+    lookback: int = 10, config: EloConfig = EloConfig(),
+    include_fixtures: bool = False,
+) -> tuple[Dataset, Dataset]:
+    """Freeze training labels at fit time, independently of future corrections.
+
+    Use this entry point for holdout experiments; building a single dataset
+    from a later label view can retrospectively omit or revise training rows.
+    """
+    _aware(train_cutoff)
+    _aware(labels_as_of)
+    if train_cutoff >= labels_as_of:
+        raise ValueError("training cutoff must precede label cutoff")
+    snapshots, boxes, decisions = tuple(snapshots), tuple(boxes), tuple(decisions)
+    if len({d.game_id for d in decisions}) != len(decisions):
+        raise ValueError("one decision per game")
+    train = build_dataset(snapshots, boxes,
+                          (d for d in decisions if d.as_of < train_cutoff),
+                          labels_as_of=train_cutoff, lookback=lookback,
+                          config=config, include_fixtures=include_fixtures)
+    test = build_dataset(snapshots, boxes,
+                         (d for d in decisions if d.as_of >= train_cutoff),
+                         labels_as_of=labels_as_of, lookback=lookback,
+                         config=config, include_fixtures=include_fixtures)
+    return train, test
