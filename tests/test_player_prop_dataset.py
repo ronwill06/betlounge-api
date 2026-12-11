@@ -19,6 +19,7 @@ from app.player_prop_paper_value import evaluate_paper_player_props
 from app.player_prop_market_benchmark import (
     PlayerPropQuote, benchmark_player_prop_market, compare_walk_forward_prop_market,
 )
+from app.player_prop_quote_ingestion import normalize_player_prop_capture
 from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_boosted_threshold_probabilities,
     compare_calibrated_threshold_probabilities, compare_empirical_shrinkage,
@@ -815,3 +816,105 @@ def test_market_comparison_uses_one_common_decisive_cohort():
         compare_walk_forward_prop_market(
             replace(report, adjusted=replace(calibrated, line=20.5)), quotes, **options,
         )
+
+
+@pytest.fixture
+def prop_capture():
+    d = decision(5, day(5), as_of=day(5) - timedelta(minutes=15))
+    row = {
+        "sport": d.sport,
+        "game_id": d.game_id,
+        "player_id": d.player_id,
+        "market": d.market,
+        "settlement": "over_under_equality_push",
+        "line": 20,
+        "quoted_at": (d.as_of - timedelta(minutes=20)).isoformat(),
+        "over_decimal": 1.5,
+        "under_decimal": 3,
+    }
+    at = d.as_of - timedelta(minutes=10)
+    manifest = SourceSnapshot(
+        "fixture-book", "player_prop_quotes", 1, "fixture://quotes", "fixture://terms",
+        at, at, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows([row]), True,
+    )
+    return manifest, row, d
+
+
+def test_imported_player_prices_only_score_when_available_before_decision(prop_capture):
+    manifest, row, d = prop_capture
+    rules = "fixture://push-rules"
+    batch = normalize_player_prop_capture(manifest, [row], decisions=[d], settlement_rules_uri=rules)
+    assert batch.manifest == manifest
+    assert batch.settlement_rules_uri == rules
+    assert batch.quotes == (
+        PlayerPropQuote(d.game_id, d.player_id, d.market, 20, "fixture-book",
+                        d.as_of - timedelta(minutes=20), manifest.available_at, 1.5, 3, True),
+    )
+    late_price = {**row, "over_decimal": 1.8, "quoted_at": (d.as_of - timedelta(minutes=1)).isoformat()}
+    late_manifest = replace(
+        manifest, version=2, available_at=d.as_of, observed_at=d.as_of,
+        content_sha256=sha256_rows([late_price]),
+    )
+    late = normalize_player_prop_capture(late_manifest, [late_price], decisions=[d], settlement_rules_uri=rules)
+    prediction = ThresholdPrediction(d, BaselineForecast(2, 20, 0.5, 0.5, 0), 25, "over")
+    report = ThresholdEvaluation(20, 1, 1, (prediction,), None, None)
+    result = benchmark_player_prop_market(
+        report, batch.quotes + late.quotes, source="fixture-book", max_quote_age=timedelta(hours=1),
+    )
+    assert result.matched_quotes == batch.quotes
+    assert result.market.count == 1
+
+
+@pytest.mark.parametrize(("changes", "match"), [
+    ({"sport": "NFL"}, "verified pregame"),
+    ({"game_id": "different-game"}, "verified pregame"),
+    ({"player_id": "different-player"}, "verified pregame"),
+    ({"market": "rebounds"}, "verified pregame"),
+    ({"settlement": "void_if_equal"}, "equality push"),
+    ({"quoted_at": "2026-11-05T23:40:00"}, "timezone-aware"),
+    ({"quoted_at": "2026-11-06T00:00:00+00:00"}, "before its quoted timestamp"),
+    ({"line": True}, "line must be numeric"),
+    ({"under_decimal": None}, "under_decimal must be numeric"),
+    ({"over_decimal": 1}, "greater than one"),
+])
+def test_player_quote_import_rejects_invalid_capture_rows(prop_capture, changes, match):
+    manifest, row, d = prop_capture
+    rows = [{**row, **changes}]
+    manifest = replace(manifest, content_sha256=sha256_rows(rows))
+    with pytest.raises(ValueError, match=match):
+        normalize_player_prop_capture(manifest, rows, decisions=[d], settlement_rules_uri="fixture://rules")
+
+
+def test_player_quote_import_requires_pregame_identity_and_matching_fixture_provenance(prop_capture):
+    manifest, row, d = prop_capture
+    rules = "fixture://rules"
+    late = replace(d, schedule_available_at=d.as_of - timedelta(minutes=1))
+    real = replace(d, schedule_evidence="https://example.test/schedule", is_fixture=False)
+    for mapping in (late, real):
+        with pytest.raises(ValueError, match="verified pregame"):
+            normalize_player_prop_capture(manifest, [row], decisions=[mapping], settlement_rules_uri=rules)
+    final = replace(manifest, available_at=d.target_start, observed_at=d.target_start)
+    with pytest.raises(ValueError, match="before game start"):
+        normalize_player_prop_capture(final, [row], decisions=[d], settlement_rules_uri=rules)
+    with pytest.raises(ValueError, match="fixture mode"):
+        normalize_player_prop_capture(
+            manifest, [row], decisions=[d], settlement_rules_uri="https://example.test/rules",
+        )
+    conflict = replace(d, player_id="different-player", target_start=d.target_start + timedelta(hours=1))
+    with pytest.raises(ValueError, match="conflicting target schedules"):
+        normalize_player_prop_capture(manifest, [row], decisions=[d, conflict], settlement_rules_uri=rules)
+
+
+def test_player_quote_import_checks_digest_and_duplicate_prices(prop_capture):
+    manifest, row, d = prop_capture
+    options = dict(decisions=[d], settlement_rules_uri="fixture://rules")
+    rows = [row, {**row, "over_decimal": 1.8}]
+    with pytest.raises(ValueError, match="digest"):
+        normalize_player_prop_capture(manifest, rows, **options)
+    with pytest.raises(ValueError, match="conflicting paired prices"):
+        normalize_player_prop_capture(replace(manifest, content_sha256=sha256_rows(rows)), rows, **options)
+    repeated = [row, row]
+    result = normalize_player_prop_capture(
+        replace(manifest, content_sha256=sha256_rows(repeated)), repeated, **options,
+    )
+    assert len(result.quotes) == 1
