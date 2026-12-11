@@ -79,3 +79,22 @@ observed opportunity is never a prediction input. Later holdout decisions
 may use earlier results that were already visible at their decision times.
 The comparison measures point-estimate errors. It leaves uncertainty,
 probability calibration and market benchmarking to later milestones.
+
+## Rolling outcome intervals
+
+`app.player_prop_intervals.evaluate_rolling_intervals` measures how often a
+symmetric interval around the rolling outcome mean contains the actual
+result. It uses the absolute pre-cutoff errors of that same rolling baseline
+to set one radius per source stream and market. With `n` eligible residuals
+and requested coverage `p`, the radius is the `ceil((n + 1) * p)`-th smallest
+residual. If that rank exceeds the sample size, no interval is estimated.
+Earlier labels are frozen before the split. Holdout labels are used for
+scoring only, and decisions without rolling history are excluded from the
+coverage denominator.
+
+The report provides the calibration sample size, holdout decision and label
+counts, per-game bounds, and empirical holdout coverage. Bounds are left
+unclipped because markets such as NFL rushing yards can be negative.
+The nominal level is a research target. Serial dependence, sparse player
+histories, or changes in playing time can reduce observed coverage. This
+benchmark does not convert intervals to market probabilities.
