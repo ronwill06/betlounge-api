@@ -304,6 +304,76 @@ def test_cli_uses_saved_endzone_response_and_matches_embedded_import(tmp_path, c
     }
 
 
+def endzone_receipt_inputs():
+    # Synthetic input exercising the live-data provenance rules in a temporary store.
+    data = endzone_data()
+    snapshot = data.pop("snapshot")
+    decision, = data["decisions"]
+    receipt = {
+        "snapshot_sha256": data.pop("snapshot_sha256"),
+        "observed_at": data["provenance"].pop("observed_at"),
+        "decision_cutoff": decision["as_of"],
+        "rows": len(snapshot["data"]["props"]),
+    }
+    data["provenance"].pop("available_at")
+    data["provenance"].pop("availability_basis")
+    data["provenance"].update(
+        is_fixture=False, source_uri="https://example.invalid/capture",
+        terms_uri="https://example.invalid/terms",
+    )
+    decision.update(is_fixture=False, schedule_evidence="https://example.invalid/schedule")
+    data["settlement_rules_uri"] = "https://example.invalid/rules"
+    return data, snapshot, receipt
+
+
+def endzone_receipt_arguments(tmp_path, data, snapshot, receipt):
+    db, args = endzone_arguments(tmp_path, data)
+    snapshot_path = tmp_path / "response.json"
+    snapshot_path.write_text(json.dumps(snapshot))
+    receipt_path = tmp_path / "receipt.json"
+    receipt_path.write_text(json.dumps(receipt))
+    return db, [*args, "--snapshot-file", str(snapshot_path), "--receipt-file", str(receipt_path)]
+
+
+def test_cli_validates_and_imports_using_original_receipt(tmp_path, capsys):
+    db, args = endzone_receipt_arguments(tmp_path, *endzone_receipt_inputs())
+    assert main([*args, "--validate-only"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["validated"] is True and report["available_at"] == AVAILABLE.isoformat()
+    assert report["quotes"] == 1
+    assert not db.exists()
+
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] is True
+    capture, = PlayerSnapshotStore(db).player_prop_captures_before(
+        source="endzone-api:example-book", as_of=TIP,
+    )
+    assert capture.manifest.availability_basis is AvailabilityBasis.FIRST_OBSERVED_AT
+    assert capture.manifest.available_at == capture.manifest.observed_at == AVAILABLE
+
+
+@pytest.mark.parametrize("problem", ["wrong-digest", "at-cutoff", "changed-decision",
+                                     "override-availability", "historical-receipt"])
+def test_cli_rejects_receipts_that_do_not_bind_snapshot_and_decision(tmp_path, capsys, problem):
+    data, snapshot, receipt = endzone_receipt_inputs()
+    if problem == "wrong-digest":
+        snapshot["data"]["props"][0]["line"] = 246.5
+    elif problem == "at-cutoff":
+        receipt["observed_at"] = receipt["decision_cutoff"]
+    elif problem == "changed-decision":
+        data["decisions"][0]["as_of"] = TIP.isoformat()
+    elif problem == "override-availability":
+        data["provenance"]["available_at"] = AVAILABLE.isoformat()
+    else:
+        receipt.pop("decision_cutoff")
+    db, args = endzone_receipt_arguments(tmp_path, data, snapshot, receipt)
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 1
+    assert not db.exists()
+    assert "Player-prop import failed" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("problem", ["digest-mismatch", "two-snapshots", "missing-file"])
 def test_cli_rejects_unverified_endzone_response_file(tmp_path, capsys, problem):
     data = endzone_data()
