@@ -8,7 +8,7 @@ Use `build_calibration_datasets` to construct the three periods from independent
 
 Install the optional research dependencies with `python -m pip install -e '.[dev]'`. Run `python -m pytest tests/test_ncaab_calibration.py` and the full suite. Tests use synthetic fixtures only and cover delayed-label exclusion, frozen label views, common holdouts, repeatability and invariance to final-period labels.
 
-Real historical coverage, authorized box-score ingestion, model persistence and independent market benchmarking remain pending. No provider calls, credentials, trades, deployment or production API changes are part of this module.
+Real historical coverage, authorized box-score ingestion, model persistence and real-data market benchmarking remain pending. No provider calls, credentials, trades, deployment or production API changes are part of this module.
 
 ## Walk-forward evaluation
 
@@ -44,3 +44,21 @@ preserve dependence within a window, while shared teams, seasons and
 overlapping training histories can induce dependence across windows. Five
 windows is an execution minimum. Real evaluation needs substantially more
 independent temporal coverage.
+
+## Pregame moneyline benchmark
+
+Pass a calibration report and paired home/away decimal prices to
+`app.ncaab_market_benchmark.benchmark_moneyline`. Set the source and maximum
+quote age before evaluating outcomes. Use stable game IDs and independently
+verify that both prices describe the same two-way full-game winner market,
+including overtime, with the same home/away mapping as the forecast. Quote
+time and recorded availability must come from the authorized quote history.
+
+The benchmark selects the newest eligible quote from that source strictly
+available before each original forecast decision. It normalizes the two
+inverse prices to sum to one and compares that market probability with both
+model variants on the same matched games. The report retains selected quotes
+and missing game IDs so sparse coverage is visible. Scores are conditional
+on matched games and describe probability quality. Real-data benchmarking
+still requires licensed, timestamped quote history and independently verified
+settlement rules.

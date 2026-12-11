@@ -12,7 +12,8 @@ from app.ncaab_calibration import (
 )
 from app.ncaab_calibration_uncertainty import bootstrap_calibration_differences
 from app.ncaab_ingestion import normalize_games
-from app.ncaab_logistic import Decision, TrainingRow
+from app.ncaab_logistic import Decision, TrainingRow, metrics
+from app.ncaab_market_benchmark import MoneylineQuote, benchmark_moneyline
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
 D1 = {2027: {1, 2}}
@@ -290,3 +291,62 @@ def test_bootstrap_matches_game_weighted_holdout_with_stable_seed():
         bootstrap_calibration_differences(replace(report, folds=report.folds[:4]))
     with pytest.raises(ValueError, match="at least 200 resamples"):
         bootstrap_calibration_differences(report, resamples=10)
+
+
+@pytest.fixture
+def moneyline_report():
+    calibration_cutoff, test_cutoff = cutoffs()
+    return compare_calibrated_models(
+        [row(i) for i in range(68)],
+        calibration_cutoff=calibration_cutoff, test_cutoff=test_cutoff,
+        include_fixtures=True,
+    )
+
+
+def moneyline(game, *, age_minutes=30, available_minutes=10, **changes):
+    decision = row(game).decision_at
+    fields = dict(
+        game_id=f"g{game}", source="fixture-book",
+        quoted_at=decision - timedelta(minutes=age_minutes),
+        available_at=decision - timedelta(minutes=available_minutes),
+        home_decimal=1.4, away_decimal=2.8, is_fixture=True,
+    )
+    fields.update(changes)
+    return MoneylineQuote(**fields)
+
+
+def test_moneyline_benchmark_selects_visible_pairs_and_scores_common_games(moneyline_report):
+    current = moneyline(60)
+    old = moneyline(60, age_minutes=40, home_decimal=1.9)
+    second = moneyline(61, home_decimal=2.4, away_decimal=1.6)
+    result = benchmark_moneyline(
+        moneyline_report,
+        [current, old, second, moneyline(60, age_minutes=20, available_minutes=-1),
+         moneyline(62, age_minutes=61), moneyline(63, available_minutes=0),
+         moneyline(64, source="other-book"), moneyline(65, is_fixture=False)],
+        source="fixture-book", max_quote_age=timedelta(hours=1),
+    )
+    assert result.matched_quotes == (current, second)
+    assert result.holdout_game_count == 8
+    assert result.missing_game_ids == tuple(f"g{i}" for i in range(62, 68))
+    assert result.market.count == 2
+    assert result.market.brier == pytest.approx(((2 / 3) ** 2 + (0.4 - 1) ** 2) / 2)
+    for name in ("elo", "logistic", "xgboost"):
+        actual = getattr(result, name)
+        model = getattr(moneyline_report, name)
+        assert actual.uncalibrated == metrics(model.uncalibrated_probabilities[:2], [0, 1])
+        assert actual.calibrated == metrics(model.calibrated_probabilities[:2], [0, 1])
+
+
+def test_moneyline_benchmark_distinguishes_missing_matches_and_conflicting_quotes(moneyline_report):
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1))
+    empty = benchmark_moneyline(moneyline_report, [], **options)
+    assert empty.missing_game_ids == moneyline_report.test_game_ids
+    assert empty.market is empty.elo is empty.logistic is empty.xgboost is None
+    quote = moneyline(60)
+    duplicate = benchmark_moneyline(moneyline_report, [quote, quote], **options)
+    assert duplicate.matched_quotes == (quote,)
+    with pytest.raises(ValueError, match="conflicting quotes"):
+        benchmark_moneyline(moneyline_report, [quote, replace(quote, home_decimal=1.7)], **options)
+    with pytest.raises(ValueError, match="decimal prices"):
+        replace(quote, away_decimal=float("inf"))
