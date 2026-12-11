@@ -6,10 +6,11 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
-from .historical_ingestion import AvailabilityBasis, SourceSnapshot
+from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, sha256_rows
+from .odds_api_player_props import map_nba_points_snapshot
 from .player_prop_dataset import PlayerDecision
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
-from .player_prop_quote_ingestion import normalize_player_prop_capture
+from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
     PlayerPropBacktestReadiness, audit_player_prop_backtest_readiness,
 )
@@ -55,9 +56,38 @@ def import_capture(*, db: Path, path: Path) -> dict:
         raise ValueError("capture requires manifest, rows, decisions and settlement rules")
     manifest = _manifest(data["manifest"])
     decisions = tuple(_decision(row) for row in data["decisions"])
+    return _store_capture(db, manifest, data["rows"], decisions, data["settlement_rules_uri"])
+
+
+def import_odds_api_capture(*, db: Path, path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or not isinstance(data.get("snapshot"), dict)
+            or not isinstance(data.get("provenance"), dict)
+            or not isinstance(data.get("players"), dict)
+            or data.get("odds_format") != "decimal"):
+        raise ValueError("Odds API import requires a decimal-price snapshot, provenance and mappings")
+    decisions = _decision_rows(data.get("decisions"))
+    provenance = data["provenance"]
+    bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
+    rows = map_nba_points_snapshot(
+        data["snapshot"], snapshot_sha256=data["snapshot_sha256"],
+        bookmaker=bookmaker, event_id=_nonempty(data.get("event_id"), "event ID"),
+        game_id=_nonempty(data.get("game_id"), "game ID"), players=data["players"],
+        decisions=decisions, available_at=instant(provenance.get("available_at")),
+    )
+    manifest = _manifest({
+        **provenance, "provider": f"the-odds-api:{bookmaker}",
+        "dataset": DATASET, "content_sha256": sha256_rows(rows),
+    })
+    return _store_capture(db, manifest, rows, decisions, data["settlement_rules_uri"])
+
+
+def _store_capture(
+    db: Path, manifest: SourceSnapshot, rows: list[dict],
+    decisions: tuple[PlayerDecision, ...], settlement_rules_uri: str,
+) -> dict:
     capture = normalize_player_prop_capture(
-        manifest, data["rows"], decisions=decisions,
-        settlement_rules_uri=data["settlement_rules_uri"],
+        manifest, rows, decisions=decisions, settlement_rules_uri=settlement_rules_uri,
     )
     inserted = PlayerSnapshotStore(db).append_player_prop_capture(capture)
     return {
@@ -68,12 +98,15 @@ def import_capture(*, db: Path, path: Path) -> dict:
     }
 
 
-def _decisions(path: Path) -> tuple[PlayerDecision, ...]:
-    rows = json.loads(path.read_text(encoding="utf-8"))
+def _decision_rows(rows: object) -> tuple[PlayerDecision, ...]:
     if (not isinstance(rows, list) or not rows
             or any(not isinstance(row, dict) for row in rows)):
-        raise ValueError("coverage audit requires a nonempty decisions array")
+        raise ValueError("a nonempty decisions array is required")
     return tuple(_decision(row) for row in rows)
+
+
+def _decisions(path: Path) -> tuple[PlayerDecision, ...]:
+    return _decision_rows(json.loads(path.read_text(encoding="utf-8")))
 
 
 def audit_quotes(
@@ -167,6 +200,8 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     importer = sub.add_parser("import", help="Import one validated private capture")
     importer.add_argument("--file", type=Path, required=True)
+    odds_api = sub.add_parser("import-odds-api", help="Import one saved Odds API NBA points snapshot")
+    odds_api.add_argument("--file", type=Path, required=True)
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -189,6 +224,8 @@ def main(argv=None) -> int:
     try:
         if args.command == "import":
             result = import_capture(db=args.db, path=args.file)
+        elif args.command == "import-odds-api":
+            result = import_odds_api_capture(db=args.db, path=args.file)
         elif args.command == "audit":
             result = audit_quotes(
                 db=args.db, path=args.decisions, source=args.source, line=args.line,
@@ -206,7 +243,7 @@ def main(argv=None) -> int:
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):
-        action = "import" if args.command == "import" else "audit"
+        action = "import" if args.command in {"import", "import-odds-api"} else "audit"
         parser.exit(1, f"Player-prop {action} failed. Check the private file and input schema.\n")
     return 0
 

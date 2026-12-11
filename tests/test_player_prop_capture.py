@@ -57,6 +57,107 @@ def arguments(tmp_path):
     ]
 
 
+def odds_api_data():
+    mapped = capture_data()
+    over = {"name": "Over", "description": "Example Player", "price": 1.9, "point": 20.5}
+    under = {**over, "name": "Under", "price": 1.95}
+    snapshot = {
+        "timestamp": AVAILABLE.isoformat(),
+        "data": {
+            "id": "example-event", "sport_key": "basketball_nba",
+            "commence_time": TIP.isoformat(),
+            "bookmakers": [
+                {"key": key, "markets": [{
+                    "key": "player_points",
+                    "last_update": (AVAILABLE - timedelta(minutes=1)).isoformat(),
+                    "outcomes": outcomes,
+                }]} for key, outcomes in (
+                    ("example-book", [over, under]),
+                    ("other-book", [{**over, "price": 2.1}, {**under, "price": 1.75}]),
+                )
+            ],
+        },
+    }
+    return {
+        "snapshot": snapshot, "snapshot_sha256": sha256_rows([snapshot]),
+        "bookmaker": "example-book", "event_id": "example-event",
+        "game_id": mapped["rows"][0]["game_id"], "odds_format": "decimal",
+        "players": {"Example Player": mapped["rows"][0]["player_id"]},
+        "decisions": mapped["decisions"],
+        "settlement_rules_uri": mapped["settlement_rules_uri"],
+        "provenance": {
+            key: value for key, value in mapped["manifest"].items()
+            if key not in {"provider", "dataset", "content_sha256"}
+        },
+    }
+
+
+def odds_api_arguments(tmp_path, data):
+    path = tmp_path / "odds-api.json"
+    path.write_text(json.dumps(data))
+    db = tmp_path / "private" / "players.sqlite3"
+    return db, ["--db", str(db), "import-odds-api", "--file", str(path)]
+
+
+def test_cli_imports_odds_api_exact_pair_from_one_book_and_retries(tmp_path, capsys):
+    db, args = odds_api_arguments(tmp_path, odds_api_data())
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["inserted"] and result["quotes"] == 1
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] is False
+    store = PlayerSnapshotStore(db)
+    source = "the-odds-api:example-book"
+    assert store.player_prop_captures_before(
+        source=source, as_of=AVAILABLE, include_fixtures=True,
+    ) == ()
+    capture, = store.player_prop_captures_before(
+        source=source, as_of=TIP, include_fixtures=True,
+    )
+    quote, = capture.quotes
+    assert (quote.line, quote.over_decimal, quote.under_decimal) == (20.5, 1.9, 1.95)
+    assert quote.available_at == AVAILABLE
+    assert quote.quoted_at == AVAILABLE - timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("problem", [
+    "different-lines", "future-update", "early-availability", "after-start",
+    "different-start", "wrong-event", "wrong-player", "wrong-digest", "american",
+])
+def test_cli_rejects_invalid_odds_api_snapshot_before_storage(tmp_path, capsys, problem):
+    data = odds_api_data()
+    event = data["snapshot"]["data"]
+    market = event["bookmakers"][0]["markets"][0]
+    if problem == "different-lines":
+        market["outcomes"][0]["point"] = 21.5
+    elif problem == "future-update":
+        market["last_update"] = (AVAILABLE + timedelta(seconds=1)).isoformat()
+    elif problem == "early-availability":
+        data["provenance"]["available_at"] = (AVAILABLE - timedelta(seconds=1)).isoformat()
+    elif problem == "after-start":
+        data["provenance"]["available_at"] = TIP.isoformat()
+    elif problem == "different-start":
+        event["commence_time"] = (TIP + timedelta(minutes=1)).isoformat()
+    elif problem == "wrong-event":
+        event["id"] = "other-event"
+    elif problem == "wrong-player":
+        data["players"]["Example Player"] = "unmapped-id"
+    elif problem == "american":
+        data["odds_format"] = "american"
+    if problem == "wrong-digest":
+        data["snapshot_sha256"] = "0" * 64
+    else:
+        data["snapshot_sha256"] = sha256_rows([data["snapshot"]])
+    db, args = odds_api_arguments(tmp_path, data)
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 1
+    assert not db.exists()
+    assert capsys.readouterr().err == (
+        "Player-prop import failed. Check the private file and input schema.\n"
+    )
+
+
 def test_cli_validates_stores_and_replays_complete_capture(tmp_path, capsys):
     argv = arguments(tmp_path)
     assert main(argv) == 0
