@@ -25,8 +25,8 @@ defaults, not optimized window lengths.
   start and the target start; not actual recovery time.
 - NBA denominator: minutes. NFL denominator: targets, carries or passing
   attempts, depending on statistic. MLB denominator: plate appearances or
-  batters faced. The current MLB adapter does not emit these denominators yet;
-  efficiency and opportunity values therefore remain missing.
+  batters faced from explicit final game totals. Statcast pitch-event rows
+  omit these denominators.
 - No denominator is assumed for opportunity-only markets.
 - Numeric features omit IDs, timestamps, labels and market prices.
 

@@ -94,3 +94,25 @@ Run:
 python -m pytest tests/test_historical_ingestion.py
 python -m pytest
 ```
+
+## MLB final game totals
+
+`MlbGameTotalsAdapter` accepts a caller-mapped box-score snapshot with
+dataset `mlb_player_game_totals` and the actual authorized source as
+provider. Use one row per game and player. Supply stable `game_id` and
+`player_id`, a timezone-aware ISO-8601 `game_start`, `is_final: true`,
+and an explicit boolean `played`. Supply the corresponding source and
+terms references, availability evidence, and `sha256_rows` digest on
+the snapshot manifest for the mapped payload.
+
+Pass game totals by normalized statistic name. Supported batting fields
+are `plate_appearances`, `hits`, `total_bases`, `home_runs`,
+`batter_strikeouts` and `walks`. Pitching fields are `batters_faced`,
+`pitcher_strikeouts` and `hits_allowed`. Missing fields stay absent.
+Explicit zero fields remain zero, and nonparticipants are excluded. This
+allows the existing feature and label builders to pair opportunities and
+outcomes within one source stream.
+
+Use a verified final box score for official attribution, especially when
+the batter or pitcher changes mid-appearance. The adapter makes no source
+requests and derives no denominators from Statcast pitch rows.
