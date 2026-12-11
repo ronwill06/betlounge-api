@@ -295,3 +295,29 @@ duplicates raise an error. Exact repeats are collapsed. Pass the result's
 benchmark applies its exact line, freshness and strict decision cutoff
 checks, so a pregame capture that was first available at or after the
 forecast decision remains ineligible for that decision.
+
+### Offline quote import
+
+Place one mapped capture in a private JSON file with `manifest`,
+`settlement_rules_uri`, `decisions`, and `rows`. Manifest timestamp strings
+and each decision's `target_start`, `as_of`, and `schedule_available_at` must
+use ISO-8601 offsets. Decision objects use the complete `PlayerDecision`
+fields described above. The rows follow the paired-price schema in the prior
+section. Set the manifest digest to `sha256_rows(rows)`.
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  import --file ~/.betlounge-private/player-prop-capture.json
+```
+
+The command performs no network requests. It validates the manifest digest,
+pregame player/game/market mappings, schedule timing, paired prices and
+settlement evidence before writing one immutable capture version. Its JSON
+result contains the insertion status, quote count, availability and mapped-row
+digest. It prints no prices, decisions, credentials or local paths. An exact
+retry is reported as already stored, while a conflicting version fails.
+
+Keep the original authorized payload, mapping work and evidence privately.
+The importer verifies internal consistency and timing. It cannot establish
+source rights, identity mapping, timestamp authenticity or settlement rules.
