@@ -6,6 +6,8 @@ import sqlite3
 import pytest
 
 from app.ncaab_capture import membership, main
+from app.api_quota import CachedResponse
+from app.ncaab_snapshot_store import _encode
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_snapshot_store import SnapshotStore
 
@@ -101,9 +103,12 @@ def test_mocked_capture_and_replay(monkeypatch, tmp_path, capsys):
                     team_ids=[1, 2])))
     monkeypatch.setenv("CBBD_API_KEY", "synthetic-key")
     monkeypatch.setattr("app.ncaab_capture.fetch_games", lambda **kwargs: (row,))
+    monkeypatch.setattr("app.ncaab_capture.QuotaCache.get",
+                        lambda self, **kwargs: CachedResponse([_encode(row)], row.observed_at, False))
     db = str(tmp_path / "private" / "db.sqlite3")
     assert main(["--db", db, "capture", "--season", "2027",
-                 "--membership", str(path), "--start", "2026-12-12T00:00:00Z",
+                 "--membership", str(path), "--quota-db", str(tmp_path / "private" / "quota.sqlite3"),
+                 "--start", "2026-12-12T00:00:00Z",
                  "--end", "2026-12-13T00:00:00Z"]) == 0
     assert json.loads(capsys.readouterr().out)["inserted"] == 1
     assert main(["--db", db, "replay", "--as-of", TIP.isoformat()]) == 0
