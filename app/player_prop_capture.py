@@ -9,6 +9,7 @@ from .historical_ingestion import AvailabilityBasis, SourceSnapshot
 from .player_prop_dataset import PlayerDecision
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import normalize_player_prop_capture
+from .player_prop_readiness import audit_player_prop_backtest_readiness
 from .player_snapshot_store import PlayerSnapshotStore
 
 
@@ -64,16 +65,20 @@ def import_capture(*, db: Path, path: Path) -> dict:
     }
 
 
+def _decisions(path: Path) -> tuple[PlayerDecision, ...]:
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) for row in rows)):
+        raise ValueError("coverage audit requires a nonempty decisions array")
+    return tuple(_decision(row) for row in rows)
+
+
 def audit_quotes(
     *, db: Path, path: Path, source: str, line: float,
     max_quote_age: timedelta, include_fixtures: bool,
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
-    rows = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(rows, list) or not rows
-            or any(not isinstance(row, dict) for row in rows)):
-        raise ValueError("coverage audit requires a nonempty decisions array")
-    decisions = tuple(_decision(row) for row in rows)
+    decisions = _decisions(path)
     cutoff = max(decision.as_of for decision in decisions)
     captures = PlayerSnapshotStore(db).player_prop_captures_before(
         source=source, as_of=cutoff, include_fixtures=include_fixtures,
@@ -93,6 +98,42 @@ def audit_quotes(
     }
 
 
+def audit_readiness(
+    *, db: Path, path: Path, labels_as_of: datetime, source: str,
+    line: float, max_quote_age: timedelta, include_fixtures: bool,
+) -> dict:
+    """Report the cohort with both point-in-time prices and frozen outcomes."""
+    decisions = _decisions(path)
+    cutoff = max(decision.as_of for decision in decisions)
+    store = PlayerSnapshotStore(db)
+    captures = store.player_prop_captures_before(
+        source=source, as_of=cutoff, include_fixtures=include_fixtures,
+    )
+    quotes = tuple(quote for capture in captures for quote in capture.quotes)
+    readiness = audit_player_prop_backtest_readiness(
+        store, decisions, quotes, labels_as_of=labels_as_of,
+        source=source, line=line, max_quote_age=max_quote_age,
+        include_fixtures=include_fixtures,
+    )
+    outcomes, quote_coverage = readiness.outcome_coverage, readiness.quote_coverage
+    return {
+        "latest_decision_at": cutoff.isoformat(),
+        "labels_as_of": labels_as_of.isoformat(),
+        "decisions": readiness.decision_count,
+        "stored_captures": len(captures),
+        "stored_quotes": len(quotes),
+        "matched_outcomes": len(outcomes.matched),
+        "missing_outcomes": len(outcomes.missing_outcome_keys),
+        "identity_conflicts": len(outcomes.identity_conflict_keys),
+        "missing_opportunities": len(outcomes.missing_opportunity_keys),
+        "zero_opportunities": len(outcomes.zero_opportunity_keys),
+        "matched_quotes": len(quote_coverage.matched),
+        "missing_quotes": len(quote_coverage.missing_quote_keys),
+        "market_ready": len(readiness.market_ready),
+        "efficiency_ready": len(readiness.efficiency_ready),
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
@@ -105,13 +146,29 @@ def main(argv=None) -> int:
     audit.add_argument("--line", type=float, required=True)
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
+    readiness = sub.add_parser(
+        "audit-readiness", help="Audit joint outcome and quote coverage",
+    )
+    readiness.add_argument("--decisions", type=Path, required=True)
+    readiness.add_argument("--labels-as-of", type=instant, required=True)
+    readiness.add_argument("--source", required=True)
+    readiness.add_argument("--line", type=float, required=True)
+    readiness.add_argument("--max-quote-age-minutes", type=int, required=True)
+    readiness.add_argument("--fixtures", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
             result = import_capture(db=args.db, path=args.file)
-        else:
+        elif args.command == "audit":
             result = audit_quotes(
                 db=args.db, path=args.decisions, source=args.source, line=args.line,
+                max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
+                include_fixtures=args.fixtures,
+            )
+        else:
+            result = audit_readiness(
+                db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
+                source=args.source, line=args.line,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
             )

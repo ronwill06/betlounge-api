@@ -3,7 +3,9 @@ import json
 
 import pytest
 
-from app.historical_ingestion import sha256_rows
+from app.historical_ingestion import (
+    AvailabilityBasis, NbaGameLogAdapter, SourceSnapshot, sha256_rows,
+)
 from app.player_prop_capture import main
 from app.player_snapshot_store import PlayerSnapshotStore
 
@@ -147,3 +149,48 @@ def test_cli_audits_stored_quotes_at_each_original_decision(tmp_path, capsys):
     assert capsys.readouterr().err == (
         "Player-prop audit failed. Check the private file and input schema.\n"
     )
+
+
+def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):
+    argv = arguments(tmp_path)
+    assert main(argv) == 0
+    capsys.readouterr()
+    data = capture_data()
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(data["decisions"]))
+    rows = [{
+        "GAME_ID": "g1", "PLAYER_ID": "p1", "GAME_START": TIP.isoformat(),
+        "PTS": 25, "MIN": 30,
+    }]
+    outcome_available = TIP + timedelta(hours=1)
+    manifest = SourceSnapshot(
+        "nba_stats", "player_game_logs", 1, "fixture://outcomes", "fixture://terms",
+        outcome_available, outcome_available, AvailabilityBasis.FIXTURE_DECLARED,
+        sha256_rows(rows), True,
+    )
+    store = PlayerSnapshotStore(tmp_path / "private" / "players.sqlite3")
+    assert store.append(manifest, NbaGameLogAdapter().normalize(manifest, rows))
+    args = [
+        "--db", str(store.path), "audit-readiness", "--decisions", str(path),
+        "--labels-as-of", (TIP + timedelta(hours=2)).isoformat(),
+        "--source", "fixture-book", "--line", "20.5",
+        "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "latest_decision_at": (TIP - timedelta(minutes=5)).isoformat(),
+        "labels_as_of": (TIP + timedelta(hours=2)).isoformat(),
+        "decisions": 1, "stored_captures": 1, "stored_quotes": 1,
+        "matched_outcomes": 1, "missing_outcomes": 0, "identity_conflicts": 0,
+        "missing_opportunities": 0, "zero_opportunities": 0,
+        "matched_quotes": 1, "missing_quotes": 0,
+        "market_ready": 1, "efficiency_ready": 1,
+    }
+
+    strict = list(args)
+    strict[strict.index("--labels-as-of") + 1] = outcome_available.isoformat()
+    assert main(strict) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["missing_outcomes"] == 1
+    assert result["market_ready"] == result["efficiency_ready"] == 0
