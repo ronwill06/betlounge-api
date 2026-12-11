@@ -362,6 +362,30 @@ only when independently substantiated. The audit still requires availability
 strictly before each decision.
 Store the original response and evidence privately for reproducibility.
 
+### Importing a saved EndzoneAPI NFL passing-yards snapshot
+
+Save one [EndzoneAPI `get_player_props` REST response](https://endzoneapi.com/docs/get-player-props)
+for a single NFL game, using `market: "player_pass_yds"`. In the same private
+envelope format, set `snapshot` to the full response including its `data` key,
+`snapshot_sha256` to `sha256_rows([snapshot])`, and provide the preceding
+`provenance` and `settlement_rules_uri` fields. Set `bookmaker` to the exact
+bookmaker key and `game_id` to the raw nflverse game ID used in the request.
+Supply matching `decisions` for the `nflverse` `player_stats` dataset and
+`passing_yards` market. The importer uses GSIS identifiers and exact scheduled
+start times to match the supplied decisions.
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  import-endzone --file ~/.betlounge-private/endzone-nfl-passing.json
+```
+
+This offline command converts paired American prices to decimal and stores the
+quotes under `endzone-api:<bookmaker>`. Set evidenced availability at or after
+all included `captured_at` values and before kickoff. An archived capture time
+alone is insufficient when the evidence does not establish earlier availability.
+The original decision time still has to be strictly later than availability.
+
 ### Offline quote coverage audit
 
 Before fitting or comparing a model, audit one explicit array of the original
