@@ -362,6 +362,12 @@ opportunity denominator for markets that use one. The command also reports the
 separate outcome, quote, identity, opportunity and archive counts so attrition
 is visible rather than hidden.
 
+Add `--by-month` to include counts of decisions, matched outcomes, matched
+quotes, and market- and efficiency-ready decisions by UTC decision month.
+The breakdown uses the same audited cohort and includes months with decisions
+even when every match count is zero. It shows which months may need more
+archive coverage before a prespecified backtest.
+
 This audit forms a cohort but does not claim that the cohort is representative.
 It performs no imputation, feature building, model fitting, performance scoring
 or source requests. Prespecify the decision universe, line, quote source,

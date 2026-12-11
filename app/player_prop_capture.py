@@ -1,6 +1,7 @@
 """Validate and store mapped player-prop quote captures for offline research."""
 
 import argparse
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -9,7 +10,9 @@ from .historical_ingestion import AvailabilityBasis, SourceSnapshot
 from .player_prop_dataset import PlayerDecision
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import normalize_player_prop_capture
-from .player_prop_readiness import audit_player_prop_backtest_readiness
+from .player_prop_readiness import (
+    PlayerPropBacktestReadiness, audit_player_prop_backtest_readiness,
+)
 from .player_snapshot_store import PlayerSnapshotStore
 
 
@@ -98,9 +101,30 @@ def audit_quotes(
     }
 
 
+def _readiness_by_month(
+    decisions: tuple[PlayerDecision, ...], readiness: PlayerPropBacktestReadiness,
+) -> list[dict[str, int | str]]:
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    cohorts = {
+        "decisions": decisions,
+        "matched_outcomes": (match.decision for match in readiness.outcome_coverage.matched),
+        "matched_quotes": (match.decision for match in readiness.quote_coverage.matched),
+        "market_ready": readiness.market_ready,
+        "efficiency_ready": readiness.efficiency_ready,
+    }
+    for field, cohort in cohorts.items():
+        for decision in cohort:
+            month = decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
+            counts[month][field] += 1
+    return [
+        {"month": month, **{field: counts[month][field] for field in cohorts}}
+        for month in sorted(counts)
+    ]
+
+
 def audit_readiness(
     *, db: Path, path: Path, labels_as_of: datetime, source: str,
-    line: float, max_quote_age: timedelta, include_fixtures: bool,
+    line: float, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     decisions = _decisions(path)
@@ -116,7 +140,7 @@ def audit_readiness(
         include_fixtures=include_fixtures,
     )
     outcomes, quote_coverage = readiness.outcome_coverage, readiness.quote_coverage
-    return {
+    result = {
         "latest_decision_at": cutoff.isoformat(),
         "labels_as_of": labels_as_of.isoformat(),
         "decisions": readiness.decision_count,
@@ -132,6 +156,9 @@ def audit_readiness(
         "market_ready": len(readiness.market_ready),
         "efficiency_ready": len(readiness.efficiency_ready),
     }
+    if by_month:
+        result["by_month"] = _readiness_by_month(decisions, readiness)
+    return result
 
 
 def main(argv=None) -> int:
@@ -155,6 +182,9 @@ def main(argv=None) -> int:
     readiness.add_argument("--line", type=float, required=True)
     readiness.add_argument("--max-quote-age-minutes", type=int, required=True)
     readiness.add_argument("--fixtures", action="store_true")
+    readiness.add_argument(
+        "--by-month", action="store_true", help="Break down coverage by UTC decision month",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
@@ -171,6 +201,7 @@ def main(argv=None) -> int:
                 source=args.source, line=args.line,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
+                by_month=args.by_month,
             )
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
