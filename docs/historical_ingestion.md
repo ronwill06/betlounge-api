@@ -175,3 +175,27 @@ The schedule file's source and review time are operator evidence. Its digest
 lets an evaluation record the exact file used, while the player ledger does
 not independently prove that schedule source. Keep the source file alongside
 the database. Use `--fixtures` only for synthetic tests.
+
+### Offline player-outcome coverage audit
+
+Before fitting a player-prop model, audit an explicit JSON array of the
+original `PlayerDecision` records against a frozen label view:
+
+```sh
+python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
+  audit-outcomes \
+  --decisions ~/.betlounge-private/player-decisions.json \
+  --labels-as-of 2026-12-11T10:03:05Z
+```
+
+The command reports aggregate decision, matched outcome, missing outcome,
+identity/schedule conflict, missing opportunity and zero opportunity counts.
+The label cutoff is strict: an observation first available at the cutoff is
+not included. Outcomes or opportunity fields available at the original
+pregame decision are quarantined as temporal conflicts rather than accepted
+as labels. The command builds no features, fits no model, makes no network
+requests and prints no player or game identifiers.
+
+Run this alongside the separate quote-coverage audit. A decision needs both a
+verified outcome and a valid point-in-time price before it can enter a market
+backtest. Missing values remain explicit and are never imputed.
