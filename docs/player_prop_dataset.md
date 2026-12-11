@@ -257,3 +257,11 @@ scored test decisions contribute no loss. A window with too little
 training or calibration data raises an error identifying its test start.
 The pooled forecasts can feed the existing market benchmark or paper
 replay using the same prespecified line and settlement mapping.
+
+Use `compare_walk_forward_prop_market` to benchmark empirical, boosted,
+temperature-adjusted and market probabilities together. It uses one
+prespecified quote source and the same quote for all variants.
+The scored cohort excludes pushes and any prediction for which one
+variant assigns zero probability to both decisive outcomes. It reports
+those exclusions and retains the exact matched and scored quotes. This
+keeps probability score differences from reflecting different samples.

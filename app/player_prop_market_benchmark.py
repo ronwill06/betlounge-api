@@ -8,6 +8,7 @@ from typing import Iterable
 
 from .market_quotes import latest_visible_quote, normalized_two_way_probability
 from .player_prop_thresholds import ThresholdEvaluation, ThresholdPrediction
+from .player_prop_threshold_walk_forward import WalkForwardThresholdComparison
 from .probability_metrics import Metrics, metrics
 
 
@@ -81,6 +82,12 @@ def match_player_prop_quotes(
         yield prediction, quote
 
 
+def _decisive_over_probability(prediction: ThresholdPrediction) -> float | None:
+    forecast = prediction.forecast
+    decisive = forecast.probability_over + forecast.probability_under
+    return forecast.probability_over / decisive if decisive else None
+
+
 def benchmark_player_prop_market(
     report: ThresholdEvaluation, quotes: Iterable[PlayerPropQuote], *,
     source: str, max_quote_age: timedelta,
@@ -96,12 +103,11 @@ def benchmark_player_prop_market(
             pushes += 1
             continue
 
-        forecast = prediction.forecast
-        decisive = forecast.probability_over + forecast.probability_under
-        if decisive == 0:
+        model_over = _decisive_over_probability(prediction)
+        if model_over is None:
             no_decisive_probability += 1
             continue
-        model_probabilities.append(forecast.probability_over / decisive)
+        model_probabilities.append(model_over)
         market_probabilities.append(quote.over_probability)
         labels.append(int(prediction.outcome == "over"))
 
@@ -109,4 +115,68 @@ def benchmark_player_prop_market(
         len(report.predictions), tuple(matched), pushes, no_decisive_probability,
         metrics(model_probabilities, labels) if labels else None,
         metrics(market_probabilities, labels) if labels else None,
+    )
+
+
+@dataclass(frozen=True)
+class PropMarketComparison:
+    forecast_count: int
+    matched_quotes: tuple[PlayerPropQuote, ...]
+    scored_quotes: tuple[PlayerPropQuote, ...]
+    push_count: int
+    no_decisive_probability_count: int
+    market: Metrics | None
+    empirical: Metrics | None
+    boosted: Metrics | None
+    calibrated: Metrics | None
+
+
+def compare_walk_forward_prop_market(
+    report: WalkForwardThresholdComparison, quotes: Iterable[PlayerPropQuote], *,
+    source: str, max_quote_age: timedelta,
+) -> PropMarketComparison:
+    """Score market and all forecast variants on exactly the same results."""
+    empirical = report.empirical
+    others = (report.boosted, report.adjusted)
+    cohort = tuple((p.decision, p.actual, p.outcome) for p in empirical.predictions)
+    for evaluation in others:
+        if (evaluation.line != empirical.line or
+                tuple((p.decision, p.actual, p.outcome) for p in evaluation.predictions) != cohort):
+            raise ValueError("forecast variants must use the same line and labeled decisions")
+    pairs = {
+        base.decision: (base, boosted, adjusted)
+        for base, boosted, adjusted in zip(
+            empirical.predictions, report.boosted.predictions, report.adjusted.predictions,
+            strict=True,
+        )
+    }
+
+    matched, scored, labels = [], [], []
+    market_probabilities, empirical_probabilities, boosted_probabilities, calibrated_probabilities = [], [], [], []
+    pushes = no_decisive_probability = 0
+    for prediction, quote in match_player_prop_quotes(
+        empirical, quotes, source=source, max_quote_age=max_quote_age,
+    ):
+        matched.append(quote)
+        if prediction.outcome == "equal":
+            pushes += 1
+            continue
+        base, boosted, adjusted = map(_decisive_over_probability, pairs[prediction.decision])
+        if base is None or boosted is None or adjusted is None:
+            no_decisive_probability += 1
+            continue
+        scored.append(quote)
+        market_probabilities.append(quote.over_probability)
+        empirical_probabilities.append(base)
+        boosted_probabilities.append(boosted)
+        calibrated_probabilities.append(adjusted)
+        labels.append(int(prediction.outcome == "over"))
+
+    def score(probabilities):
+        return metrics(probabilities, labels) if labels else None
+
+    return PropMarketComparison(
+        len(cohort), tuple(matched), tuple(scored), pushes, no_decisive_probability,
+        score(market_probabilities), score(empirical_probabilities),
+        score(boosted_probabilities), score(calibrated_probabilities),
     )
