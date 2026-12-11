@@ -18,6 +18,9 @@ store = PlayerSnapshotStore(
 # store.append(manifest, observations)
 # rows = store.point_in_time(provider=manifest.provider,
 #                            dataset=manifest.dataset, as_of=decision_time)
+# store.append_player_prop_capture(validated_quote_capture)
+# captures = store.player_prop_captures_before(
+#     source=validated_quote_capture.manifest.provider, as_of=decision_time)
 ```
 
 The store uses the existing manifest and observation validators. Versions
@@ -27,14 +30,23 @@ are independent; the default query returns only real observations and the
 fixture option returns only fixtures. A query exposes only revisions
 available strictly before its explicit timezone-aware cutoff.
 
+Validated paired player-prop captures can share the same private database.
+The store keeps their source manifest, paired prices, exact availability and
+settlement-rules reference together. Capture versions are immutable, exact
+retries are idempotent, and real and fixture captures remain isolated. The
+strict cutoff excludes a capture at the decision time. Flatten the returned
+capture quotes and pass them to the existing market benchmark or paper replay,
+which applies its own exact-line and maximum-age checks.
+
 This is a local research ledger, not a tamper-proof archive. Point-in-time
 queries replay the selected stream in memory, so indexing individual
 observations and incremental feature computation remain future scaling
 work. Store only data that you are licensed to retain. Do not put provider
 payloads, credentials or databases in GitHub.
 
-No live data collection or training is introduced. Next steps are
-point-in-time player feature datasets, opportunity and efficiency baselines,
-and held-out comparison against the existing empirical forecast.
+No live data collection or training is introduced. The stored captures still
+depend on caller-verified source authorization, timestamps, player and game
+mapping, and settlement rules. A private database preserves supplied evidence
+but does not establish its truth.
 Run `python -m pytest tests/test_player_snapshot_store.py` and the full suite
 before merging.

@@ -3,6 +3,8 @@
 This is an offline research store. It performs no provider requests and stores
 only caller-supplied normalized observations and manifests.
 """
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -10,12 +12,18 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from .historical_ingestion import (
     AvailabilityBasis, IngestedSnapshot, NormalizedObservation, SnapshotLedger,
     SourceSnapshot,
 )
+
+if TYPE_CHECKING:
+    from .player_prop_quote_ingestion import IngestedPlayerPropSnapshot
+
+
+QUOTE_DATASET = "player_prop_quotes"
 
 
 def _stamp(value: datetime) -> str:
@@ -57,6 +65,38 @@ def _decode(payload: str) -> IngestedSnapshot:
                                   for row in data["observations"]))
 
 
+def _encode_quote_capture(capture: IngestedPlayerPropSnapshot) -> str:
+    quotes = []
+    for quote in capture.quotes:
+        row = asdict(quote)
+        row["quoted_at"] = _stamp(quote.quoted_at)
+        row["available_at"] = _stamp(quote.available_at)
+        quotes.append(row)
+    return json.dumps(
+        {"manifest": _record(capture.manifest),
+         "settlement_rules_uri": capture.settlement_rules_uri,
+         "quotes": quotes},
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+
+
+def _decode_quote_capture(payload: str) -> IngestedPlayerPropSnapshot:
+    from .player_prop_market_benchmark import PlayerPropQuote
+    from .player_prop_quote_ingestion import IngestedPlayerPropSnapshot
+
+    data = json.loads(payload)
+    quotes = []
+    for row in data["quotes"]:
+        row["quoted_at"] = datetime.fromisoformat(row["quoted_at"])
+        row["available_at"] = datetime.fromisoformat(row["available_at"])
+        quotes.append(PlayerPropQuote(**row))
+    return IngestedPlayerPropSnapshot(
+        _restore(data["manifest"], SourceSnapshot),
+        data["settlement_rules_uri"],
+        tuple(quotes),
+    )
+
+
 class PlayerSnapshotStore:
     """One private SQLite database with independent real/fixture streams.
 
@@ -94,6 +134,23 @@ class PlayerSnapshotStore:
                 CREATE TRIGGER IF NOT EXISTS player_snapshots_no_delete
                     BEFORE DELETE ON player_snapshots BEGIN
                     SELECT RAISE(ABORT, 'player snapshots are append-only'); END;
+
+                CREATE TABLE IF NOT EXISTS player_prop_captures (
+                    source TEXT NOT NULL,
+                    fixture INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    available_at TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY(source, fixture, version)
+                );
+                CREATE INDEX IF NOT EXISTS player_prop_capture_cutoff
+                    ON player_prop_captures(source, fixture, available_at);
+                CREATE TRIGGER IF NOT EXISTS player_prop_captures_no_update
+                    BEFORE UPDATE ON player_prop_captures BEGIN
+                    SELECT RAISE(ABORT, 'player-prop captures are append-only'); END;
+                CREATE TRIGGER IF NOT EXISTS player_prop_captures_no_delete
+                    BEFORE DELETE ON player_prop_captures BEGIN
+                    SELECT RAISE(ABORT, 'player-prop captures are append-only'); END;
             """)
 
     @contextmanager
@@ -156,3 +213,50 @@ class PlayerSnapshotStore:
                 ledger.append(entry.manifest, entry.observations)
         return ledger.point_in_time(as_of=as_of, provider=provider, dataset=dataset,
                                     include_fixtures=include_fixtures)
+
+    def append_player_prop_capture(self, capture: IngestedPlayerPropSnapshot) -> bool:
+        """Persist one validated paired-price capture with its settlement evidence."""
+        manifest = capture.manifest
+        if (manifest.dataset != QUOTE_DATASET
+                or not isinstance(capture.settlement_rules_uri, str)
+                or not capture.settlement_rules_uri.strip()
+                or capture.settlement_rules_uri.startswith("fixture://") != manifest.is_fixture
+                or any(
+                    (quote.source, quote.is_fixture, quote.available_at) !=
+                    (manifest.provider, manifest.is_fixture, manifest.available_at)
+                    for quote in capture.quotes
+                )):
+            raise ValueError("player-prop capture does not match its manifest")
+        key = (manifest.provider, int(manifest.is_fixture), manifest.version)
+        payload = _encode_quote_capture(capture)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT payload FROM player_prop_captures "
+                "WHERE source=? AND fixture=? AND version=?", key,
+            ).fetchone()
+            if existing:
+                if existing[0] == payload:
+                    return False
+                raise ValueError("player-prop capture versions are immutable")
+            db.execute(
+                "INSERT INTO player_prop_captures VALUES (?,?,?,?,?)",
+                (*key, _stamp(manifest.available_at), payload),
+            )
+        return True
+
+    def player_prop_captures_before(
+        self, *, source: str, as_of: datetime, include_fixtures: bool = False,
+    ) -> tuple[IngestedPlayerPropSnapshot, ...]:
+        """Return complete captures from one source strictly before the cutoff."""
+        if (not isinstance(source, str) or not source.strip()
+                or type(include_fixtures) is not bool):
+            raise ValueError("player-prop source and fixture mode required")
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT payload FROM player_prop_captures WHERE "
+                "source=? AND fixture=? AND available_at<? "
+                "ORDER BY available_at, version",
+                (source, int(include_fixtures), _stamp(as_of)),
+            ).fetchall()
+        return tuple(_decode_quote_capture(row[0]) for row in rows)

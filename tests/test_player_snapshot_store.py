@@ -7,6 +7,8 @@ import pytest
 from app.historical_ingestion import (
     AvailabilityBasis, NbaGameLogAdapter, SourceSnapshot, sha256_rows,
 )
+from app.player_prop_dataset import PlayerDecision
+from app.player_prop_quote_ingestion import normalize_player_prop_capture
 from app.player_snapshot_store import PlayerSnapshotStore
 
 TIP = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -94,3 +96,107 @@ def test_naive_cutoff_rejected(tmp_path):
     with pytest.raises(ValueError, match="timezone-aware"):
         s.point_in_time(provider=PROVIDER, dataset=DATASET,
                         as_of=TIP.replace(tzinfo=None))
+
+
+def quote_capture(*, source="fixture-book", version=1, minutes=30,
+                  over=1.8, fixture=True):
+    available = TIP - timedelta(minutes=minutes)
+    player = "nba:nba_stats:player:p1"
+    game = "nba:nba_stats:game:g1"
+    decision = PlayerDecision(
+        "NBA", PROVIDER, DATASET, player, game, "points", TIP,
+        TIP - timedelta(minutes=5), TIP - timedelta(hours=2),
+        "fixture://schedule" if fixture else "https://example.invalid/schedule",
+        fixture,
+    )
+    rows = [{
+        "sport": "NBA", "game_id": game, "player_id": player,
+        "market": "points", "settlement": "over_under_equality_push",
+        "line": 20.5, "quoted_at": (available - timedelta(minutes=1)).isoformat(),
+        "over_decimal": over, "under_decimal": 2.0,
+    }]
+    manifest = SourceSnapshot(
+        source, "player_prop_quotes", version,
+        "fixture://quotes" if fixture else "https://example.invalid/quotes",
+        "fixture://terms" if fixture else "https://example.invalid/terms",
+        available, available,
+        AvailabilityBasis.FIXTURE_DECLARED if fixture else AvailabilityBasis.FIRST_OBSERVED_AT,
+        sha256_rows(rows), fixture,
+    )
+    return normalize_player_prop_capture(
+        manifest, rows, decisions=[decision],
+        settlement_rules_uri=("fixture://rules" if fixture
+                              else "https://example.invalid/rules"),
+    )
+
+
+def test_player_prop_captures_roundtrip_with_strict_cutoff_and_source_isolation(tmp_path):
+    s = store(tmp_path)
+    old = quote_capture()
+    new = quote_capture(version=2, minutes=15)
+    other = quote_capture(source="other-book")
+    real = quote_capture(fixture=False)
+    assert s.append_player_prop_capture(new)
+    assert s.append_player_prop_capture(old)
+    assert s.append_player_prop_capture(other)
+    assert s.append_player_prop_capture(real)
+    assert not s.append_player_prop_capture(old)
+
+    reopened = PlayerSnapshotStore(s.path)
+    assert reopened.player_prop_captures_before(
+        source="fixture-book", as_of=old.manifest.available_at,
+        include_fixtures=True,
+    ) == ()
+    assert reopened.player_prop_captures_before(
+        source="fixture-book", as_of=new.manifest.available_at,
+        include_fixtures=True,
+    ) == (old,)
+    assert reopened.player_prop_captures_before(
+        source="fixture-book", as_of=TIP, include_fixtures=True,
+    ) == (old, new)
+    assert reopened.player_prop_captures_before(
+        source="fixture-book", as_of=TIP,
+    ) == (real,)
+    assert reopened.player_prop_captures_before(
+        source="other-book", as_of=TIP, include_fixtures=True,
+    ) == (other,)
+
+
+def test_player_prop_capture_versions_and_provenance_are_immutable(tmp_path):
+    s = store(tmp_path)
+    original = quote_capture()
+    assert s.append_player_prop_capture(original)
+    with pytest.raises(ValueError, match="immutable"):
+        s.append_player_prop_capture(quote_capture(over=1.9))
+    with pytest.raises(ValueError, match="does not match"):
+        s.append_player_prop_capture(replace(
+            original, quotes=(replace(original.quotes[0], source="other-book"),),
+        ))
+    with pytest.raises(ValueError, match="does not match"):
+        s.append_player_prop_capture(replace(
+            original, settlement_rules_uri="https://example.invalid/rules",
+        ))
+    assert s.player_prop_captures_before(
+        source="fixture-book", as_of=TIP, include_fixtures=True,
+    ) == (original,)
+
+
+def test_player_prop_capture_sql_updates_and_deletes_rejected(tmp_path):
+    s = store(tmp_path)
+    s.append_player_prop_capture(quote_capture())
+    with sqlite3.connect(s.path) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("UPDATE player_prop_captures SET version=9")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("DELETE FROM player_prop_captures")
+
+
+def test_player_prop_capture_query_validates_source_cutoff_and_fixture_mode(tmp_path):
+    s = store(tmp_path)
+    for options, message in [
+        ({"source": "", "as_of": TIP}, "source"),
+        ({"source": "fixture-book", "as_of": TIP, "include_fixtures": 1}, "source"),
+        ({"source": "fixture-book", "as_of": TIP.replace(tzinfo=None)}, "timezone-aware"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            s.player_prop_captures_before(**options)
