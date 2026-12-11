@@ -178,3 +178,44 @@ Array of `PropPickOut` (same shape as `/v1/props/top`, filtered/deduped):
 - `score`: number
 - `over_label`: string
 - `under_label`: string
+
+## `POST /v1/market-edge/calculate`
+
+Calculates the cost and expected return of buying a binary contract and holding it to settlement. A winning contract pays the stated payout. A losing contract pays zero. The endpoint uses caller-supplied prices and requires a separate model win probability. The prop APIs' `confidence` field is a ranking input and is not a calibrated probability.
+
+### Request
+
+- `model_win_probability` is the probability that the purchased outcome settles as the winner, from `0` to `1` (up to 12 decimal places). For a Kalshi NO purchase, send the model's probability of NO and the price to buy NO.
+- `quantity` defaults to `1` and accepts positive contract quantities with up to two decimal places.
+- `pricing.type` selects `binary` or `kalshi`. Both modes accept `contract_price_dollars` as a positive per-contract price with up to four decimal places. Pass prices in dollars (e.g., `"0.4500"` for 45¢). Decimal inputs accept JSON numbers and decimal strings.
+- `binary` takes `payout_per_contract_dollars` (defaults to `$1` and must exceed the price) and `entry_fee_dollars` (defaults to `$0`).
+- `kalshi` fixes the payout at `$1` and requires `side` (`yes` or `no`). If `entry_fee_dollars` is omitted or `null`, the estimate uses the standard direct-member taker fee for one fill at the supplied price and quantity. The calculator rounds the trade fee up to `$0.000001` and then rounds the full debit up to `$0.0001`. Supply the total fee explicitly, including zero when applicable, for series-specific fees, maker pricing, broker fees, or actual fill costs. See [Kalshi's fee schedule](https://kalshi.com/fee-schedule) and [rounding rules](https://docs.kalshi.com/getting_started/fee_rounding).
+- An explicit `entry_fee_dollars` applies to the entire position and accepts nonnegative dollar amounts with up to six decimal places. Invalid inputs return `422`.
+
+```json
+{
+  "model_win_probability": 0.625,
+  "quantity": "10.00",
+  "pricing": {
+    "type": "kalshi",
+    "side": "no",
+    "contract_price_dollars": "0.4500"
+  }
+}
+```
+
+### Response 200
+
+Dollar values and ratios are JSON numbers. `fair_decimal_odds` is `null` at zero win probability.
+
+| Field | Calculation |
+| --- | --- |
+| `entry_fee_dollars` | Total cost of entry fees |
+| `total_cost_dollars` | Price × quantity + entry fee |
+| `max_payout_dollars` | Winning payout per contract × quantity |
+| `break_even_probability` | Total cost ÷ max payout. A value above `1` means even a certain win loses money. |
+| `fair_decimal_odds` | 1 ÷ model win probability |
+| `fair_contract_price_dollars` | Model win probability × winning payout per contract |
+| `fee_adjusted_probability_edge` | Model win probability − break-even probability, as a signed fraction (e.g., `0.05` is 5 percentage points) |
+| `expected_value_dollars` | Model win probability × max payout − total cost, in net dollars for the entire position |
+| `expected_roi` | Expected value ÷ total cost, as a signed fraction (e.g., `0.10` is 10%) |
