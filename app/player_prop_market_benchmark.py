@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Iterable
 
 from .market_quotes import latest_visible_quote, normalized_two_way_probability
+from .player_prop_dataset import PlayerDecision
 from .player_prop_thresholds import ThresholdEvaluation, ThresholdPrediction
 from .player_prop_threshold_walk_forward import WalkForwardThresholdComparison
 from .probability_metrics import Metrics, metrics
@@ -52,6 +53,67 @@ class PropMarketBenchmark:
     no_decisive_probability_count: int
     model: Metrics | None
     market: Metrics | None
+
+
+@dataclass(frozen=True)
+class PregamePlayerPropMatch:
+    decision: PlayerDecision
+    quote: PlayerPropQuote
+
+
+@dataclass(frozen=True)
+class PregamePlayerPropCoverage:
+    decision_count: int
+    missing_quote_keys: tuple[tuple[str, str, str], ...]
+    matched: tuple[PregamePlayerPropMatch, ...]
+
+
+def audit_pregame_player_prop_coverage(
+    decisions: Iterable[PlayerDecision], quotes: Iterable[PlayerPropQuote], *,
+    source: str, line: float, max_quote_age: timedelta,
+    include_fixtures: bool = False,
+) -> PregamePlayerPropCoverage:
+    """Audit exact-line quote coverage at each original pregame decision.
+
+    The audit needs no outcomes. It selects only quotes strictly available
+    before each decision and enforces the same age, source, identity and
+    fixture rules as the market benchmark.
+    """
+    if (not isinstance(source, str) or not source.strip()
+            or not isfinite(line) or max_quote_age <= timedelta(0)):
+        raise ValueError("quote source, finite line and positive maximum age required")
+    if type(include_fixtures) is not bool:
+        raise ValueError("fixture mode must be boolean")
+    decisions = tuple(decisions)
+    keys = [(*decision.key, decision.market) for decision in decisions]
+    if len(set(keys)) != len(keys):
+        raise ValueError("one decision per player/game/market")
+    if any(decision.is_fixture != include_fixtures for decision in decisions):
+        raise ValueError("decision and fixture modes disagree")
+
+    key_set = set(keys)
+    by_market = defaultdict(list)
+    for quote in quotes:
+        key = (quote.player_id, quote.game_id, quote.market)
+        if key in key_set and quote.source == source and quote.line == line:
+            by_market[key].append(quote)
+
+    missing, matched = [], []
+    for decision in sorted(
+        decisions, key=lambda item: (item.as_of, item.game_id, item.player_id, item.market),
+    ):
+        key = (*decision.key, decision.market)
+        quote = latest_visible_quote(
+            by_market[key], as_of=decision.as_of, max_quote_age=max_quote_age,
+            is_fixture=include_fixtures, market_id=key,
+        )
+        if quote is None:
+            missing.append(key)
+        else:
+            matched.append(PregamePlayerPropMatch(decision, quote))
+    return PregamePlayerPropCoverage(
+        len(decisions), tuple(missing), tuple(matched),
+    )
 
 
 def match_player_prop_quotes(
