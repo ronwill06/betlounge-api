@@ -1,0 +1,71 @@
+"""Normalize a saved EndzoneAPI NFL passing-yards response."""
+
+from datetime import datetime
+import re
+
+from .historical_ingestion import (
+    NflverseAdapter, _nonempty, _number, _source_id, _timestamp, sha256_rows,
+)
+from .player_prop_dataset import PlayerDecision
+from .player_prop_quote_ingestion import SETTLEMENT
+
+
+def _decimal_price(value: object) -> float:
+    price = _number(value, "American price")
+    if not price.is_integer() or abs(price) < 100:
+        raise ValueError("expected an integer American price of magnitude at least 100")
+    return 1 + (price / 100 if price > 0 else 100 / -price)
+
+
+def map_endzone_passing_yards(
+    snapshot: dict, *, snapshot_sha256: str, bookmaker: str, game_id: str,
+    decisions: tuple[PlayerDecision, ...], available_at: datetime,
+) -> list[dict]:
+    """Map single-game, single-book paired prices to nflverse identities."""
+    if sha256_rows([snapshot]) != snapshot_sha256:
+        raise ValueError("EndzoneAPI snapshot digest mismatch")
+    data = snapshot.get("data")
+    if (not isinstance(data, dict) or data.get("snapshot_type") not in ("opening", "closing")
+            or type(data.get("games")) is not int or data["games"] != 1
+            or not isinstance(data.get("props"), list)):
+        raise ValueError("expected a single-game EndzoneAPI REST response")
+
+    provider = NflverseAdapter.PROVIDER
+    game = _source_id("nfl", provider, "game", game_id)
+    targets = {
+        (decision.player_id, decision.target_start) for decision in decisions
+        if decision.sport == "NFL" and decision.provider == provider
+        and decision.dataset == NflverseAdapter.PLAYER_STATS
+        and decision.game_id == game and decision.market == "passing_yards"
+    }
+    player_ids = {player_id for player_id, _ in targets}
+    mapped = []
+    for row in data["props"]:
+        if not isinstance(row, dict):
+            raise ValueError("EndzoneAPI props must be objects")
+        if row.get("bookmaker") != bookmaker or row.get("market") != "player_pass_yds":
+            continue
+        if row.get("game_id") != game_id:
+            raise ValueError("EndzoneAPI prop belongs to a different game")
+        gsis_id = _nonempty(row.get("gsis_id"), "GSIS player ID")
+        if not re.fullmatch(r"00-\d{7}", gsis_id):
+            raise ValueError("invalid GSIS player ID")
+        player = _source_id("nfl", provider, "player", gsis_id)
+        if player not in player_ids:
+            continue
+        start = _timestamp(row.get("scheduled_start"), "scheduled start")
+        quoted_at = _timestamp(row.get("captured_at"), "captured at")
+        if (player, start) not in targets:
+            raise ValueError("EndzoneAPI schedule does not match the audited decision")
+        if not quoted_at <= available_at < start:
+            raise ValueError("capture availability must follow the quote and precede kickoff")
+        mapped.append({
+            "sport": "NFL", "game_id": game, "player_id": player,
+            "market": "passing_yards", "settlement": SETTLEMENT,
+            "line": _number(row.get("line"), "line"), "quoted_at": quoted_at.isoformat(),
+            "over_decimal": _decimal_price(row.get("over_odds")),
+            "under_decimal": _decimal_price(row.get("under_odds")),
+        })
+    if not mapped:
+        raise ValueError("no eligible EndzoneAPI passing-yards pairs")
+    return mapped

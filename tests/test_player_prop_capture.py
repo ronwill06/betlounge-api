@@ -119,6 +119,94 @@ def nfl_odds_api_data():
     return data
 
 
+def endzone_data():
+    mapped = nfl_odds_api_data()
+    game = "2025_01_KC_LAC"
+    gsis_id = "00-0000001"
+    market = {
+        "game_id": game, "gsis_id": gsis_id, "market": "player_pass_yds",
+        "bookmaker": "example-book", "line": 245.5, "over_odds": -125, "under_odds": 110,
+        "captured_at": (AVAILABLE - timedelta(minutes=1)).isoformat(),
+        "scheduled_start": TIP.isoformat(),
+    }
+    snapshot = {"data": {
+        "snapshot_type": "closing", "games": 1,
+        "props": [
+            market,
+            {**market, "bookmaker": "other-book", "over_odds": 140},
+            {**market, "market": "player_rush_yds", "line": 15.5},
+        ],
+    }}
+    decision, = mapped["decisions"]
+    decision.update(
+        game_id=f"nfl:nflverse:game:{game}", player_id=f"nfl:nflverse:player:{gsis_id}",
+    )
+    return {
+        "snapshot": snapshot, "snapshot_sha256": sha256_rows([snapshot]),
+        "game_id": game, "bookmaker": "example-book", "decisions": [decision],
+        "settlement_rules_uri": mapped["settlement_rules_uri"], "provenance": mapped["provenance"],
+    }
+
+
+def endzone_arguments(tmp_path, data):
+    path = tmp_path / "endzone.json"
+    path.write_text(json.dumps(data))
+    db = tmp_path / "private" / "players.sqlite3"
+    return db, ["--db", str(db), "import-endzone", "--file", str(path)]
+
+
+def test_cli_imports_endzone_prices_and_matches_at_original_cutoff(tmp_path, capsys):
+    data = endzone_data()
+    db, args = endzone_arguments(tmp_path, data)
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["inserted"] and report["quotes"] == 1
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] is False
+    source = "endzone-api:example-book"
+    capture, = PlayerSnapshotStore(db).player_prop_captures_before(
+        source=source, as_of=TIP, include_fixtures=True,
+    )
+    quote, = capture.quotes
+    decision, = data["decisions"]
+    assert (quote.player_id, quote.game_id) == (decision["player_id"], decision["game_id"])
+    assert (quote.market, quote.line) == ("passing_yards", 245.5)
+    assert (quote.over_decimal, quote.under_decimal) == (1.8, 2.1)
+    assert quote.quoted_at == AVAILABLE - timedelta(minutes=1)
+    assert quote.available_at == AVAILABLE
+
+    path = tmp_path / "decisions.json"
+    audit = [
+        "--db", str(db), "audit", "--decisions", str(path), "--source", source,
+        "--line", "245.5", "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+    for cutoff, matched in ((AVAILABLE, 0), (AVAILABLE + timedelta(seconds=1), 1)):
+        decision["as_of"] = cutoff.isoformat()
+        path.write_text(json.dumps([decision]))
+        assert main(audit) == 0
+        assert json.loads(capsys.readouterr().out)["matched_quotes"] == matched
+
+
+@pytest.mark.parametrize("field,value", [
+    ("captured_at", (AVAILABLE + timedelta(seconds=1)).isoformat()),
+    ("scheduled_start", (TIP + timedelta(minutes=1)).isoformat()),
+    ("under_odds", None), ("over_odds", 1.95), ("gsis_id", "00-0000002"),
+    ("game_id", "different-game"),
+])
+def test_cli_rejects_invalid_endzone_rows_without_creating_db(tmp_path, capsys, field, value):
+    data = endzone_data()
+    data["snapshot"]["data"]["props"][0][field] = value
+    data["snapshot_sha256"] = sha256_rows([data["snapshot"]])
+    db, args = endzone_arguments(tmp_path, data)
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 1
+    assert not db.exists()
+    assert capsys.readouterr().err == (
+        "Player-prop import failed. Check the private file and input schema.\n"
+    )
+
+
 def test_cli_matches_imported_passing_yards_quote_to_frozen_nflverse_outcome(tmp_path, capsys):
     data = nfl_odds_api_data()
     db, args = odds_api_arguments(tmp_path, data)

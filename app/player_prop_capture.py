@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
+from .endzone_player_props import map_endzone_passing_yards
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, sha256_rows
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision
@@ -78,6 +79,26 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
     )
     manifest = _manifest({
         **provenance, "provider": f"the-odds-api:{bookmaker}",
+        "dataset": DATASET, "content_sha256": sha256_rows(rows),
+    })
+    return _store_capture(db, manifest, rows, decisions, data["settlement_rules_uri"])
+
+
+def import_endzone_capture(*, db: Path, path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or not isinstance(data.get("snapshot"), dict)
+            or not isinstance(data.get("provenance"), dict)):
+        raise ValueError("EndzoneAPI import requires a snapshot and provenance")
+    decisions = _decision_rows(data.get("decisions"))
+    provenance = data["provenance"]
+    bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
+    rows = map_endzone_passing_yards(
+        data["snapshot"], snapshot_sha256=data["snapshot_sha256"], bookmaker=bookmaker,
+        game_id=_nonempty(data.get("game_id"), "nflverse game ID"), decisions=decisions,
+        available_at=instant(provenance.get("available_at")),
+    )
+    manifest = _manifest({
+        **provenance, "provider": f"endzone-api:{bookmaker}",
         "dataset": DATASET, "content_sha256": sha256_rows(rows),
     })
     return _store_capture(db, manifest, rows, decisions, data["settlement_rules_uri"])
@@ -203,6 +224,8 @@ def main(argv=None) -> int:
     importer.add_argument("--file", type=Path, required=True)
     odds_api = sub.add_parser("import-odds-api", help="Import one saved Odds API player-prop snapshot")
     odds_api.add_argument("--file", type=Path, required=True)
+    endzone = sub.add_parser("import-endzone", help="Import saved EndzoneAPI NFL passing yards")
+    endzone.add_argument("--file", type=Path, required=True)
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -227,6 +250,8 @@ def main(argv=None) -> int:
             result = import_capture(db=args.db, path=args.file)
         elif args.command == "import-odds-api":
             result = import_odds_api_capture(db=args.db, path=args.file)
+        elif args.command == "import-endzone":
+            result = import_endzone_capture(db=args.db, path=args.file)
         elif args.command == "audit":
             result = audit_quotes(
                 db=args.db, path=args.decisions, source=args.source, line=args.line,
@@ -244,7 +269,7 @@ def main(argv=None) -> int:
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):
-        action = "import" if args.command in {"import", "import-odds-api"} else "audit"
+        action = "import" if args.command.startswith("import") else "audit"
         parser.exit(1, f"Player-prop {action} failed. Check the private file and input schema.\n")
     return 0
 
