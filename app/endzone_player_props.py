@@ -1,4 +1,4 @@
-"""Normalize a saved EndzoneAPI NFL passing-yards response."""
+"""Normalize supported NFL yardage props from a saved EndzoneAPI response."""
 
 from datetime import datetime, timedelta, timezone
 import re
@@ -8,6 +8,13 @@ from .historical_ingestion import (
 )
 from .player_prop_dataset import PlayerDecision
 from .player_prop_quote_ingestion import SETTLEMENT
+
+
+DEFAULT_MARKET = "player_pass_yds"
+ENDZONE_MARKETS = {
+    DEFAULT_MARKET: "passing_yards",
+    "player_rush_yds": "rushing_yards",
+}
 
 
 def _decimal_price(value: object) -> float:
@@ -31,14 +38,15 @@ def _snapshot_rows(snapshot: dict, snapshot_sha256: str) -> list[dict]:
 
 def inspect_endzone_timing(
     snapshot: dict, *, snapshot_sha256: str, decision_lead: timedelta,
-    max_quote_age: timedelta,
+    max_quote_age: timedelta, market_key: str = DEFAULT_MARKET,
 ) -> dict:
     """Screen capture timestamps without making availability claims."""
     if decision_lead <= timedelta(0) or max_quote_age <= timedelta(0):
         raise ValueError("decision lead and maximum quote age must be positive")
+    market = ENDZONE_MARKETS[market_key]
     rows = [
         row for row in _snapshot_rows(snapshot, snapshot_sha256)
-        if row.get("market") == "player_pass_yds"
+        if row.get("market") == market_key
     ]
     games = {
         (_nonempty(row.get("game_id"), "game ID"),
@@ -46,7 +54,7 @@ def inspect_endzone_timing(
         for row in rows
     }
     if len(games) != 1:
-        raise ValueError("passing-yards rows must share a game and scheduled start")
+        raise ValueError("selected rows must share a game and scheduled start")
     (_, start), = games
     cutoff = start - decision_lead
     captures = [_timestamp(row.get("captured_at"), "captured at") for row in rows]
@@ -55,19 +63,21 @@ def inspect_endzone_timing(
     return {
         "scheduled_start": start.astimezone(timezone.utc).isoformat(),
         "decision_cutoff": cutoff.astimezone(timezone.utc).isoformat(),
-        "passing_yards_rows": len(rows),
+        f"{market}_rows": len(rows),
         "captured_at_or_after_cutoff": late,
         "captured_too_early": stale,
         "within_capture_window": len(rows) - late - stale,
     }
 
 
-def map_endzone_passing_yards(
+def map_endzone_yardage(
     snapshot: dict, *, snapshot_sha256: str, bookmaker: str, game_id: str,
     decisions: tuple[PlayerDecision, ...], available_at: datetime,
+    market_key: str = DEFAULT_MARKET,
 ) -> list[dict]:
     """Map single-game, single-book paired prices to nflverse identities."""
     rows = _snapshot_rows(snapshot, snapshot_sha256)
+    market = ENDZONE_MARKETS[market_key]
 
     provider = NflverseAdapter.PROVIDER
     game = _source_id("nfl", provider, "game", game_id)
@@ -75,12 +85,12 @@ def map_endzone_passing_yards(
         (decision.player_id, decision.target_start) for decision in decisions
         if decision.sport == "NFL" and decision.provider == provider
         and decision.dataset == NflverseAdapter.PLAYER_STATS
-        and decision.game_id == game and decision.market == "passing_yards"
+        and decision.game_id == game and decision.market == market
     }
     player_ids = {player_id for player_id, _ in targets}
     mapped = []
     for row in rows:
-        if row.get("bookmaker") != bookmaker or row.get("market") != "player_pass_yds":
+        if row.get("bookmaker") != bookmaker or row.get("market") != market_key:
             continue
         if row.get("game_id") != game_id:
             raise ValueError("EndzoneAPI prop belongs to a different game")
@@ -98,11 +108,11 @@ def map_endzone_passing_yards(
             raise ValueError("capture availability must follow the quote and precede kickoff")
         mapped.append({
             "sport": "NFL", "game_id": game, "player_id": player,
-            "market": "passing_yards", "settlement": SETTLEMENT,
+            "market": market, "settlement": SETTLEMENT,
             "line": _number(row.get("line"), "line"), "quoted_at": quoted_at.isoformat(),
             "over_decimal": _decimal_price(row.get("over_odds")),
             "under_decimal": _decimal_price(row.get("under_odds")),
         })
     if not mapped:
-        raise ValueError("no eligible EndzoneAPI passing-yards pairs")
+        raise ValueError("no eligible EndzoneAPI price pairs for the selected market")
     return mapped

@@ -187,6 +187,36 @@ def test_cli_inspects_endzone_capture_window_boundaries(tmp_path, capsys):
     assert not (tmp_path / "private").exists()
 
 
+def test_cli_inspects_and_imports_only_selected_rushing_yards(tmp_path, capsys):
+    data = endzone_data()
+    data["market_key"] = "player_rush_yds"
+    decision, = data["decisions"]
+    decision["market"] = "rushing_yards"
+    db, args = endzone_arguments(tmp_path, data)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["quotes"] == 1
+    source = "endzone-api:example-book"
+    store = PlayerSnapshotStore(db)
+    capture, = store.player_prop_captures_before(
+        source=source, as_of=TIP, include_fixtures=True,
+    )
+    quote, = capture.quotes
+    assert (quote.market, quote.line) == ("rushing_yards", 15.5)
+
+    snapshot = data["snapshot"]
+    argv = endzone_inspection_arguments(tmp_path, snapshot)
+    assert main([*argv, "--market-key", data["market_key"]]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["rushing_yards_rows"] == report["captured_at_or_after_cutoff"] == 1
+
+    decision["market"] = "passing_yards"
+    _, args = endzone_arguments(tmp_path, data)
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--validate-only"])
+    assert exc.value.code == 1
+    assert "Player-prop import failed" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("problem", ["wrong-digest", "conflicting-kickoff", "zero-max-age"])
 def test_cli_rejects_unreliable_endzone_inspection_input(tmp_path, capsys, problem):
     snapshot = endzone_data()["snapshot"]

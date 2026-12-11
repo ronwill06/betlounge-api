@@ -6,7 +6,10 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
-from .endzone_player_props import inspect_endzone_timing, map_endzone_passing_yards
+from .endzone_player_props import (
+    DEFAULT_MARKET as ENDZONE_DEFAULT_MARKET, ENDZONE_MARKETS,
+    inspect_endzone_timing, map_endzone_yardage,
+)
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, sha256_rows
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision
@@ -101,10 +104,11 @@ def import_endzone_capture(
     decisions = _decision_rows(data.get("decisions"))
     provenance = data["provenance"]
     bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
-    rows = map_endzone_passing_yards(
+    rows = map_endzone_yardage(
         snapshot, snapshot_sha256=data["snapshot_sha256"], bookmaker=bookmaker,
         game_id=_nonempty(data.get("game_id"), "nflverse game ID"), decisions=decisions,
         available_at=instant(provenance.get("available_at")),
+        market_key=_nonempty(data.get("market_key", ENDZONE_DEFAULT_MARKET), "market key"),
     )
     manifest = _manifest({
         **provenance, "provider": f"endzone-api:{bookmaker}",
@@ -237,7 +241,7 @@ def main(argv=None) -> int:
     importer.add_argument("--file", type=Path, required=True)
     odds_api = sub.add_parser("import-odds-api", help="Import one saved Odds API player-prop snapshot")
     odds_api.add_argument("--file", type=Path, required=True)
-    endzone = sub.add_parser("import-endzone", help="Import saved EndzoneAPI NFL passing yards")
+    endzone = sub.add_parser("import-endzone", help="Import saved EndzoneAPI NFL yardage props")
     endzone.add_argument("--file", type=Path, required=True, help="Capture metadata or full envelope")
     endzone.add_argument("--snapshot-file", type=Path, help="Original EndzoneAPI response file")
     endzone.add_argument(
@@ -246,6 +250,7 @@ def main(argv=None) -> int:
     inspect = sub.add_parser("inspect-endzone", help="Screen capture timing in a saved response")
     inspect.add_argument("--snapshot-file", type=Path, required=True)
     inspect.add_argument("--snapshot-sha256", required=True)
+    inspect.add_argument("--market-key", choices=ENDZONE_MARKETS, default=ENDZONE_DEFAULT_MARKET)
     inspect.add_argument("--decision-lead-minutes", type=int, required=True)
     inspect.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
@@ -283,6 +288,7 @@ def main(argv=None) -> int:
                 snapshot_sha256=args.snapshot_sha256,
                 decision_lead=timedelta(minutes=args.decision_lead_minutes),
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
+                market_key=args.market_key,
             )
         elif args.command == "audit":
             result = audit_quotes(
