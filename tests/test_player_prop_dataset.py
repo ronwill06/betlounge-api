@@ -18,6 +18,7 @@ from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_empirical_shrinkage,
     evaluate_empirical_threshold,
 )
+from app.player_prop_xgboost import compare_boosted_player_outcomes
 from app.player_snapshot_store import PlayerSnapshotStore
 from app.prop_forecasting import BaselineForecast
 
@@ -507,3 +508,44 @@ def test_prop_market_benchmark_requires_same_player_source_and_fixture_mode():
     assert result.market is result.model is None
     with pytest.raises(ValueError, match="conflicting quotes"):
         benchmark_player_prop_market(report, [quote, replace(quote, over_decimal=1.7)], **options)
+
+
+def test_boosted_player_outcomes_score_common_holdout_and_freeze_training_labels(store):
+    for game, points in enumerate([10, 20, 15, 34, 26, 35, 30, 40, 50]):
+        available = day(7) if game == 6 else day(game + 0.2)
+        append_nba(store, game, day(game), points, version=game + 1, available=available)
+    append_nba(store, 9, day(9), 37, version=10, available=day(9.2))
+    append_nba(store, 10, day(10), 15, version=11, available=day(10.2), player="2")
+    decisions = [decision(i, day(i)) for i in (0, 1, 2, 3, 4, 5, 6, 8, 9)]
+    decisions.append(replace(decision(10, day(10)), player_id="nba:nba_stats:player:2"))
+    options = dict(
+        train_cutoff=day(7), labels_as_of=day(13), include_fixtures=True,
+        lookback=3, recent=2, min_train=3,
+    )
+    report = compare_boosted_player_outcomes(store, decisions, **options)
+    assert report.train_count == 5
+    assert report.holdout_decisions == report.holdout_labeled == 3
+    assert [p.decision.game_id for p in report.predictions] == [
+        "nba:nba_stats:game:8", "nba:nba_stats:game:9",
+    ]
+    assert report.rolling_mae == pytest.approx(
+        sum(abs(p.actual - p.rolling) for p in report.predictions) / 2
+    )
+    assert report.boosted_mae == pytest.approx(
+        sum(abs(p.actual - p.boosted) for p in report.predictions) / 2
+    )
+
+    # The correction changes the scoring label but arrives after both
+    # forecasts. It also cannot replace the earlier training outcome.
+    append_nba(store, 3, day(3), 70, version=12, available=day(11))
+    append_nba(store, 8, day(8), 70, version=13, available=day(11.5))
+    revised = compare_boosted_player_outcomes(store, decisions, **options)
+    first, second = report.predictions
+    assert revised.predictions == (replace(first, actual=70), second)
+
+
+def test_boosted_player_outcomes_require_enough_labeled_history(store):
+    with pytest.raises(ValueError, match="insufficient labeled training"):
+        compare_boosted_player_outcomes(
+            store, (), train_cutoff=day(3), labels_as_of=day(9), include_fixtures=True,
+        )
