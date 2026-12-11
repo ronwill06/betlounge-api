@@ -155,6 +155,54 @@ def endzone_arguments(tmp_path, data):
     return db, ["--db", str(db), "import-endzone", "--file", str(path)]
 
 
+def endzone_inspection_arguments(tmp_path, snapshot, digest=None):
+    path = tmp_path / "endzone-response.json"
+    path.write_text(json.dumps(snapshot))
+    return [
+        "--db", str(tmp_path / "private" / "players.sqlite3"), "inspect-endzone",
+        "--snapshot-file", str(path),
+        "--snapshot-sha256", digest if digest is not None else sha256_rows([snapshot]),
+        "--decision-lead-minutes", "60", "--max-quote-age-minutes", "60",
+    ]
+
+
+def test_cli_inspects_endzone_capture_window_boundaries(tmp_path, capsys):
+    snapshot = endzone_data()["snapshot"]
+    quote = snapshot["data"]["props"][0]
+    cutoff = TIP - timedelta(hours=1)
+    snapshot["data"]["props"] = [
+        {**quote, "captured_at": (cutoff + offset).isoformat()}
+        for offset in (timedelta(0), timedelta(seconds=1), -timedelta(hours=1),
+                       -timedelta(hours=1, seconds=1))
+    ] + [{**quote, "market": "player_rush_yds"}]
+    assert main(endzone_inspection_arguments(tmp_path, snapshot)) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "scheduled_start": TIP.isoformat(),
+        "decision_cutoff": cutoff.isoformat(),
+        "passing_yards_rows": 4,
+        "captured_at_or_after_cutoff": 2,
+        "captured_too_early": 1,
+        "within_capture_window": 1,
+    }
+    assert not (tmp_path / "private").exists()
+
+
+@pytest.mark.parametrize("problem", ["wrong-digest", "conflicting-kickoff", "zero-max-age"])
+def test_cli_rejects_unreliable_endzone_inspection_input(tmp_path, capsys, problem):
+    snapshot = endzone_data()["snapshot"]
+    if problem == "conflicting-kickoff":
+        snapshot["data"]["props"][0]["scheduled_start"] = (TIP + timedelta(minutes=1)).isoformat()
+    digest = "0" * 64 if problem == "wrong-digest" else None
+    args = endzone_inspection_arguments(tmp_path, snapshot, digest)
+    if problem == "zero-max-age":
+        args[-1] = "0"
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 1
+    assert "Player-prop inspect failed" in capsys.readouterr().err
+    assert not (tmp_path / "private").exists()
+
+
 def test_cli_imports_endzone_prices_and_matches_at_original_cutoff(tmp_path, capsys):
     data = endzone_data()
     db, args = endzone_arguments(tmp_path, data)

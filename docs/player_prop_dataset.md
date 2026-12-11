@@ -379,6 +379,21 @@ count. It writes the original response with private file permissions.
 Downloading a completed game records when you retrieved the response. Use
 separate evidence to establish that its quotes were available before kickoff.
 
+Use the checksum from the download to check the saved passing-yards rows
+against a proposed decision window:
+
+```sh
+python -m app.player_prop_capture inspect-endzone \
+  --snapshot-file ~/.betlounge-private/endzone-response.json \
+  --snapshot-sha256 YOUR_SNAPSHOT_SHA256 \
+  --decision-lead-minutes 60 --max-quote-age-minutes 60
+```
+
+The report counts rows captured within the window, at or after the proposed
+cutoff, or too early to meet the freshness limit. It uses the response's
+scheduled kickoff and capture timestamps. Import and backtest still require
+verified identities, settlement rules and pre-decision availability.
+
 Save one [EndzoneAPI `get_player_props` REST response](https://endzoneapi.com/docs/get-player-props)
 for a single NFL game, using `market: "player_pass_yds"`. In the same private
 envelope format, set `snapshot` to the full response including its `data` key,
