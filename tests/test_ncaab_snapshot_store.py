@@ -5,10 +5,12 @@ import sqlite3
 
 import pytest
 
+from app.historical_ingestion import AvailabilityBasis, SourceSnapshot, sha256_rows
 from app.ncaab_capture import membership, main
 from app.api_quota import CachedResponse
 from app.ncaab_snapshot_store import _encode
 from app.ncaab_ingestion import normalize_games
+from app.ncaab_quote_ingestion import DATASET, SETTLEMENT, normalize_moneyline_capture
 from app.ncaab_snapshot_store import SnapshotStore
 
 TIP = datetime(2026, 12, 12, 20, tzinfo=timezone.utc)
@@ -113,3 +115,64 @@ def test_mocked_capture_and_replay(monkeypatch, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["inserted"] == 1
     assert main(["--db", db, "replay", "--as-of", TIP.isoformat()]) == 0
     assert json.loads(capsys.readouterr().out)["games"] == 1
+
+
+def make_quote_capture(schedule, *, source="test-book", version=1, minutes=15, price=2.2):
+    available = TIP - timedelta(minutes=minutes)
+    rows = [dict(
+        game_id=schedule.game_id, home_id=schedule.home_id, away_id=schedule.away_id,
+        quoted_at=(available - timedelta(minutes=1)).isoformat(),
+        home_decimal=price, away_decimal=1.8, settlement=SETTLEMENT,
+    )]
+    fixture = schedule.is_fixture
+    manifest = SourceSnapshot(
+        source, DATASET, version,
+        "fixture://quote-capture" if fixture else "https://example.test/quotes",
+        "https://example.test/terms", available, available,
+        AvailabilityBasis.FIXTURE_DECLARED if fixture else AvailabilityBasis.FIRST_OBSERVED_AT,
+        sha256_rows(rows), fixture,
+    )
+    return normalize_moneyline_capture(manifest, rows, schedules=(schedule,))
+
+
+def test_moneyline_archive_reopens_and_replays_one_source_strictly_before_cutoff(tmp_path):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    assert store.append([schedule]) == 1
+    old = make_quote_capture(schedule)
+    new = make_quote_capture(schedule, version=2, minutes=5)
+    other = make_quote_capture(schedule, source="other-book")
+    fixture = make_quote_capture(replace(schedule, is_fixture=True, game_id="fixture:cbbd:9"))
+    assert store.append_moneyline_capture(new)
+    assert store.append_moneyline_capture(old)
+    assert store.append_moneyline_capture(other)
+    assert store.append_moneyline_capture(fixture)
+    assert not store.append_moneyline_capture(old)
+
+    reopened = SnapshotStore(store.path)
+    assert reopened.before(as_of=TIP) == (schedule,)
+    assert reopened.moneyline_captures_before(source="test-book", as_of=old.manifest.available_at) == ()
+    assert reopened.moneyline_captures_before(source="test-book", as_of=new.manifest.available_at) == (old,)
+    assert reopened.moneyline_captures_before(source="test-book", as_of=TIP) == (old, new)
+    assert reopened.moneyline_captures_before(
+        source="test-book", as_of=TIP, include_fixtures=True,
+    ) == (fixture,)
+    assert reopened.moneyline_captures_before(source="other-book", as_of=TIP) == (other,)
+
+
+def test_moneyline_archive_rejects_conflicts_and_sql_rewrites(tmp_path):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    original = make_quote_capture(schedule)
+    assert store.append_moneyline_capture(original)
+    with pytest.raises(ValueError, match="immutable"):
+        store.append_moneyline_capture(make_quote_capture(schedule, price=2.3))
+    wrong_source = replace(original.quotes[0], source="other-book")
+    with pytest.raises(ValueError, match="manifest"):
+        store.append_moneyline_capture(replace(original, quotes=(wrong_source,)))
+    with sqlite3.connect(store.path) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("DELETE FROM moneyline_captures")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("UPDATE moneyline_captures SET payload='invalid'")
+    assert store.moneyline_captures_before(source="test-book", as_of=TIP) == (original,)
