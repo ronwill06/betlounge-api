@@ -7,6 +7,7 @@ from app.historical_ingestion import (
     AvailabilityBasis, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
 )
+from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_dataset import PlayerDecision, build_chronological_datasets
 from app.player_snapshot_store import PlayerSnapshotStore
 
@@ -22,8 +23,8 @@ def store(tmp_path):
     return PlayerSnapshotStore(tmp_path / "private" / "players.sqlite3")
 
 
-def append_nba(store, game, start, points, *, version, available, minutes=30):
-    rows = [{"GAME_ID": str(game), "PLAYER_ID": "1",
+def append_nba(store, game, start, points, *, version, available, minutes=30, player="1"):
+    rows = [{"GAME_ID": str(game), "PLAYER_ID": player,
              "GAME_START": start.isoformat(), "PTS": points, "MIN": minutes}]
     m = SourceSnapshot("nba_stats", "player_game_logs", version,
                        "fixture://nba", "fixture://terms", available, available,
@@ -149,3 +150,84 @@ def test_opportunity_only_market_does_not_require_denominator(store):
     assert report.rows[0].outcome.value == 30
     assert report.rows[0].opportunity is None
     assert report.missing_opportunities == 0
+
+
+def compare_baselines(store, decisions):
+    return compare_player_baselines(
+        store, decisions, train_cutoff=day(3), labels_as_of=day(9),
+        include_fixtures=True,
+    )
+
+
+def test_baselines_share_holdout_and_use_only_pregame_inputs(store):
+    append_nba(store, 1, day(1), 40, version=1, available=day(2), minutes=20)
+    append_nba(store, 4, day(4), 10, version=2, available=day(5), minutes=10)
+    append_nba(store, 6, day(6), 15, version=3, available=day(7), minutes=25)
+    decisions = [decision(1, day(1)), decision(6, day(6))]
+    report = compare_baselines(store, decisions)
+    assert report.train_opportunity_count == report.train_efficiency_count == 1
+    assert report.holdout_decisions == report.holdout_labeled == 1
+    prediction, = report.predictions
+    assert prediction.game_id == "nba:nba_stats:game:6"
+    assert prediction.as_of == day(6)
+    assert prediction.actual == 15
+    assert prediction.rolling_outcome == 25
+    assert prediction.projected_opportunity == pytest.approx(130 / 7)
+    assert prediction.projected_efficiency == pytest.approx((2 * 50 / 30 + 5 * 2) / 7)
+    assert prediction.opportunity_based_outcome == pytest.approx(
+        prediction.projected_opportunity * prediction.projected_efficiency
+    )
+    assert report.rolling_outcome_mae == 10
+    assert report.opportunity_based_mae == pytest.approx(
+        abs(15 - prediction.opportunity_based_outcome)
+    )
+
+    # These revisions are visible to scoring, but cannot rewrite the fitted
+    # training prior or provide features for the earlier forecast.
+    append_nba(store, 1, day(1), 90, version=4, available=day(7.5), minutes=38)
+    append_nba(store, 6, day(6), 20, version=5, available=day(8), minutes=35)
+    revised = compare_baselines(store, decisions)
+    assert revised.predictions == (replace(prediction, actual=20),)
+    assert revised.rolling_outcome_mae == 5
+
+
+def test_baseline_abstentions_show_label_and_prediction_coverage(store):
+    append_nba(store, 1, day(1), 40, version=1, available=day(2))
+    append_nba(store, 5, day(5), 15, version=2, available=day(6), player="2")
+    new_player = replace(decision(5, day(5)), player_id="nba:nba_stats:player:2")
+    report = compare_baselines(store, [decision(1, day(1)), new_player, decision(7, day(7))])
+    assert report.holdout_decisions == 2
+    assert report.holdout_labeled == 1
+    assert report.predictions == ()
+    assert report.rolling_outcome_mae is report.opportunity_based_mae is None
+
+
+def test_baselines_require_positive_training_opportunity(store):
+    append_nba(store, 1, day(1), 0, version=1, available=day(2), minutes=0)
+    append_nba(store, 5, day(5), 15, version=2, available=day(6))
+    with pytest.raises(ValueError, match="positive training opportunity"):
+        compare_baselines(store, [decision(1, day(1)), decision(5, day(5))])
+
+
+def test_training_zero_opportunity_affects_volume_but_not_efficiency(store):
+    decisions = []
+    for i, yards, targets in [(1, 40, 20), (2, 0, 0), (5, 10, 3)]:
+        rows = [{"game_id": f"g{i}", "player_id": "p", "game_start": day(i).isoformat(),
+                 "receiving_yards": yards, "targets": targets, "played": True}]
+        available = day(i + 0.5)
+        source = SourceSnapshot(
+            "nflverse", "player_stats", i, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+        decisions.append(PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:g{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        ))
+    report = compare_baselines(store, decisions)
+    assert report.train_opportunity_count == 2
+    assert report.train_efficiency_count == 1
+    prediction, = report.predictions
+    assert prediction.projected_opportunity == 10
+    assert prediction.projected_efficiency == 2

@@ -1,0 +1,99 @@
+"""Offline comparison of rolling outcome and opportunity-based player baselines."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from statistics import mean
+from typing import Iterable
+
+from .player_prop_dataset import PlayerDecision, build_chronological_datasets
+from .player_snapshot_store import PlayerSnapshotStore
+
+MODEL_VERSION = "player_prop_baselines_v1"
+PRIOR_GAMES = 5
+
+
+@dataclass(frozen=True)
+class PlayerBaselinePrediction:
+    player_id: str
+    game_id: str
+    as_of: datetime
+    actual: float
+    rolling_outcome: float
+    projected_opportunity: float
+    projected_efficiency: float
+    opportunity_based_outcome: float
+
+
+@dataclass(frozen=True)
+class PlayerBaselineReport:
+    train_cutoff: datetime
+    train_opportunity_count: int
+    train_efficiency_count: int
+    holdout_decisions: int
+    holdout_labeled: int
+    predictions: tuple[PlayerBaselinePrediction, ...]
+    rolling_outcome_mae: float | None
+    opportunity_based_mae: float | None
+    model_version: str = MODEL_VERSION
+
+
+def _shrink(value: float, games: int, prior: float) -> float:
+    return (value * games + prior * PRIOR_GAMES) / (games + PRIOR_GAMES)
+
+
+def compare_player_baselines(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    train_cutoff: datetime, labels_as_of: datetime, include_fixtures: bool = False,
+    lookback: int = 20, recent: int = 5,
+) -> PlayerBaselineReport:
+    """Evaluate point estimates on the same labeled chronological holdout rows.
+
+    Fit the stream priors using only the frozen training labels. Each holdout
+    prediction uses historical features visible at its own decision time.
+    """
+    datasets = build_chronological_datasets(
+        store, decisions, train_cutoff=train_cutoff, labels_as_of=labels_as_of,
+        include_fixtures=include_fixtures, lookback=lookback, recent=recent,
+    )
+    volume_rows = [row for row in datasets.train.rows if row.opportunity is not None]
+    rate_rows = [row for row in volume_rows if row.opportunity.value > 0]
+    if not rate_rows:
+        raise ValueError("positive training opportunity labels are required")
+    volume_prior = mean(row.opportunity.value for row in volume_rows)
+    rate_prior = (sum(row.outcome.value for row in rate_rows)
+                  / sum(row.opportunity.value for row in rate_rows))
+
+    predictions = []
+    for row in datasets.test.rows:
+        features = row.features
+        rolling = features.outcome_mean
+        historical_volume = features.opportunity_mean
+        historical_rate = features.efficiency_per_opportunity
+        if rolling is None or historical_volume is None or historical_rate is None:
+            continue
+        volume = _shrink(historical_volume, features.opportunity_games, volume_prior)
+        rate = _shrink(historical_rate, features.paired_games, rate_prior)
+        predictions.append(PlayerBaselinePrediction(
+            player_id=row.decision.player_id,
+            game_id=row.decision.game_id,
+            as_of=row.decision.as_of,
+            actual=row.outcome.value,
+            rolling_outcome=rolling,
+            projected_opportunity=volume,
+            projected_efficiency=rate,
+            opportunity_based_outcome=volume * rate,
+        ))
+
+    return PlayerBaselineReport(
+        train_cutoff=train_cutoff,
+        train_opportunity_count=len(volume_rows),
+        train_efficiency_count=len(rate_rows),
+        holdout_decisions=datasets.test.decisions,
+        holdout_labeled=len(datasets.test.rows),
+        predictions=tuple(predictions),
+        rolling_outcome_mae=mean(abs(p.actual - p.rolling_outcome) for p in predictions)
+        if predictions else None,
+        opportunity_based_mae=mean(
+            abs(p.actual - p.opportunity_based_outcome) for p in predictions
+        ) if predictions else None,
+    )
