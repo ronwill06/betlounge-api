@@ -69,3 +69,16 @@ metrics weight folds by matched game count. Windows without eligible quotes
 remain visible in coverage but contribute no scores. Each game can appear
 in only one test window. Inspect the per-window counts alongside pooled
 metrics so missing quote coverage is visible.
+
+### Reliability on matched games
+
+Each moneyline benchmark includes fixed 10-point probability bands for the
+market and the raw and calibrated variants of each model. A band reports
+its count, mean predicted home-win probability, and observed home-win rate.
+Bands include their lower bound and exclude their upper bound, except the
+last band also includes probability 1. Empty bands have no rate or mean.
+
+Walk-forward reports combine the underlying counts within each band. For
+example, a band containing 20 matched games contributes twice as much as
+the same band containing 10. These tables are descriptive and especially
+sensitive to small samples. They do not include games with no eligible quote.

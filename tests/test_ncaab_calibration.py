@@ -398,3 +398,50 @@ def test_walk_forward_moneyline_rejects_duplicate_games(walk_forward_inputs):
         benchmark_walk_forward_moneyline(
             invalid, (), source="fixture-book", max_quote_age=timedelta(hours=1),
         )
+
+
+def test_moneyline_reliability_tracks_only_matching_games_and_boundary_probabilities(moneyline_report):
+    model = moneyline_report.elo
+    report = replace(moneyline_report, elo=replace(
+        model, uncalibrated_probabilities=(0.0, 1.0) + model.uncalibrated_probabilities[2:],
+    ))
+    result = benchmark_moneyline(
+        report, [moneyline(60), moneyline(61, home_decimal=1.5, away_decimal=3.0)],
+        source="fixture-book", max_quote_age=timedelta(hours=1),
+    )
+    curves = result.reliability
+    assert curves.market[6].count == 2
+    assert curves.market[6].mean_probability == pytest.approx(2 / 3)
+    assert curves.market[6].observed_win_rate == 0.5
+    assert curves.market[5].mean_probability is None
+    assert curves.market[5].observed_win_rate is None
+    raw = curves.elo.uncalibrated
+    assert (raw[0].count, raw[0].mean_probability, raw[0].observed_win_rate) == (1, 0, 0)
+    assert (raw[-1].count, raw[-1].mean_probability, raw[-1].observed_win_rate) == (1, 1, 1)
+    for name in ("elo", "logistic", "xgboost"):
+        curve = getattr(curves, name)
+        assert sum(b.count for b in curve.uncalibrated) == 2
+        assert sum(b.count for b in curve.calibrated) == 2
+
+
+def test_walk_forward_reliability_weights_bins_by_games(walk_forward_inputs):
+    report = walk_forward(walk_forward_inputs)
+    quotes = [
+        moneyline(
+            i, game_id=f"fixture:cbbd:{i}",
+            quoted_at=at_day(i) - timedelta(minutes=25),
+            available_at=at_day(i) - timedelta(minutes=10),
+            away_decimal=2.6 if i == 8 else 2.8,
+        )
+        for i in (8, 11, 12)
+    ]
+    options = dict(source="fixture-book", max_quote_age=timedelta(hours=1))
+    result = benchmark_walk_forward_moneyline(report, quotes, **options)
+    first, second = (fold.benchmark.reliability.market[6] for fold in result.folds)
+    bin_ = result.pooled.reliability.market[6]
+    assert (first.count, second.count, bin_.count) == (1, 2, 3)
+    assert bin_.mean_probability == pytest.approx(
+        (first.mean_probability + 2 * second.mean_probability) / 3
+    )
+    assert bin_.observed_win_rate == pytest.approx(2 / 3)
+    assert benchmark_walk_forward_moneyline(report, (), **options).pooled.reliability is None

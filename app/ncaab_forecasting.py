@@ -174,6 +174,19 @@ class Evaluation:
     bins: tuple[CalibrationBin, ...]
 
 
+def calibration_bins(forecasts: Iterable[tuple[float, int]]) -> tuple[CalibrationBin, ...]:
+    """Summarize fixed probability deciles, including empty bins."""
+    forecasts = tuple(forecasts)
+    bins = []
+    for i in range(10):
+        values = [(p, y) for p, y in forecasts if min(9, int(p * 10)) == i]
+        count = len(values)
+        bins.append(CalibrationBin(i / 10, (i + 1) / 10, count,
+                    sum(p for p, _ in values) / count if count else None,
+                    sum(y for _, y in values) / count if count else None))
+    return tuple(bins)
+
+
 def evaluate(history: Iterable[FinalResult], games: Iterable[Game], *,
              labels_as_of: datetime, config: EloConfig = EloConfig(),
              include_fixtures: bool = False) -> Evaluation:
@@ -202,11 +215,4 @@ def evaluate(history: Iterable[FinalResult], games: Iterable[Game], *,
     n = len(forecasts)
     brier = sum((p - y) ** 2 for p, y in forecasts) / n if n else None
     loss = -sum(log(p if y else 1 - p) for p, y in forecasts) / n if n else None
-    bins = []
-    for i in range(10):
-        values = [(p, y) for p, y in forecasts if min(9, int(p * 10)) == i]
-        count = len(values)
-        bins.append(CalibrationBin(i / 10, (i + 1) / 10, count,
-                    sum(p for p, _ in values) / count if count else None,
-                    sum(y for _, y in values) / count if count else None))
-    return Evaluation(n, missing, brier, loss, tuple(bins))
+    return Evaluation(n, missing, brier, loss, calibration_bins(forecasts))

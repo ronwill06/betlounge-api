@@ -10,6 +10,7 @@ from .ncaab_calibration import (
     CalibrationMetrics, CalibrationReport, CalibrationWindow,
     WalkForwardCalibrationReport, pool_metrics,
 )
+from .ncaab_forecasting import CalibrationBin, calibration_bins
 from .ncaab_logistic import Metrics, metrics
 
 
@@ -41,6 +42,20 @@ class MoneylineQuote:
 
 
 @dataclass(frozen=True)
+class ModelReliability:
+    uncalibrated: tuple[CalibrationBin, ...]
+    calibrated: tuple[CalibrationBin, ...]
+
+
+@dataclass(frozen=True)
+class MoneylineReliability:
+    market: tuple[CalibrationBin, ...]
+    elo: ModelReliability
+    logistic: ModelReliability
+    xgboost: ModelReliability
+
+
+@dataclass(frozen=True)
 class MoneylineBenchmark:
     holdout_game_count: int
     matched_quotes: tuple[MoneylineQuote, ...]
@@ -49,6 +64,7 @@ class MoneylineBenchmark:
     elo: CalibrationMetrics | None
     logistic: CalibrationMetrics | None
     xgboost: CalibrationMetrics | None
+    reliability: MoneylineReliability | None = None
 
 
 def benchmark_moneyline(
@@ -84,18 +100,24 @@ def benchmark_moneyline(
         matched.append(eligible[max(eligible)])
         labels.append(game.home_won)
 
-    def model_metrics(model):
-        if not labels:
-            return None
-        return CalibrationMetrics(
-            metrics((model.uncalibrated_probabilities[i] for i in positions), labels),
-            metrics((model.calibrated_probabilities[i] for i in positions), labels),
-        )
+    if not labels:
+        return MoneylineBenchmark(len(report.test_games), (), tuple(missing), None, None, None, None)
 
+    def score(probabilities):
+        return metrics(probabilities, labels), calibration_bins(zip(probabilities, labels))
+
+    def model_evaluation(model):
+        raw, raw_bins = score(tuple(model.uncalibrated_probabilities[i] for i in positions))
+        adjusted, adjusted_bins = score(tuple(model.calibrated_probabilities[i] for i in positions))
+        return CalibrationMetrics(raw, adjusted), ModelReliability(raw_bins, adjusted_bins)
+
+    market, market_bins = score(tuple(quote.home_probability for quote in matched))
+    elo, elo_bins = model_evaluation(report.elo)
+    logistic, logistic_bins = model_evaluation(report.logistic)
+    xgboost, xgboost_bins = model_evaluation(report.xgboost)
     return MoneylineBenchmark(
-        len(report.test_games), tuple(matched), tuple(missing),
-        metrics((quote.home_probability for quote in matched), labels) if labels else None,
-        model_metrics(report.elo), model_metrics(report.logistic), model_metrics(report.xgboost),
+        len(report.test_games), tuple(matched), tuple(missing), market, elo, logistic, xgboost,
+        MoneylineReliability(market_bins, elo_bins, logistic_bins, xgboost_bins),
     )
 
 
@@ -109,6 +131,33 @@ class MoneylineBenchmarkFold:
 class WalkForwardMoneylineBenchmark:
     folds: tuple[MoneylineBenchmarkFold, ...]
     pooled: MoneylineBenchmark
+
+
+def _pool_bins(curves):
+    pooled = []
+    for bins in zip(*curves, strict=True):
+        count = sum(b.count for b in bins)
+        occupied = [b for b in bins if b.count]
+        pooled.append(CalibrationBin(
+            bins[0].lower, bins[0].upper, count,
+            sum(b.mean_probability * b.count for b in occupied) / count if count else None,
+            sum(b.observed_win_rate * b.count for b in occupied) / count if count else None,
+        ))
+    return tuple(pooled)
+
+
+def _pool_reliability(curves):
+    def model(name):
+        members = [getattr(curve, name) for curve in curves]
+        return ModelReliability(
+            _pool_bins(m.uncalibrated for m in members),
+            _pool_bins(m.calibrated for m in members),
+        )
+
+    return MoneylineReliability(
+        _pool_bins(curve.market for curve in curves),
+        model("elo"), model("logistic"), model("xgboost"),
+    )
 
 
 def benchmark_walk_forward_moneyline(
@@ -153,5 +202,6 @@ def benchmark_walk_forward_moneyline(
         tuple(game_id for fold in folds for game_id in fold.benchmark.missing_game_ids),
         pool_metrics(benchmark.market for benchmark in scored) if scored else None,
         pooled_model("elo"), pooled_model("logistic"), pooled_model("xgboost"),
+        _pool_reliability([benchmark.reliability for benchmark in scored]) if scored else None,
     )
     return WalkForwardMoneylineBenchmark(folds, pooled)
