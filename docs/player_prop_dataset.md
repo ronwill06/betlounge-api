@@ -342,3 +342,28 @@ decision, and must satisfy the selected age limit. It does not read outcomes,
 fit a model, make network requests or print private identifiers. Missing quote
 coverage is not imputed; it remains an explicit blocker for representative
 market backtesting.
+
+### Joint backtest-readiness audit
+
+After importing outcomes and paired prices, measure their overlap on the same
+explicit decision universe:
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  audit-readiness --decisions ~/.betlounge-private/player-decisions.json \
+  --labels-as-of 2026-12-11T10:03:05Z \
+  --source licensed-book --line 20.5 --max-quote-age-minutes 60
+```
+
+`market_ready` counts decisions with both a frozen valid outcome and an exact,
+timely pregame quote. `efficiency_ready` further requires a positive observed
+opportunity denominator for markets that use one. The command also reports the
+separate outcome, quote, identity, opportunity and archive counts so attrition
+is visible rather than hidden.
+
+This audit forms a cohort but does not claim that the cohort is representative.
+It performs no imputation, feature building, model fitting, performance scoring
+or source requests. Prespecify the decision universe, line, quote source,
+freshness limit and label cutoff before using the resulting cohort in a
+backtest.

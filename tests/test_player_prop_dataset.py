@@ -23,6 +23,7 @@ from app.player_prop_market_benchmark import (
     benchmark_player_prop_market, compare_walk_forward_prop_market,
 )
 from app.player_prop_quote_ingestion import normalize_player_prop_capture
+from app.player_prop_readiness import audit_player_prop_backtest_readiness
 from app.player_prop_thresholds import (
     ThresholdEvaluation, ThresholdPrediction, compare_boosted_threshold_probabilities,
     compare_calibrated_threshold_probabilities, compare_empirical_shrinkage,
@@ -579,6 +580,25 @@ def test_player_prop_quote_audit_uses_each_original_decision_cutoff():
         audit_pregame_player_prop_coverage(
             decisions[:1], [current, replace(current, over_decimal=1.7)], **options,
         )
+
+
+def test_backtest_readiness_requires_the_same_decision_to_have_outcome_and_quote(store):
+    append_nba(store, 5, day(5), 25, version=1, available=day(5.2))
+    append_nba(store, 6, day(6), 30, version=2, available=day(6.2))
+    decisions = tuple(decision(game, day(game)) for game in (5, 6, 7))
+
+    readiness = audit_player_prop_backtest_readiness(
+        store, decisions, [prop_quote(5), prop_quote(7)],
+        labels_as_of=day(9), source="fixture-book", line=20,
+        max_quote_age=timedelta(hours=1), include_fixtures=True,
+    )
+
+    assert readiness.decision_count == 3
+    assert tuple(match.decision for match in readiness.outcome_coverage.matched) == decisions[:2]
+    assert tuple(match.decision for match in readiness.quote_coverage.matched) == (
+        decisions[0], decisions[2],
+    )
+    assert readiness.market_ready == readiness.efficiency_ready == decisions[:1]
 
 
 def test_boosted_player_outcomes_score_common_holdout_and_freeze_training_labels(store):
