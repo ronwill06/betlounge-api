@@ -661,11 +661,15 @@ def test_moneyline_coverage_is_based_on_pregame_schedules_without_final_labels()
     quotes = [
         moneyline(
             i, game_id=f"fixture:cbbd:{i}",
-            quoted_at=at_day(i) - timedelta(minutes=120 if i == 3 else 30),
+            quoted_at=at_day(i) - timedelta(minutes=120 if i == 3 else 60),
             available_at=at_day(i) - timedelta(minutes=0 if i == 4 else 10),
         )
         for i in range(1, 7)
     ]
+    quotes.extend((
+        replace(quotes[3], available_at=at_day(4) - timedelta(minutes=5), source="other-book"),
+        replace(quotes[3], available_at=at_day(4) - timedelta(minutes=5), is_fixture=False),
+    ))
     settings = dict(source="fixture-book", max_quote_age=timedelta(hours=1), include_fixtures=True)
     audit = audit_pregame_moneyline_coverage(
         iter(snapshots), reversed(decisions), iter(quotes), **settings,
@@ -674,6 +678,7 @@ def test_moneyline_coverage_is_based_on_pregame_schedules_without_final_labels()
     assert audit.eligible_schedule_count == 3
     assert audit.unavailable_schedule_ids == ("fixture:cbbd:2", "fixture:cbbd:5", "fixture:cbbd:6")
     assert audit.missing_quote_ids == ("fixture:cbbd:3", "fixture:cbbd:4")
+    assert audit.gaps.no_visible_quote == audit.gaps.stale_quote == 1
     match, = audit.matched
     assert match.decision == decisions[0] and match.quote == quotes[0]
 

@@ -213,3 +213,9 @@ in a later audit. Older schedule-only archives report zero matched quotes.
 The audit applies the age and availability checks at each decision.
 Use `--fixtures` for synthetic data. The audit uses no network access
 and prints no prices or archive contents.
+
+Add `--quote-gaps` to break down `missing_quotes` for games with eligible
+schedules. `no_visible_quote` means no quote from the selected source and
+data mode was available strictly before the decision. `stale_quote` means
+one or more quotes were visible, and all exceeded the configured maximum
+age. The two counts sum to `missing_quotes`.

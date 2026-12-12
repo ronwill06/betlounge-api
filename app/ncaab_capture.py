@@ -1,5 +1,6 @@
 """Capture, import and replay NCAAB data in the private archive."""
 import argparse
+from dataclasses import asdict
 import json
 import os
 import sqlite3
@@ -70,7 +71,7 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
 
 def audit_moneylines(
     path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
-    include_fixtures: bool,
+    include_fixtures: bool, quote_gaps: bool = False,
 ) -> dict:
     """Report coverage on an explicit, unfiltered set of historical decisions."""
     rows = json.loads(path.read_text(encoding="utf-8"))
@@ -90,7 +91,7 @@ def audit_moneylines(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
     )
-    return {
+    result = {
         "latest_decision_at": cutoff.isoformat(),
         "decisions": coverage.decision_count,
         "unavailable_schedules": len(coverage.unavailable_schedule_ids),
@@ -98,6 +99,9 @@ def audit_moneylines(
         "missing_quotes": len(coverage.missing_quote_ids),
         "matched_quotes": len(coverage.matched),
     }
+    if quote_gaps:
+        result["quote_gaps"] = asdict(coverage.gaps)
+    return result
 
 
 def main(argv=None) -> int:
@@ -119,6 +123,7 @@ def main(argv=None) -> int:
     audit.add_argument("--source", required=True)
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
+    audit.add_argument("--quote-gaps", action="store_true", help="Count why pregame quotes did not match")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -159,6 +164,7 @@ def main(argv=None) -> int:
                 args.decisions, SnapshotStore(args.db, read_only=True), source=args.source,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
+                quote_gaps=args.quote_gaps,
             )))
         else:
             store = SnapshotStore(args.db)

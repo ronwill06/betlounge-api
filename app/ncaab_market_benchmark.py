@@ -211,11 +211,18 @@ class PregameMoneylineMatch:
 
 
 @dataclass(frozen=True)
+class MoneylineQuoteGaps:
+    no_visible_quote: int = 0
+    stale_quote: int = 0
+
+
+@dataclass(frozen=True)
 class PregameMoneylineCoverage:
     decision_count: int
     unavailable_schedule_ids: tuple[str, ...]
     missing_quote_ids: tuple[str, ...]
     matched: tuple[PregameMoneylineMatch, ...]
+    gaps: MoneylineQuoteGaps = MoneylineQuoteGaps()
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -242,10 +249,12 @@ def audit_pregame_moneyline_coverage(
             schedules[snapshot.game_id].append(snapshot)
     by_game = defaultdict(list)
     for quote in quotes:
-        if quote.game_id in game_ids and quote.source == source:
+        if (quote.game_id in game_ids and quote.source == source
+                and quote.is_fixture == include_fixtures):
             by_game[quote.game_id].append(quote)
 
     unavailable, missing, matched = [], [], []
+    no_visible_quote = stale_quote = 0
     for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
         game_id = decision.game_id
         history = materialize(
@@ -254,15 +263,22 @@ def audit_pregame_moneyline_coverage(
         if not history.games or history.games[0].start < decision.as_of:
             unavailable.append(game_id)
             continue
+        candidates = by_game[game_id]
         quote = latest_visible_quote(
-            by_game[game_id], as_of=decision.as_of, max_quote_age=max_quote_age,
+            candidates, as_of=decision.as_of, max_quote_age=max_quote_age,
             is_fixture=include_fixtures, market_id=game_id,
         )
         if quote is None:
             missing.append(game_id)
+            # The selector found no fresh quote among these same-source, same-mode candidates.
+            if any(candidate.available_at < decision.as_of for candidate in candidates):
+                stale_quote += 1
+            else:
+                no_visible_quote += 1
         else:
             matched.append(PregameMoneylineMatch(decision, quote))
 
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
+        MoneylineQuoteGaps(no_visible_quote, stale_quote),
     )
