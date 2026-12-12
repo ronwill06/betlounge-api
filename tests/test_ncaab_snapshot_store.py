@@ -432,7 +432,9 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
         {"game_id": second.game_id, "as_of": TIP.isoformat()},
     ]))
     cutoff = (completed + timedelta(minutes=1)).isoformat()
-    assert main([*args, "--labels-as-of", cutoff, "--score-market", "--compare-elo"]) == 0
+    assert main([
+        *args, "--labels-as-of", cutoff, "--score-market", "--compare-elo", "--paired-reliability",
+    ]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["market_score"]["count"] == report["outcomes"]["market_ready"] == 2
     # No result was visible at the first decision. At the second only the original
@@ -444,6 +446,25 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
         "log_loss": -(log(first_probability) + log(1 - second_probability)) / 2,
         "accuracy": 0.5,
     })
+    curves = report["reliability"]
+    for name in ("market", "elo"):
+        assert len(curves[name]) == 10
+        assert sum(band["count"] for band in curves[name]) == report["outcomes"]["market_ready"]
+        for band in curves[name]:
+            if band["count"] == 0:
+                assert band["mean_probability"] is band["observed_win_rate"] is None
+    assert curves["market"][4] == pytest.approx({
+        "lower": 0.4, "upper": 0.5, "count": 2,
+        "mean_probability": 0.45, "observed_win_rate": 0.5,
+    })
+    assert curves["elo"][5] == pytest.approx({
+        "lower": 0.5, "upper": 0.6, "count": 1,
+        "mean_probability": first_probability, "observed_win_rate": 1,
+    })
+    assert curves["elo"][6] == pytest.approx({
+        "lower": 0.6, "upper": 0.7, "count": 1,
+        "mean_probability": second_probability, "observed_win_rate": 0,
+    })
 
     last_end = TIP + timedelta(seconds=1)
     scoring = [*args, "--labels-as-of", cutoff, "--score-market", "--compare-elo"]
@@ -453,6 +474,7 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
     report = json.loads(capsys.readouterr().out)
     assert report["market_score"]["count"] == report["outcomes"]["market_ready"] == 1
     assert report["elo_score"]["brier"] == pytest.approx((1 - first_probability) ** 2)
+    assert "reliability" not in report
 
     local_start = TIP.astimezone(timezone(timedelta(hours=-8))).isoformat()
     assert main([
@@ -474,14 +496,21 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
 
     assert main([
         *args, "--labels-as-of", completed.isoformat(), "--score-market", "--compare-elo",
+        "--paired-reliability",
     ]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["elo_score"] is report["market_score"] is None
+    assert report["reliability"] is None
 
     with pytest.raises(SystemExit) as failure:
         main([*args, "--labels-as-of", cutoff, "--compare-elo"])
     assert failure.value.code == 2
     assert "--compare-elo requires --score-market" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--labels-as-of", cutoff, "--score-market", "--paired-reliability"])
+    assert failure.value.code == 2
+    assert "--paired-reliability requires --compare-elo" in capsys.readouterr().err
 
 
 def test_moneyline_holdout_rejects_invalid_bounds_and_duplicate_games(tmp_path, capsys):
