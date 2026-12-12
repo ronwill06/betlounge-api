@@ -6,6 +6,7 @@ from stat import S_IMODE
 
 import pytest
 
+from app import player_prop_readiness
 from app.historical_ingestion import (
     AvailabilityBasis, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot, sha256_rows,
 )
@@ -745,7 +746,9 @@ def test_cli_archive_inventory_counts_visible_versions_without_mixing_modes(tmp_
     assert store.path.read_bytes() == original
 
 
-def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outcomes(tmp_path, capsys):
+def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outcomes(
+    tmp_path, capsys, monkeypatch,
+):
     decision, = capture_data()["decisions"]
     latest_at = datetime.fromisoformat(decision["as_of"])
     archive = PlayerSnapshotStore(tmp_path / "private" / "players.sqlite3")
@@ -753,7 +756,8 @@ def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outco
         "GAME_ID": "past", "GAME_START": (TIP - timedelta(days=2)).isoformat(), "MIN": 30,
     }
     pregame = [{**historical, "PLAYER_ID": "p1", "PTS": 17},
-               {**historical, "PLAYER_ID": "p3", "PTS": 20}]
+               {**historical, "PLAYER_ID": "p3", "PTS": 20},
+               {**historical, "PLAYER_ID": "unrelated", "PTS": 50}]
     at_cutoff = [{**historical, "PLAYER_ID": "p2", "PTS": 18},
                  {**historical, "PLAYER_ID": "p3", "PTS": 31}]
     for version, available, rows in (
@@ -776,11 +780,24 @@ def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outco
         "--db", str(archive.path), "audit-history", "--decisions", str(path),
         "--fixtures", "--empirical-lookback", "5", "--empirical-min-samples", "1",
     ]
+    empirical_forecast = player_prop_readiness.empirical_forecast
+    history_sizes = {}
+
+    def check_scoped_history(history, **options):
+        key = (options["sport"], options["player_id"], options["market"])
+        assert all((row.sport, row.player_id, row.market) == key for row in history)
+        history_sizes[options["player_id"]] = len(history)
+        return empirical_forecast(history, **options)
+
+    monkeypatch.setattr(player_prop_readiness, "empirical_forecast", check_scoped_history)
     assert main([*args, "--decision-lines"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report == {
         "decisions": 3, "history_ready": 1, "insufficient_history_count": 1,
         "all_push_history_count": 1, "lookback": 5, "min_samples": 1,
+    }
+    assert history_sizes == {
+        "nba:nba_stats:player:p1": 1, "nba:nba_stats:player:p2": 0, "nba:nba_stats:player:p3": 1,
     }
 
     path.write_text(json.dumps(decisions))
