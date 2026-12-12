@@ -28,6 +28,10 @@ from .player_snapshot_store import PlayerSnapshotStore
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
 
 
+class SplitDecisionWindowError(ValueError):
+    """A game has decisions on both sides of the holdout selection."""
+
+
 def instant(value: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -260,7 +264,18 @@ def audit_readiness(
         _aware(labels_as_of, "labels_as_of")
         if not decision_start < decision_end <= labels_as_of:
             raise ValueError("the decision window must end by the label cutoff")
-        decisions = tuple(d for d in decisions if decision_start <= d.as_of < decision_end)
+        selected = []
+        inside_games, outside_games = set(), set()
+        for decision in decisions:
+            game = (decision.sport, decision.game_id)
+            if decision_start <= decision.as_of < decision_end:
+                selected.append(decision)
+                inside_games.add(game)
+            else:
+                outside_games.add(game)
+        if inside_games & outside_games:
+            raise SplitDecisionWindowError("The decision window splits decisions for the same game.")
+        decisions = tuple(selected)
         if isinstance(lines, dict):
             lines = {d: lines[d] for d in decisions}
     cutoff = max((decision.as_of for decision in decisions), default=None)
@@ -436,6 +451,8 @@ def main(argv=None) -> int:
                 quote_gaps=args.quote_gaps,
             )
         print(json.dumps(result, sort_keys=True))
+    except SplitDecisionWindowError as exc:
+        parser.exit(1, f"Player-prop audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):
         action = args.command.split("-", 1)[0]
