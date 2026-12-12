@@ -189,6 +189,7 @@ def _audit_inputs(
 def audit_quotes(
     *, db: Path, path: Path, source: str, line: float | None,
     max_quote_age: timedelta, include_fixtures: bool,
+    quote_gaps: bool = False,
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
     decisions, lines = _audit_inputs(path, line)
@@ -201,7 +202,7 @@ def audit_quotes(
         decisions, quotes, source=source, line=lines,
         max_quote_age=max_quote_age, include_fixtures=include_fixtures,
     )
-    return {
+    result = {
         "latest_decision_at": cutoff.isoformat(),
         "decisions": coverage.decision_count,
         "stored_captures": len(captures),
@@ -209,6 +210,9 @@ def audit_quotes(
         "missing_quotes": len(coverage.missing_quote_keys),
         "matched_quotes": len(coverage.matched),
     }
+    if quote_gaps:
+        result["quote_gaps"] = asdict(coverage.gaps)
+    return result
 
 
 def _readiness_by_month(
@@ -239,6 +243,7 @@ def audit_readiness(
     empirical_lookback: int = 30, empirical_min_samples: int = 10,
     paired_uncertainty: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
+    quote_gaps: bool = False,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     if paired_uncertainty and not compare_empirical:
@@ -294,6 +299,8 @@ def audit_readiness(
         }
     if by_month:
         result["by_month"] = _readiness_by_month(decisions, readiness)
+    if quote_gaps:
+        result["quote_gaps"] = asdict(quote_coverage.gaps)
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
     if compare_empirical:
@@ -372,6 +379,10 @@ def main(argv=None) -> int:
         "--paired-uncertainty", action="store_true",
         help="With --compare-empirical, bootstrap score differences by game",
     )
+    for audit_parser in (audit, readiness):
+        audit_parser.add_argument(
+            "--quote-gaps", action="store_true", help="Count the reasons pregame quotes did not match",
+        )
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
@@ -396,6 +407,7 @@ def main(argv=None) -> int:
                 db=args.db, path=args.decisions, source=args.source, line=args.line,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
+                quote_gaps=args.quote_gaps,
             )
         else:
             result = audit_readiness(
@@ -411,6 +423,7 @@ def main(argv=None) -> int:
                 paired_uncertainty=args.paired_uncertainty,
                 decision_start=args.decision_start,
                 decision_end=args.decision_end,
+                quote_gaps=args.quote_gaps,
             )
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
