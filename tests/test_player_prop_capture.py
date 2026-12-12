@@ -932,6 +932,15 @@ def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, c
     }
     assert smoothed == paired
 
+    assert main([
+        *paired_args, "--empirical-min-samples", "5", "--paired-smoothing", "--paired-uncertainty",
+    ]) == 0
+    sparse_smoothing = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert sparse_smoothing["smoothed_vs_empirical_uncertainty"] == {
+        "game_count": 1, "minimum_games": 5, "resamples": 0, "seed": 0,
+        "brier": None, "log_loss": None,
+    }
+
     assert main([*args, frozen_cutoff, "--compare-empirical", "--paired-smoothing"]) == 0
     empty_smoothed = json.loads(capsys.readouterr().out)["empirical_comparison"]
     assert empty_smoothed.pop("smoothed_empirical") is None
@@ -1105,6 +1114,14 @@ def test_cli_smoothing_moves_certain_forecasts_toward_half(paired_game_audit, ca
     assert comparison["empirical"]["brier"] == pytest.approx(1 / 6)
     # The two 100% forecasts become 75%. The four 50% forecasts stay at 50%.
     assert comparison["smoothed_empirical"]["brier"] == pytest.approx((2 * 0.25**2 + 1) / 6)
+    assert comparison["smoothed_vs_empirical_uncertainty"] == {
+        "game_count": 5, "minimum_games": 5, "resamples": 2000, "seed": 0,
+        "brier": {"difference": pytest.approx(1 / 48), "lower": 0, "upper": 0.046875},
+        "log_loss": {
+            "difference": pytest.approx(-log(0.75) / 3),
+            "lower": 0, "upper": pytest.approx(-0.75 * log(0.75)),
+        },
+    }
 
 
 def test_cli_scores_only_decisions_inside_the_holdout_window(paired_game_audit, capsys):
