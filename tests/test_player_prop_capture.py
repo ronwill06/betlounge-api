@@ -940,6 +940,9 @@ def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, c
         "game_count": 1, "minimum_games": 5, "resamples": 0, "seed": 0,
         "brier": None, "log_loss": None,
     }
+    assert sparse_smoothing["smoothed_vs_market_uncertainty"] == (
+        sparse_smoothing["smoothed_vs_empirical_uncertainty"]
+    )
 
     assert main([*args, frozen_cutoff, "--compare-empirical", "--paired-smoothing"]) == 0
     empty_smoothed = json.loads(capsys.readouterr().out)["empirical_comparison"]
@@ -1148,6 +1151,14 @@ def test_cli_smoothing_moves_certain_forecasts_toward_half(paired_game_audit, ca
         "log_loss": {
             "difference": pytest.approx(-log(0.75) / 3),
             "lower": 0, "upper": pytest.approx(-0.75 * log(0.75)),
+        },
+    }
+    assert comparison["smoothed_vs_market_uncertainty"] == {
+        "game_count": 5, "minimum_games": 5, "resamples": 2000, "seed": 0,
+        "brier": {"difference": -0.0625, "lower": -0.140625, "upper": 0},
+        "log_loss": {
+            "difference": pytest.approx(log(2 / 3) / 3),
+            "lower": pytest.approx(0.75 * log(2 / 3)), "upper": 0,
         },
     }
 

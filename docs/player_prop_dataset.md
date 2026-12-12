@@ -649,10 +649,12 @@ held fixed, and dependencies across games, including repeated players, can
 make these intervals too narrow.
 
 Use `--paired-uncertainty` and `--paired-smoothing` together to also report
-`smoothed_vs_empirical_uncertainty`. It estimates smoothed-minus-raw Brier
-and log-loss differences on the same decisions, using the same sampled games
-as the empirical-versus-market calculation. Negative differences favor the
-smoothed forecast. The same minimum game count and dependence caveats apply.
+`smoothed_vs_empirical_uncertainty` and `smoothed_vs_market_uncertainty`.
+These estimate smoothed-minus-raw and smoothed-minus-market Brier and log-loss
+differences. Each interval is computed directly on the paired decisions,
+with the same game draws used by the empirical-versus-market calculation.
+Negative differences favor the smoothed forecast. The same minimum game
+count and dependence caveats apply.
 
 Add `--paired-reliability` with `--compare-empirical` to see how the market's
 and empirical forecast's probabilities compare with observed over rates.

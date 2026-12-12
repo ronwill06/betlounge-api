@@ -76,6 +76,7 @@ class ReadyPlayerPropEmpiricalComparison:
     reliability: PairedPropReliability | None = None
     smoothed_empirical: Metrics | None = None
     smoothed_vs_empirical_uncertainty: PairedPropUncertainty | None = None
+    smoothed_vs_market_uncertainty: PairedPropUncertainty | None = None
 
 
 def _paired_uncertainty(game_ids, reference, model, labels) -> PairedPropUncertainty:
@@ -209,9 +210,10 @@ def compare_ready_player_prop_empirical(
             empirical=calibration_bins(zip(empirical, labels, strict=True)),
             smoothed_empirical=smoothed_bins,
         )
-    smoothing_uncertainty = None
+    smoothed_vs_empirical = smoothed_vs_market = None
     if with_smoothing and with_uncertainty:
-        smoothing_uncertainty = _paired_uncertainty(game_ids, empirical, smoothed, labels)
+        smoothed_vs_empirical = _paired_uncertainty(game_ids, empirical, smoothed, labels)
+        smoothed_vs_market = _paired_uncertainty(game_ids, market, smoothed, labels)
     return ReadyPlayerPropEmpiricalComparison(
         matched_count=len(readiness.market_ready), push_count=pushes,
         insufficient_history_count=insufficient_history, all_push_history_count=all_push_history,
@@ -221,7 +223,8 @@ def compare_ready_player_prop_empirical(
         uncertainty=_paired_uncertainty(game_ids, market, empirical, labels) if with_uncertainty else None,
         reliability=reliability,
         smoothed_empirical=metrics(smoothed, labels) if smoothed else None,
-        smoothed_vs_empirical_uncertainty=smoothing_uncertainty,
+        smoothed_vs_empirical_uncertainty=smoothed_vs_empirical,
+        smoothed_vs_market_uncertainty=smoothed_vs_market,
     )
 
 
