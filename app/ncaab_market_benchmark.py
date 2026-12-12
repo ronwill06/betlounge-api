@@ -11,8 +11,8 @@ from .ncaab_calibration import (
     CalibrationMetrics, CalibrationReport, CalibrationWindow,
     WalkForwardCalibrationReport, pool_metrics,
 )
-from .ncaab_forecasting import CalibrationBin, calibration_bins
-from .ncaab_ingestion import Snapshot, materialize
+from .ncaab_forecasting import CalibrationBin, Game, calibration_bins, visible_results
+from .ncaab_ingestion import Snapshot, _aware, materialize
 from .ncaab_logistic import Decision, Metrics, metrics
 
 
@@ -217,12 +217,20 @@ class MoneylineQuoteGaps:
 
 
 @dataclass(frozen=True)
+class MoneylineOutcomeCoverage:
+    labels_as_of: datetime
+    market_ready: int
+    missing_or_incompatible_outcomes: int
+
+
+@dataclass(frozen=True)
 class PregameMoneylineCoverage:
     decision_count: int
     unavailable_schedule_ids: tuple[str, ...]
     missing_quote_ids: tuple[str, ...]
     matched: tuple[PregameMoneylineMatch, ...]
     gaps: MoneylineQuoteGaps = MoneylineQuoteGaps()
+    outcomes: MoneylineOutcomeCoverage | None = None
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -232,14 +240,18 @@ class PregameMoneylineCoverage:
 def audit_pregame_moneyline_coverage(
     snapshots: Iterable[Snapshot], decisions: Iterable[Decision],
     quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
-    include_fixtures: bool = False,
+    include_fixtures: bool = False, labels_as_of: datetime | None = None,
 ) -> PregameMoneylineCoverage:
-    """Audit quote coverage across original decisions without needing final labels."""
+    """Audit pregame quotes and optionally count compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
         raise ValueError("quote source and positive maximum age required")
     if type(include_fixtures) is not bool:
         raise ValueError("fixture mode must be boolean")
     decisions = tuple(decisions)
+    if labels_as_of is not None:
+        labels_as_of = _aware(labels_as_of)
+        if any(_aware(decision.as_of) >= labels_as_of for decision in decisions):
+            raise ValueError("outcome cutoff must follow every decision")
     game_ids = {d.game_id for d in decisions}
     if len(game_ids) != len(decisions):
         raise ValueError("one decision per game")
@@ -254,6 +266,7 @@ def audit_pregame_moneyline_coverage(
             by_game[quote.game_id].append(quote)
 
     unavailable, missing, matched = [], [], []
+    matched_games: dict[str, Game] = {}
     no_visible_quote = stale_quote = 0
     for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
         game_id = decision.game_id
@@ -277,8 +290,21 @@ def audit_pregame_moneyline_coverage(
                 no_visible_quote += 1
         else:
             matched.append(PregameMoneylineMatch(decision, quote))
+            matched_games[game_id] = history.games[0]
+
+    outcomes = None
+    if labels_as_of is not None:
+        result_history = materialize(
+            (row for game_id in matched_games for row in schedules[game_id]),
+            as_of=labels_as_of, include_fixtures=include_fixtures,
+        )
+        results = visible_results(
+            result_history.finals, as_of=labels_as_of, include_fixtures=include_fixtures,
+        )
+        ready = sum(result.game == matched_games[result.game.game_id] for result in results)
+        outcomes = MoneylineOutcomeCoverage(labels_as_of, ready, len(matched) - ready)
 
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
-        MoneylineQuoteGaps(no_visible_quote, stale_quote),
+        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes,
     )

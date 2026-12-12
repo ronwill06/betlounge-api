@@ -327,3 +327,54 @@ def test_moneyline_audit_reads_one_archive_state_during_concurrent_import(tmp_pa
     report = json.loads(capsys.readouterr().out)
     assert report["eligible_schedules"] == report["matched_quotes"] == 1
     assert report["missing_quotes"] == 0
+
+
+def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, capsys):
+    store = make_store(tmp_path)
+    schedules = [snap(TIP - timedelta(days=1), id=game) for game in (9, 10, 11, 12)]
+    assert store.append(schedules) == 4
+    for version, schedule in enumerate(schedules, start=1):
+        assert store.append_moneyline_capture(make_quote_capture(schedule, version=version))
+
+    label_cutoff = TIP + timedelta(hours=3)
+    completed = TIP + timedelta(hours=2)
+    score = {"status": "final", "homePoints": 75, "awayPoints": 70}
+    assert store.append([
+        snap(completed, id=9, **score),
+        snap(label_cutoff + timedelta(hours=1), id=9, neutralSite=True, **score),
+        snap(label_cutoff, id=10, **score),
+        snap(completed, id=11, **score),
+        snap(completed + timedelta(minutes=30), id=11, neutralSite=True, **score),
+        snap(completed, id=12, **score),
+    ]) == 6
+
+    args = moneyline_audit_args(tmp_path, store.path, schedules[0])
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([
+        {"game_id": schedule.game_id, "as_of": decision_at.isoformat()}
+        for schedule, decision_at in zip(
+            schedules, (TIP, TIP, TIP, TIP - timedelta(minutes=20)), strict=True,
+        )
+    ]))
+    assert main(args) == 0
+    quote_only = json.loads(capsys.readouterr().out)
+    assert quote_only["matched_quotes"] == 3
+    assert quote_only["missing_quotes"] == 1
+
+    assert main([*args, "--labels-as-of", label_cutoff.isoformat()]) == 0
+    audit = json.loads(capsys.readouterr().out)
+    assert audit.pop("outcomes") == {
+        "labels_as_of": label_cutoff.isoformat(),
+        "market_ready": 1,
+        "missing_or_incompatible_outcomes": 2,
+    }
+    assert audit == quote_only
+
+    later = label_cutoff + timedelta(seconds=1)
+    assert main([*args, "--labels-as-of", later.isoformat()]) == 0
+    assert json.loads(capsys.readouterr().out)["outcomes"]["market_ready"] == 2
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--labels-as-of", TIP.isoformat()])
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""

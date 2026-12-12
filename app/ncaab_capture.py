@@ -72,6 +72,7 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
 def audit_moneylines(
     path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
     include_fixtures: bool, quote_gaps: bool = False,
+    labels_as_of: datetime | None = None,
 ) -> dict:
     """Report coverage on an explicit, unfiltered set of historical decisions."""
     rows = json.loads(path.read_text(encoding="utf-8"))
@@ -85,11 +86,12 @@ def audit_moneylines(
         decisions.append(Decision(row["game_id"], instant(row["as_of"])))
     cutoff = max(d.as_of for d in decisions)
     schedules, captures = store.moneyline_audit_inputs_before(
-        source=source, as_of=cutoff, include_fixtures=include_fixtures,
+        source=source, as_of=cutoff, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
     )
     coverage = audit_pregame_moneyline_coverage(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
+        labels_as_of=labels_as_of,
     )
     result = {
         "latest_decision_at": cutoff.isoformat(),
@@ -101,6 +103,10 @@ def audit_moneylines(
     }
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
+    if coverage.outcomes is not None:
+        result["outcomes"] = {
+            **asdict(coverage.outcomes), "labels_as_of": coverage.outcomes.labels_as_of.isoformat(),
+        }
     return result
 
 
@@ -124,6 +130,7 @@ def main(argv=None) -> int:
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--quote-gaps", action="store_true", help="Count why pregame quotes did not match")
+    audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -165,6 +172,7 @@ def main(argv=None) -> int:
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
+                labels_as_of=args.labels_as_of,
             )))
         else:
             store = SnapshotStore(args.db)
