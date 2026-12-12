@@ -555,6 +555,22 @@ others for that same game. This keeps a game's props together even when their
 original decision times differ. The check uses the records in the supplied
 file.
 
+To freeze the full decision list and exact lines before running the backtest,
+record the `decisions_sha256` from this command:
+
+```sh
+python -m app.player_prop_capture fingerprint-decisions \
+  --decisions ~/.betlounge-private/player-decisions.json --decision-lines
+```
+
+Use `--line 20.5` in both commands if the protocol specifies one common line.
+Pass the recorded value as `--expected-decisions-sha256` to
+`audit-readiness`. The audit verifies the digest before filtering to the
+decision window or reading the archive. JSON formatting, row order and
+equivalent UTC offsets do not change it. The digest covers the decision
+records and their lines. Keep the window, quote source, freshness and label
+cutoffs with the digest in the evaluation plan.
+
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen
 outcomes and each decision's exact matched line. The report includes Brier

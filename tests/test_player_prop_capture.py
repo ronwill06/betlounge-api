@@ -1069,6 +1069,81 @@ def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundar
     assert report["decision_window"]["outside_count"] == 0
 
 
+def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp_path, capsys):
+    original, = capture_data()["decisions"]
+    later = {**original, "game_id": "nba:nba_stats:game:g2"}
+    for field in ("target_start", "as_of", "schedule_available_at"):
+        later[field] = (datetime.fromisoformat(original[field]) + timedelta(days=1)).isoformat()
+    decisions = [{**original, "line": 20.5}, {**later, "line": 18.5}]
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(decisions))
+    archive = tmp_path / "archive.sqlite3"
+    fingerprint = [
+        "--db", str(archive), "fingerprint-decisions", "--decisions", str(path), "--decision-lines",
+    ]
+    assert main(fingerprint) == 0
+    registered = json.loads(capsys.readouterr().out)
+    assert registered["format"] == "betlounge-player-decisions-v1"
+    assert registered["decisions"] == registered["games"] == 2
+    digest = registered["decisions_sha256"]
+    assert len(digest) == 64
+    assert not archive.exists()
+
+    decisions.reverse()
+    decisions[0]["as_of"] = datetime.fromisoformat(decisions[0]["as_of"]).astimezone(
+        timezone(timedelta(hours=-8)),
+    ).isoformat()
+    path.write_text(json.dumps(decisions, indent=2))
+    assert main(fingerprint) == 0
+    assert json.loads(capsys.readouterr().out) == registered
+
+    audit = [
+        "--db", str(archive), "audit-readiness", "--decisions", str(path), "--decision-lines",
+        "--labels-as-of", (TIP + timedelta(hours=1)).isoformat(), "--source", "fixture-book",
+        "--max-quote-age-minutes", "30", "--fixtures", "--expected-decisions-sha256", digest,
+        "--decision-start", original["as_of"], "--decision-end", TIP.isoformat(),
+    ]
+    decisions[0]["line"] = 19.5
+    path.write_text(json.dumps(decisions))
+    with pytest.raises(SystemExit) as failure:
+        main(audit)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert captured.err == (
+        "Player-prop audit failed. The decision file and lines do not match the expected digest.\n"
+    )
+    assert not archive.exists()
+
+    decisions[0]["line"] = 18.5
+    path.write_text(json.dumps(decisions))
+    assert main(audit) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions_sha256"] == digest
+    assert report["decisions"] == report["decision_window"]["outside_count"] == 1
+
+
+def test_decision_fingerprint_includes_common_lines_and_rejects_duplicate_rows(tmp_path, capsys):
+    decision, = capture_data()["decisions"]
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([decision]))
+    args = ["fingerprint-decisions", "--decisions", str(path)]
+    assert main([*args, "--line", "20.5"]) == 0
+    fixed = json.loads(capsys.readouterr().out)
+    assert main([*args, "--line", "21.5"]) == 0
+    assert json.loads(capsys.readouterr().out)["decisions_sha256"] != fixed["decisions_sha256"]
+    path.write_text(json.dumps([{**decision, "line": 20.5}]))
+    assert main([*args, "--decision-lines"]) == 0
+    assert json.loads(capsys.readouterr().out) == fixed
+
+    path.write_text(json.dumps([decision, decision]))
+    with pytest.raises(SystemExit):
+        main([*args, "--line", "20.5"])
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "Player-prop fingerprint failed" in captured.err
+
+
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):
     argv = arguments(tmp_path)
     assert main(argv) == 0
