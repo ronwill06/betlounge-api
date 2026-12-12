@@ -531,6 +531,16 @@ This audit forms a cohort but does not claim that the cohort is representative.
 Prespecify the decision universe, lines, quote source, freshness limit and
 label cutoff before using the resulting cohort in a backtest.
 
+For a chronological holdout, pass both `--decision-start` and
+`--decision-end` as ISO-8601 timestamps with offsets. The window includes
+decisions at the start and excludes those at the end, based on each original
+`as_of` time. The end must be no later than `--labels-as-of`. Coverage,
+monthly counts, scores and uncertainty all use the selected decisions. Quotes
+and player history from before the window may still be used if they satisfy
+the original pregame timing rules for those decisions. The report records the
+UTC window and counts decisions outside it. An empty window gives zero
+coverage and null scores.
+
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen
 outcomes and each decision's exact matched line. The report includes Brier
