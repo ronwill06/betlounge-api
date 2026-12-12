@@ -445,6 +445,33 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
         "accuracy": 0.5,
     })
 
+    last_end = TIP + timedelta(seconds=1)
+    scoring = [*args, "--labels-as-of", cutoff, "--score-market", "--compare-elo"]
+    assert main([
+        *scoring, "--decision-start", first_decision.isoformat(), "--decision-end", TIP.isoformat(),
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["market_score"]["count"] == report["outcomes"]["market_ready"] == 1
+    assert report["elo_score"]["brier"] == pytest.approx((1 - first_probability) ** 2)
+
+    local_start = TIP.astimezone(timezone(timedelta(hours=-8))).isoformat()
+    assert main([
+        *scoring, "--decision-start", local_start, "--decision-end", last_end.isoformat(),
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions"] == report["market_score"]["count"] == 1
+    assert report["decision_window"] == {
+        "start_inclusive": TIP.isoformat(), "end_exclusive": last_end.isoformat(), "outside_count": 1,
+    }
+    assert report["elo_score"]["brier"] == pytest.approx(second_probability ** 2)
+
+    assert main([*scoring, "--decision-start", last_end.isoformat(), "--decision-end", cutoff]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["latest_decision_at"] is None
+    assert report["decisions"] == report["matched_quotes"] == report["outcomes"]["market_ready"] == 0
+    assert report["decision_window"]["outside_count"] == 2
+    assert report["elo_score"] is report["market_score"] is None
+
     assert main([
         *args, "--labels-as-of", completed.isoformat(), "--score-market", "--compare-elo",
     ]) == 0
@@ -455,3 +482,30 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
         main([*args, "--labels-as-of", cutoff, "--compare-elo"])
     assert failure.value.code == 2
     assert "--compare-elo requires --score-market" in capsys.readouterr().err
+
+
+def test_moneyline_holdout_rejects_invalid_bounds_and_duplicate_games(tmp_path, capsys):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    start = TIP.isoformat()
+    end = (TIP + timedelta(days=1)).isoformat()
+    for options in (
+        ["--decision-start", start],
+        ["--decision-start", end, "--decision-end", start],
+        ["--decision-start", start, "--decision-end", end, "--labels-as-of", start],
+    ):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *options])
+        assert failure.value.code == 1
+        assert capsys.readouterr().out == ""
+
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([
+        {"game_id": schedule.game_id, "as_of": start},
+        {"game_id": schedule.game_id, "as_of": end},
+    ]))
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--decision-start", start, "--decision-end", end])
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""

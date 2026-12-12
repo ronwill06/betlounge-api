@@ -240,3 +240,12 @@ strictly before its original decision, including historical games outside the
 decision list. The separate label cutoff only selects the outcomes used for
 scoring. `elo_score` reports the same metrics as `market_score` and is null
 when no games qualify.
+
+For a chronological holdout, pass both `--decision-start` and
+`--decision-end` as ISO-8601 timestamps with offsets. The audit includes
+original decisions at the start and excludes decisions at the end. If a
+label cutoff is supplied, the window must end by that cutoff. Use the full
+predeclared decisions file for adjacent windows. Each report records the UTC
+bounds and the number of decisions outside the window. Elo can still use
+archived games from before the window if their results were available before
+the original decision. An empty window reports zero coverage and null scores.
