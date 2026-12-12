@@ -576,3 +576,13 @@ each draw. It reports the number of distinct scored games and returns null
 intervals below five games. The 2,000 draws use a fixed seed. Forecasts are
 held fixed, and dependencies across games, including repeated players, can
 make these intervals too narrow.
+
+Add `--paired-reliability` with `--compare-empirical` to see how the market's
+and empirical forecast's probabilities compare with observed over rates.
+Each forecast uses the same scored decisions and frozen labels. The report
+groups each forecast into ten fixed probability bins and shows each bin's
+row count, mean predicted over probability, and observed over rate
+(`observed_win_rate`). Bins include their lower edge, and the final bin also
+includes probability 1. Empty bins have a count of zero and null rates.
+These are descriptive summaries on the selected cohort. Read each rate with
+its sample count.
