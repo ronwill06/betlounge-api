@@ -509,3 +509,51 @@ def test_moneyline_holdout_rejects_invalid_bounds_and_duplicate_games(tmp_path, 
         main([*args, "--decision-start", start, "--decision-end", end])
     assert failure.value.code == 1
     assert capsys.readouterr().out == ""
+
+
+def test_moneyline_audit_verifies_the_full_decision_file_before_selecting_holdout(
+    tmp_path, capsys, monkeypatch,
+):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    path = tmp_path / "decisions.json"
+    window_end = TIP + timedelta(days=1)
+    outside = {"game_id": "cbbd:10", "as_of": window_end.isoformat()}
+    selected = {"game_id": schedule.game_id, "as_of": TIP.isoformat()}
+    path.write_text(json.dumps([selected, outside]))
+    unused_archive = tmp_path / "unused.sqlite3"
+    fingerprint = ["--db", str(unused_archive), "fingerprint-decisions", "--decisions", str(path)]
+    assert main(fingerprint) == 0
+    registered = json.loads(capsys.readouterr().out)
+    digest = registered["decisions_sha256"]
+    assert registered["format"] == "betlounge-ncaab-decisions-v1"
+    assert registered["decisions"] == 2
+    assert len(digest) == 64
+    assert not unused_archive.exists()
+
+    selected["as_of"] = TIP.astimezone(timezone(timedelta(hours=-8))).isoformat()
+    path.write_text(json.dumps([outside, selected], indent=2))
+    assert main(fingerprint) == 0
+    assert json.loads(capsys.readouterr().out) == registered
+    audit = [
+        *args, "--decision-start", TIP.isoformat(), "--decision-end", window_end.isoformat(),
+        "--expected-decisions-sha256", digest,
+    ]
+    assert main(audit) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions_sha256"] == digest
+    assert report["decisions"] == report["decision_window"]["outside_count"] == 1
+
+    def unexpected_archive_query(*args, **kwargs):
+        pytest.fail("A digest mismatch must stop the audit before querying the archive")
+
+    monkeypatch.setattr(SnapshotStore, "moneyline_audit_inputs_before", unexpected_archive_query)
+    outside["as_of"] = (window_end + timedelta(minutes=1)).isoformat()
+    path.write_text(json.dumps([outside, selected]))
+    with pytest.raises(SystemExit) as failure:
+        main(audit)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "NCAAB audit failed. The decision file does not match the expected digest.\n"
