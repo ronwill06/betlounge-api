@@ -41,10 +41,11 @@ which applies its own exact-line and maximum-age checks.
 This is a local research ledger, not a tamper-proof archive. Point-in-time
 queries replay the selected stream in memory, so indexing individual
 observations and incremental feature computation remain future scaling
-work. The player-prop audits group the visible rows by player and market
-once per decision cutoff before forecasting. Store only data that you are
-licensed to retain. Do not put provider
-payloads, credentials or databases in GitHub.
+work. The player-prop audits decode each selected stream once and advance
+its visible revisions across chronological decision cutoffs, grouping the
+visible rows by player and market before forecasting. Store only data that
+you are licensed to retain. Do not put provider payloads, credentials or
+databases in GitHub.
 
 No live data collection or training is introduced. The stored captures still
 depend on caller-verified source authorization, timestamps, player and game

@@ -2,8 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from itertools import groupby
+from datetime import datetime, timedelta, timezone
 from random import Random
 from typing import Iterable, Mapping
 
@@ -147,33 +146,35 @@ def _empirical_forecasts(store, lines, *, include_fixtures, lookback, min_sample
     if type(lookback) is not int or type(min_samples) is not int or not 1 <= min_samples <= lookback:
         raise ValueError("invalid sample requirements")
 
-    def history_cutoff(decision):
-        return decision.as_of, decision.provider, decision.dataset
-
     def history_key(row):
         return row.sport, row.player_id, row.market
 
-    for (as_of, provider, dataset), decisions in groupby(
-        sorted(lines, key=history_cutoff), key=history_cutoff,
-    ):
-        decisions = tuple(decisions)
-        histories = {history_key(decision): [] for decision in decisions}
-        for row in store.point_in_time(
-            provider=provider, dataset=dataset, as_of=as_of, include_fixtures=include_fixtures,
-        ):
-            history = histories.get(history_key(row))
-            if history is not None:
-                history.append(Observation(
-                    row.sport, row.game_id, row.player_id, row.market,
-                    row.game_start, row.available_at, row.value,
-                ))
-        for decision in decisions:
-            yield decision, empirical_forecast(
-                histories[history_key(decision)],
-                sport=decision.sport, player_id=decision.player_id, market=decision.market,
-                as_of=as_of, target_game_id=decision.game_id, line=lines[decision],
-                lookback=lookback, min_samples=min_samples,
-            )
+    by_stream = defaultdict(lambda: defaultdict(list))
+    for decision in lines:
+        cutoff = decision.as_of.astimezone(timezone.utc)
+        by_stream[decision.provider, decision.dataset][cutoff].append(decision)
+    for (provider, dataset), by_cutoff in by_stream.items():
+        cutoffs = sorted(by_cutoff)
+        views = store.point_in_time_many(
+            provider=provider, dataset=dataset, cutoffs=cutoffs, include_fixtures=include_fixtures,
+        )
+        for as_of, visible in zip(cutoffs, views, strict=True):
+            decisions = by_cutoff[as_of]
+            histories = {history_key(decision): [] for decision in decisions}
+            for row in visible:
+                history = histories.get(history_key(row))
+                if history is not None:
+                    history.append(Observation(
+                        row.sport, row.game_id, row.player_id, row.market,
+                        row.game_start, row.available_at, row.value,
+                    ))
+            for decision in decisions:
+                yield decision, empirical_forecast(
+                    histories[history_key(decision)],
+                    sport=decision.sport, player_id=decision.player_id, market=decision.market,
+                    as_of=as_of, target_game_id=decision.game_id, line=lines[decision],
+                    lookback=lookback, min_samples=min_samples,
+                )
 
 
 def audit_player_prop_history(

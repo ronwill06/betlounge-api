@@ -8,13 +8,13 @@ adapters never infer availability from a game date or result.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from hashlib import sha256
 from math import isfinite
 import json
 import re
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import quote
 
 from app.prop_forecasting import Observation
@@ -696,27 +696,40 @@ class SnapshotLedger:
         include_fixtures: bool = False,
     ) -> list[NormalizedObservation]:
         """Select the latest revision strictly available before ``as_of``."""
+        return next(self.point_in_time_many(
+            cutoffs=(as_of,), provider=provider, dataset=dataset,
+            include_fixtures=include_fixtures,
+        ))
 
-        _aware(as_of, "as_of")
+    def point_in_time_many(
+        self, *, cutoffs: Iterable[datetime], provider: str, dataset: str,
+        include_fixtures: bool = False,
+    ) -> Iterator[list[NormalizedObservation]]:
+        """Replay a stream once for ascending cutoffs, yielding independent views."""
+        cutoffs = tuple(cutoffs)
+        for cutoff in cutoffs:
+            _aware(cutoff, "as_of")
+        cutoffs = tuple(cutoff.astimezone(timezone.utc) for cutoff in cutoffs)
+        if any(earlier > later for earlier, later in zip(cutoffs, cutoffs[1:])):
+            raise ValueError("cutoffs must be in ascending order")
+        entries = iter(sorted(
+            (entry for entry in self._entries
+             if (entry.manifest.provider, entry.manifest.dataset) == (provider, dataset)
+             and (include_fixtures or not entry.manifest.is_fixture)),
+            key=lambda entry: (
+                entry.manifest.available_at.astimezone(timezone.utc), entry.manifest.version,
+            ),
+        ))
+        pending = next(entries, None)
         selected: dict[
             tuple[str, str, str, str, str, str], NormalizedObservation
         ] = {}
-        for entry in self._entries:
-            snapshot = entry.manifest
-            if (snapshot.provider, snapshot.dataset) != (provider, dataset):
-                continue
-            if snapshot.available_at >= as_of:
-                continue
-            if snapshot.is_fixture and not include_fixtures:
-                continue
-            for row in entry.observations:
-                old = selected.get(row.logical_key)
-                if old is None or (
-                    row.available_at,
-                    row.snapshot_version,
-                ) > (old.available_at, old.snapshot_version):
-                    selected[row.logical_key] = row
-        return sorted(selected.values(), key=lambda item: item.logical_key)
+        for cutoff in cutoffs:
+            while (pending is not None
+                   and pending.manifest.available_at.astimezone(timezone.utc) < cutoff):
+                selected.update((row.logical_key, row) for row in pending.observations)
+                pending = next(entries, None)
+            yield sorted(selected.values(), key=lambda item: item.logical_key)
 
 
 def sha256_rows(rows: Iterable[Mapping[str, Any]]) -> str:

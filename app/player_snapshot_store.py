@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import sqlite3
 from stat import S_ISREG
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Iterable, Iterator
 
 from .historical_ingestion import (
     AvailabilityBasis, IngestedSnapshot, NormalizedObservation, SnapshotLedger,
@@ -284,20 +284,35 @@ class PlayerSnapshotStore:
     def point_in_time(self, *, provider: str, dataset: str, as_of: datetime,
                       include_fixtures: bool = False) -> list[NormalizedObservation]:
         """Return latest visible revisions; fixture mode means fixtures only."""
-        cutoff = _stamp(as_of)
+        return next(self.point_in_time_many(
+            provider=provider, dataset=dataset, cutoffs=(as_of,), include_fixtures=include_fixtures,
+        ))
+
+    def point_in_time_many(
+        self, *, provider: str, dataset: str, cutoffs: Iterable[datetime],
+        include_fixtures: bool = False,
+    ) -> Iterator[list[NormalizedObservation]]:
+        """Decode the selected stream once for all requested cutoffs."""
+        cutoffs = tuple(cutoffs)
+        if not cutoffs:
+            return
+        stamps = tuple(_stamp(cutoff) for cutoff in cutoffs)
+        if any(earlier > later for earlier, later in zip(stamps, stamps[1:])):
+            raise ValueError("cutoffs must be in ascending order")
         ledger = SnapshotLedger()
         with self._db() as db:
             rows = db.execute(
                 "SELECT payload FROM player_snapshots "
                 "WHERE provider=? AND dataset=? AND fixture=? AND available_at<? "
                 "ORDER BY version",
-                (provider, dataset, int(include_fixtures), cutoff),
+                (provider, dataset, int(include_fixtures), stamps[-1]),
             )
             for (payload,) in rows:
                 entry = _decode(payload)
                 ledger.append(entry.manifest, entry.observations)
-        return ledger.point_in_time(as_of=as_of, provider=provider, dataset=dataset,
-                                    include_fixtures=include_fixtures)
+        yield from ledger.point_in_time_many(
+            cutoffs=cutoffs, provider=provider, dataset=dataset, include_fixtures=include_fixtures,
+        )
 
     def append_player_prop_capture(self, capture: IngestedPlayerPropSnapshot) -> bool:
         """Persist one validated paired-price capture with its settlement evidence."""
