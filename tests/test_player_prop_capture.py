@@ -825,7 +825,8 @@ def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, c
     assert "Player-prop audit failed" in capsys.readouterr().err
 
 
-def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(tmp_path, capsys):
+@pytest.fixture
+def paired_game_audit(tmp_path, capsys):
     data = capture_data()
     quote, = data["rows"]
     decision, = data["decisions"]
@@ -881,6 +882,11 @@ def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(tmp_path,
         (frozen_at + timedelta(seconds=1)).isoformat(), "--compare-empirical",
         "--empirical-min-samples", "2", "--paired-uncertainty",
     ]
+    return args, path, frozen_at
+
+
+def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(paired_game_audit, capsys):
+    args, path, _ = paired_game_audit
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)["empirical_comparison"]
     assert report["scored_count"] == 6
@@ -895,6 +901,70 @@ def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(tmp_path,
     path.write_text(json.dumps(list(reversed(json.loads(path.read_text())))))
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["empirical_comparison"] == report
+
+
+def test_cli_scores_only_decisions_inside_the_holdout_window(paired_game_audit, capsys):
+    args, _, _ = paired_game_audit
+    first_decision_at = TIP - timedelta(minutes=5)
+    holdout_start = first_decision_at + timedelta(days=1)
+    holdout_end = first_decision_at + timedelta(days=2)
+    score_args = [*args, "--by-month", "--score-market"]
+    start_with_offset = holdout_start.astimezone(timezone(timedelta(hours=-8)))
+    bounds = ["--decision-start", start_with_offset.isoformat(), "--decision-end", holdout_end.isoformat()]
+    assert main([*score_args, *bounds]) == 0
+    holdout = json.loads(capsys.readouterr().out)
+    assert holdout["decision_window"] == {
+        "start_inclusive": holdout_start.isoformat(), "end_exclusive": holdout_end.isoformat(),
+        "outside_count": 5,
+    }
+    assert holdout["latest_decision_at"] == holdout_start.isoformat()
+    assert holdout["by_month"] == [{
+        "month": "2026-11", "decisions": 1, "matched_outcomes": 1, "matched_quotes": 1,
+        "market_ready": 1, "efficiency_ready": 1,
+    }]
+    assert holdout["market_score"]["scored_count"] == 1
+    paired = holdout["empirical_comparison"]
+    assert paired["scored_count"] == paired["uncertainty"]["game_count"] == 1
+    assert paired["market"]["brier"] == paired["empirical"]["brier"] == 0.25
+
+    early_label_args = score_args.copy()
+    early_label_args[score_args.index("--labels-as-of") + 1] = holdout_end.isoformat()
+    assert main([*early_label_args, *bounds]) == 0
+    early_labels = json.loads(capsys.readouterr().out)
+    assert early_labels["decisions"] == early_labels["matched_quotes"] == 1
+    assert early_labels["matched_outcomes"] == early_labels["market_score"]["scored_count"] == 0
+
+
+def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_audit, capsys):
+    args, _, frozen_at = paired_game_audit
+    first_decision_at = TIP - timedelta(minutes=5)
+    assert main([
+        *args, "--by-month", "--score-market",
+        "--decision-start", (first_decision_at - timedelta(days=1)).isoformat(),
+        "--decision-end", first_decision_at.isoformat(),
+    ]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["decision_window"]["outside_count"] == 6
+    assert empty["latest_decision_at"] is None
+    assert empty["decisions"] == empty["stored_captures"] == empty["stored_quotes"] == 0
+    assert empty["by_month"] == []
+    assert empty["market_score"]["market"] is None
+    assert empty["empirical_comparison"]["empirical"] is None
+    assert empty["empirical_comparison"]["uncertainty"]["game_count"] == 0
+
+    holdout_start = first_decision_at + timedelta(days=1)
+    holdout_end = first_decision_at + timedelta(days=2)
+    invalid_bounds = [
+        ["--decision-start", holdout_start.isoformat()],
+        ["--decision-end", holdout_end.isoformat()],
+        ["--decision-start", holdout_end.isoformat(), "--decision-end", holdout_start.isoformat()],
+        ["--decision-start", holdout_start.isoformat(),
+         "--decision-end", (frozen_at + timedelta(days=1)).isoformat()],
+    ]
+    for bounds in invalid_bounds:
+        with pytest.raises(SystemExit):
+            main([*args, *bounds])
+        assert "Player-prop audit failed" in capsys.readouterr().err
 
 
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):

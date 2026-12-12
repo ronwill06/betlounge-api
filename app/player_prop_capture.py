@@ -11,7 +11,9 @@ from .endzone_player_props import (
     DEFAULT_MARKET as ENDZONE_DEFAULT_MARKET, ENDZONE_MARKETS,
     inspect_endzone_timing, map_endzone_yardage,
 )
-from .historical_ingestion import AvailabilityBasis, SourceSnapshot, _nonempty, _number, sha256_rows
+from .historical_ingestion import (
+    AvailabilityBasis, SourceSnapshot, _aware, _nonempty, _number, sha256_rows,
+)
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
@@ -236,16 +238,31 @@ def audit_readiness(
     score_market: bool = False, compare_empirical: bool = False,
     empirical_lookback: int = 30, empirical_min_samples: int = 10,
     paired_uncertainty: bool = False,
+    decision_start: datetime | None = None, decision_end: datetime | None = None,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     if paired_uncertainty and not compare_empirical:
         raise ValueError("paired uncertainty requires an empirical comparison")
+    if (decision_start is None) != (decision_end is None):
+        raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
-    cutoff = max(decision.as_of for decision in decisions)
+    input_count = len(decisions)
+    if decision_start is not None and decision_end is not None:
+        _aware(decision_start, "decision_start")
+        _aware(decision_end, "decision_end")
+        _aware(labels_as_of, "labels_as_of")
+        if not decision_start < decision_end <= labels_as_of:
+            raise ValueError("the decision window must end by the label cutoff")
+        decisions = tuple(d for d in decisions if decision_start <= d.as_of < decision_end)
+        if isinstance(lines, dict):
+            lines = {d: lines[d] for d in decisions}
+    cutoff = max((decision.as_of for decision in decisions), default=None)
     store = PlayerSnapshotStore(db)
-    captures = store.player_prop_captures_before(
-        source=source, as_of=cutoff, include_fixtures=include_fixtures,
-    )
+    captures = ()
+    if cutoff is not None:
+        captures = store.player_prop_captures_before(
+            source=source, as_of=cutoff, include_fixtures=include_fixtures,
+        )
     quotes = tuple(quote for capture in captures for quote in capture.quotes)
     readiness = audit_player_prop_backtest_readiness(
         store, decisions, quotes, labels_as_of=labels_as_of,
@@ -254,7 +271,7 @@ def audit_readiness(
     )
     outcomes, quote_coverage = readiness.outcome_coverage, readiness.quote_coverage
     result = {
-        "latest_decision_at": cutoff.isoformat(),
+        "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
         "labels_as_of": labels_as_of.isoformat(),
         "decisions": readiness.decision_count,
         "stored_captures": len(captures),
@@ -269,6 +286,12 @@ def audit_readiness(
         "market_ready": len(readiness.market_ready),
         "efficiency_ready": len(readiness.efficiency_ready),
     }
+    if decision_start is not None and decision_end is not None:
+        result["decision_window"] = {
+            "start_inclusive": decision_start.astimezone(timezone.utc).isoformat(),
+            "end_exclusive": decision_end.astimezone(timezone.utc).isoformat(),
+            "outside_count": input_count - len(decisions),
+        }
     if by_month:
         result["by_month"] = _readiness_by_month(decisions, readiness)
     if score_market:
@@ -319,6 +342,12 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--decisions", type=Path, required=True)
     readiness.add_argument("--labels-as-of", type=instant, required=True)
+    readiness.add_argument(
+        "--decision-start", type=instant, help="Inclusive decision cutoff; requires --decision-end",
+    )
+    readiness.add_argument(
+        "--decision-end", type=instant, help="Exclusive decision cutoff; requires --decision-start",
+    )
     readiness.add_argument("--source", required=True)
     readiness_line = readiness.add_mutually_exclusive_group(required=True)
     readiness_line.add_argument("--line", type=float)
@@ -380,6 +409,8 @@ def main(argv=None) -> int:
                 empirical_lookback=args.empirical_lookback,
                 empirical_min_samples=args.empirical_min_samples,
                 paired_uncertainty=args.paired_uncertainty,
+                decision_start=args.decision_start,
+                decision_end=args.decision_end,
             )
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
