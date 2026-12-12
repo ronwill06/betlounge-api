@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
-from .historical_ingestion import AvailabilityBasis, SourceSnapshot
+from .historical_ingestion import AvailabilityBasis, SourceSnapshot, sha256_rows
 from .ncaab_quote_ingestion import normalize_moneyline_capture
 from .ncaab_ingestion import _aware, fetch_games, materialize
 from .ncaab_logistic import Decision
@@ -17,6 +17,11 @@ from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
 from .api_quota import QuotaCache, QuotaUnavailable, RequestInProgress
 
 DEFAULT_ROOT = Path.home() / ".betlounge-private"
+DECISION_DIGEST_FORMAT = "betlounge-ncaab-decisions-v1"
+
+
+class DecisionDigestMismatchError(ValueError):
+    """The original decisions differ from the registered evaluation inputs."""
 
 
 def instant(value: str) -> datetime:
@@ -69,16 +74,7 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
     }
 
 
-def audit_moneylines(
-    path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
-    include_fixtures: bool, quote_gaps: bool = False,
-    labels_as_of: datetime | None = None, score_market: bool = False,
-    compare_elo: bool = False,
-    decision_start: datetime | None = None, decision_end: datetime | None = None,
-) -> dict:
-    """Report coverage on explicit historical decisions in an optional holdout window."""
-    if (decision_start is None) != (decision_end is None):
-        raise ValueError("provide both decision window bounds")
+def _load_decisions(path: Path) -> list[Decision]:
     rows = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(rows, list) or not rows:
         raise ValueError("coverage audit requires a nonempty decisions array")
@@ -90,6 +86,41 @@ def audit_moneylines(
         decisions.append(Decision(row["game_id"], instant(row["as_of"])))
     if len({decision.game_id for decision in decisions}) != len(decisions):
         raise ValueError("one decision per game")
+    return decisions
+
+
+def _decision_digest(decisions: list[Decision]) -> str:
+    rows = [
+        {"game_id": decision.game_id, "as_of": decision.as_of.isoformat()}
+        for decision in sorted(decisions, key=lambda item: item.game_id)
+    ]
+    return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *rows])
+
+
+def fingerprint_decisions(path: Path) -> dict:
+    """Fingerprint the game identities and decision times without using the archive."""
+    decisions = _load_decisions(path)
+    return {
+        "format": DECISION_DIGEST_FORMAT,
+        "decisions": len(decisions),
+        "decisions_sha256": _decision_digest(decisions),
+    }
+
+
+def audit_moneylines(
+    path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
+    include_fixtures: bool, quote_gaps: bool = False,
+    labels_as_of: datetime | None = None, score_market: bool = False,
+    compare_elo: bool = False,
+    decision_start: datetime | None = None, decision_end: datetime | None = None,
+    expected_decisions_sha256: str | None = None,
+) -> dict:
+    """Report coverage on explicit historical decisions in an optional holdout window."""
+    if (decision_start is None) != (decision_end is None):
+        raise ValueError("provide both decision window bounds")
+    decisions = _load_decisions(path)
+    if expected_decisions_sha256 is not None and _decision_digest(decisions) != expected_decisions_sha256:
+        raise DecisionDigestMismatchError("The decision file does not match the expected digest.")
     decision_window = None
     if decision_start is not None and decision_end is not None:
         start, end = _aware(decision_start), _aware(decision_end)
@@ -122,6 +153,8 @@ def audit_moneylines(
     }
     if decision_window is not None:
         result["decision_window"] = decision_window
+    if expected_decisions_sha256 is not None:
+        result["decisions_sha256"] = expected_decisions_sha256
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
     if coverage.outcomes is not None:
@@ -149,6 +182,8 @@ def main(argv=None) -> int:
     capture.add_argument("--reserve", type=int, default=0)
     moneylines = sub.add_parser("import-moneylines", help="Import validated prices from a local JSON file")
     moneylines.add_argument("--file", type=Path, required=True)
+    fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
+    fingerprint.add_argument("--decisions", type=Path, required=True)
     audit = sub.add_parser("audit-moneylines", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -160,6 +195,7 @@ def main(argv=None) -> int:
     audit.add_argument("--compare-elo", action="store_true", help="Compare Elo on the --score-market cohort")
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
     audit.add_argument("--decision-end", type=instant, help="Exclusive end of the decision window")
+    audit.add_argument("--expected-decisions-sha256", help="Verify the full original decision list")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -195,6 +231,8 @@ def main(argv=None) -> int:
                               "observed_at": response.observed_at.isoformat()}))
         elif args.command == "import-moneylines":
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
+        elif args.command == "fingerprint-decisions":
+            print(json.dumps(fingerprint_decisions(args.decisions)))
         elif args.command == "audit-moneylines":
             if args.compare_elo and not args.score_market:
                 audit.error("--compare-elo requires --score-market")
@@ -209,6 +247,7 @@ def main(argv=None) -> int:
                 score_market=args.score_market,
                 compare_elo=args.compare_elo,
                 decision_start=args.decision_start, decision_end=args.decision_end,
+                expected_decisions_sha256=args.expected_decisions_sha256,
             )))
         else:
             store = SnapshotStore(args.db)
@@ -221,6 +260,8 @@ def main(argv=None) -> int:
                               "quarantined_games": history.quarantined_games}))
     except (QuotaUnavailable, RequestInProgress) as exc:
         parser.exit(1, str(exc) + "\n")
+    except DecisionDigestMismatchError as exc:
+        parser.exit(1, f"NCAAB audit failed. {exc}\n")
     except HTTPError as exc:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
     except (URLError, OSError, ValueError, KeyError, TypeError, OverflowError,

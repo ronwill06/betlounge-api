@@ -249,3 +249,18 @@ predeclared decisions file for adjacent windows. Each report records the UTC
 bounds and the number of decisions outside the window. Elo can still use
 archived games from before the window if their results were available before
 the original decision. An empty window reports zero coverage and null scores.
+
+Before running holdouts, record the original decision list's
+`decisions_sha256` with:
+
+```sh
+python -m app.ncaab_capture fingerprint-decisions \
+  --decisions ~/.betlounge-private/decisions.json
+```
+
+Pass that digest to `audit-moneylines --expected-decisions-sha256`. The
+audit verifies the full file's game IDs and decision timestamps before
+selecting a window or reading archived data. It includes the verified digest
+in the report. Row order, JSON formatting and equivalent timezone offsets
+produce the same digest. Record the holdout bounds, label cutoff, quote
+source and quote age limit with the digest in the evaluation protocol.
