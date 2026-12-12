@@ -53,6 +53,23 @@ def test_roundtrip_and_strict_revision_cutoff(tmp_path):
     assert read(reopened, 9)["points"] == 25
 
 
+def test_read_only_store_reads_legacy_archive_without_migrating_it(tmp_path):
+    s = PlayerSnapshotStore(tmp_path / "private" / "players #1?.sqlite3")
+    assert s.append(*capture())
+    with sqlite3.connect(s.path) as db:
+        db.execute("DROP TABLE player_prop_captures")
+    original = s.path.read_bytes()
+
+    reader = PlayerSnapshotStore(s.path, read_only=True)
+    assert read(reader, 9)["points"] == 20
+    assert reader.player_prop_captures_before(
+        source="fixture-book", as_of=TIP + timedelta(hours=9), include_fixtures=True,
+    ) == ()
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        reader.append(*capture(version=2, hours=8))
+    assert s.path.read_bytes() == original
+
+
 def test_reject_conflict_and_retroactive_availability(tmp_path):
     s = store(tmp_path)
     assert s.append(*capture())

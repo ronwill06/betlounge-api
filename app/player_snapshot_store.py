@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Iterable
 
 from .historical_ingestion import (
@@ -104,17 +105,40 @@ class PlayerSnapshotStore:
     archive or an independent attestation of a provider's timestamps.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, read_only: bool = False):
         self.path = Path(path).expanduser()
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._read_only = read_only
+        self._has_quote_captures = True
+        if not read_only:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.stat().st_mode & 0o077:
             raise ValueError("database directory must be private (chmod 700)")
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        access = os.O_RDONLY | os.O_NONBLOCK if read_only else os.O_CREAT | os.O_RDWR
+        fd = os.open(self.path, access | os.O_NOFOLLOW, 0o600)
         try:
-            if os.fstat(fd).st_mode & 0o077:
+            mode = os.fstat(fd).st_mode
+            if not S_ISREG(mode) or mode & 0o077:
                 raise ValueError("database must be private (chmod 600)")
         finally:
             os.close(fd)
+
+        if read_only:
+            with self._db() as db:
+                db.execute(
+                    "SELECT provider, dataset, fixture, version, available_at, payload "
+                    "FROM player_snapshots LIMIT 0"
+                )
+                # Archives created before quote persistence only have player_snapshots.
+                self._has_quote_captures = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_prop_captures'"
+                ).fetchone() is not None
+                if self._has_quote_captures:
+                    db.execute(
+                        "SELECT source, fixture, version, available_at, payload "
+                        "FROM player_prop_captures LIMIT 0"
+                    )
+            return
+
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS player_snapshots (
@@ -155,7 +179,10 @@ class PlayerSnapshotStore:
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        if self._read_only:
+            db = sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True, timeout=30)
+        else:
+            db = sqlite3.connect(self.path, timeout=30)
         try:
             with db:
                 yield db
@@ -252,11 +279,14 @@ class PlayerSnapshotStore:
         if (not isinstance(source, str) or not source.strip()
                 or type(include_fixtures) is not bool):
             raise ValueError("player-prop source and fixture mode required")
+        cutoff = _stamp(as_of)
+        if not self._has_quote_captures:
+            return ()
         with self._db() as db:
             rows = db.execute(
                 "SELECT payload FROM player_prop_captures WHERE "
                 "source=? AND fixture=? AND available_at<? "
                 "ORDER BY available_at, version",
-                (source, int(include_fixtures), _stamp(as_of)),
+                (source, int(include_fixtures), cutoff),
             ).fetchall()
         return tuple(_decode_quote_capture(row[0]) for row in rows)

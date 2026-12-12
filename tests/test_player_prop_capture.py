@@ -663,6 +663,33 @@ def test_cli_audits_stored_quotes_at_each_original_decision(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("command", ["audit", "audit-readiness"])
+def test_cli_rejects_missing_or_uninitialized_archive(tmp_path, capsys, command):
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps(capture_data()["decisions"]))
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = [
+        "--db", str(archive), command, "--decisions", str(path), "--source", "fixture-book",
+        "--line", "20.5", "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+    if command == "audit-readiness":
+        args.extend(["--labels-as-of", (TIP + timedelta(hours=2)).isoformat()])
+    for archive_exists in (False, True):
+        if archive_exists:
+            archive.parent.mkdir(mode=0o700)
+            archive.touch(mode=0o600)
+        with pytest.raises(SystemExit) as failure:
+            main(args)
+        assert failure.value.code == 1
+        captured = capsys.readouterr()
+        assert not captured.out
+        assert "Cannot read the existing private player archive" in captured.err
+        assert archive.parent.exists() is archive_exists
+        assert archive.exists() is archive_exists
+        if archive_exists:
+            assert archive.read_bytes() == b""
+
+
+@pytest.mark.parametrize("command", ["audit", "audit-readiness"])
 def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys, command):
     data = capture_data()
     row, = data["rows"]
@@ -1062,6 +1089,7 @@ def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundar
     )
     assert not db.exists()
 
+    PlayerSnapshotStore(db)
     assert main([
         *args, "--decision-start", early_at.isoformat(), "--decision-end", TIP.isoformat(),
     ]) == 0
@@ -1118,6 +1146,7 @@ def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp
 
     decisions[0]["line"] = 18.5
     path.write_text(json.dumps(decisions))
+    PlayerSnapshotStore(archive)
     assert main(audit) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["decisions_sha256"] == digest
@@ -1176,6 +1205,7 @@ def test_assemble_decisions_writes_new_private_audit_input(tmp_path, capsys):
     assert "Player-prop assemble failed" in capsys.readouterr().err
     assert output.read_bytes() == content
 
+    PlayerSnapshotStore(db)
     assert main([
         "--db", str(db), "audit-readiness", "--decisions", str(output), "--decision-lines",
         "--labels-as-of", (TIP + timedelta(hours=1)).isoformat(), "--source", "fixture-book",

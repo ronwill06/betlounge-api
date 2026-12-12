@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 
 from .endzone_player_props import (
     DEFAULT_MARKET as ENDZONE_DEFAULT_MARKET, ENDZONE_MARKETS,
@@ -36,6 +37,10 @@ class SplitDecisionWindowError(ValueError):
 
 class DecisionDigestMismatchError(ValueError):
     """The supplied decision file and lines differ from the registered inputs."""
+
+
+class AuditArchiveError(ValueError):
+    """The requested player archive cannot be opened for audit."""
 
 
 def instant(value: str) -> datetime:
@@ -262,6 +267,15 @@ def assemble_decisions(*, paths: list[Path], output: Path) -> dict:
     return {**report, "input_files": len(paths), "repeated_decisions": repeated}
 
 
+def _open_audit_archive(path: Path) -> PlayerSnapshotStore:
+    try:
+        return PlayerSnapshotStore(path, read_only=True)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise AuditArchiveError(
+            "Cannot read the existing private player archive. Check the --db path and permissions."
+        ) from exc
+
+
 def audit_quotes(
     *, db: Path, path: Path, source: str, line: float | None,
     max_quote_age: timedelta, include_fixtures: bool,
@@ -270,7 +284,7 @@ def audit_quotes(
     """Report stored exact-line coverage for an explicit decision universe."""
     decisions, lines = _audit_inputs(path, line)
     cutoff = max(decision.as_of for decision in decisions)
-    captures = PlayerSnapshotStore(db).player_prop_captures_before(
+    captures = _open_audit_archive(db).player_prop_captures_before(
         source=source, as_of=cutoff, include_fixtures=include_fixtures,
     )
     quotes = tuple(quote for capture in captures for quote in capture.quotes)
@@ -357,7 +371,7 @@ def audit_readiness(
         if isinstance(lines, dict):
             lines = {d: lines[d] for d in decisions}
     cutoff = max((decision.as_of for decision in decisions), default=None)
-    store = PlayerSnapshotStore(db)
+    store = _open_audit_archive(db)
     captures = ()
     if cutoff is not None:
         captures = store.player_prop_captures_before(
@@ -553,10 +567,10 @@ def main(argv=None) -> int:
                 expected_decisions_sha256=args.expected_decisions_sha256,
             )
         print(json.dumps(result, sort_keys=True))
-    except (SplitDecisionWindowError, DecisionDigestMismatchError) as exc:
+    except (SplitDecisionWindowError, DecisionDigestMismatchError, AuditArchiveError) as exc:
         parser.exit(1, f"Player-prop audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
-            json.JSONDecodeError, argparse.ArgumentTypeError):
+            json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):
         action = args.command.split("-", 1)[0]
         parser.exit(1, f"Player-prop {action} failed. Check the private file and input schema.\n")
     return 0
