@@ -923,11 +923,25 @@ def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, c
         assert sum(bucket["count"] for bucket in curve) == 1
         assert sum(bucket["observed_win_rate"] or 0 for bucket in curve) == 1
 
+    assert main([*paired_args, "--empirical-min-samples", "5", "--paired-smoothing"]) == 0
+    smoothed = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    # Three visible overs, one under, and one historical push yield (3 + 1) / (4 + 2).
+    assert smoothed.pop("smoothed_empirical") == {
+        "count": 1, "brier": pytest.approx(1 / 9),
+        "log_loss": pytest.approx(-log(2 / 3)), "accuracy": 1,
+    }
+    assert smoothed == paired
+
+    assert main([*args, frozen_cutoff, "--compare-empirical", "--paired-smoothing"]) == 0
+    empty_smoothed = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert empty_smoothed.pop("smoothed_empirical") is None
+    assert empty_smoothed == empty
+
     with pytest.raises(SystemExit):
         main([*paired_args, "--empirical-min-samples", "6"])
     assert "Player-prop audit failed" in capsys.readouterr().err
 
-    for flag in ("--paired-uncertainty", "--paired-reliability"):
+    for flag in ("--paired-uncertainty", "--paired-reliability", "--paired-smoothing"):
         with pytest.raises(SystemExit):
             main([*args, frozen_cutoff, flag])
         assert "Player-prop audit failed" in capsys.readouterr().err
@@ -1081,6 +1095,16 @@ def test_cli_paired_reliability_reports_observed_rates_and_empty_bins(paired_gam
         for bucket in curve:
             assert bucket["count"] == 0
             assert bucket["mean_probability"] is bucket["observed_win_rate"] is None
+
+
+def test_cli_smoothing_moves_certain_forecasts_toward_half(paired_game_audit, capsys):
+    args, _, _ = paired_game_audit
+    assert main([*args, "--paired-smoothing"]) == 0
+    comparison = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert comparison["empirical"]["count"] == comparison["smoothed_empirical"]["count"] == 6
+    assert comparison["empirical"]["brier"] == pytest.approx(1 / 6)
+    # The two 100% forecasts become 75%. The four 50% forecasts stay at 50%.
+    assert comparison["smoothed_empirical"]["brier"] == pytest.approx((2 * 0.25**2 + 1) / 6)
 
 
 def test_cli_scores_only_decisions_inside_the_holdout_window(paired_game_audit, capsys):
