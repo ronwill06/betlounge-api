@@ -500,6 +500,12 @@ read-only. Check `--db` if the archive cannot be opened. An archive created
 before quote storage can still supply player outcomes, with zero stored
 quote captures until quotes are imported.
 
+`audit-readiness` reads quotes, outcomes and pregame player history from one
+SQLite read transaction. Imports committed after that read begins are picked
+up by a later audit. Each row must still meet its original availability
+cutoff. With SQLite's rollback journal, a writer may wait for the audit's
+read transaction to finish.
+
 Add `--quote-gaps` to `audit` or `audit-readiness` to break down missing
 matches. `no_visible_quote` means no paired quote from the chosen source and
 data mode was available for that player, game and market strictly before the
