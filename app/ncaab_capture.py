@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot
 from .ncaab_quote_ingestion import normalize_moneyline_capture
-from .ncaab_ingestion import fetch_games, materialize
+from .ncaab_ingestion import _aware, fetch_games, materialize
 from .ncaab_logistic import Decision
 from .ncaab_market_benchmark import audit_pregame_moneyline_coverage
 from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
@@ -74,8 +74,11 @@ def audit_moneylines(
     include_fixtures: bool, quote_gaps: bool = False,
     labels_as_of: datetime | None = None, score_market: bool = False,
     compare_elo: bool = False,
+    decision_start: datetime | None = None, decision_end: datetime | None = None,
 ) -> dict:
-    """Report coverage on an explicit, unfiltered set of historical decisions."""
+    """Report coverage on explicit historical decisions in an optional holdout window."""
+    if (decision_start is None) != (decision_end is None):
+        raise ValueError("provide both decision window bounds")
     rows = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(rows, list) or not rows:
         raise ValueError("coverage audit requires a nonempty decisions array")
@@ -85,23 +88,40 @@ def audit_moneylines(
                 or not row["game_id"].strip() or not isinstance(row.get("as_of"), str)):
             raise ValueError("each decision requires a game ID and ISO-8601 timestamp")
         decisions.append(Decision(row["game_id"], instant(row["as_of"])))
-    cutoff = max(d.as_of for d in decisions)
-    schedules, captures = store.moneyline_audit_inputs_before(
-        source=source, as_of=cutoff, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
-    )
+    if len({decision.game_id for decision in decisions}) != len(decisions):
+        raise ValueError("one decision per game")
+    decision_window = None
+    if decision_start is not None and decision_end is not None:
+        start, end = _aware(decision_start), _aware(decision_end)
+        if start >= end or (labels_as_of is not None and end > _aware(labels_as_of)):
+            raise ValueError("decision window must be positive and end by the outcome cutoff")
+        input_count = len(decisions)
+        decisions = [decision for decision in decisions if start <= decision.as_of < end]
+        decision_window = {
+            "start_inclusive": start.isoformat(), "end_exclusive": end.isoformat(),
+            "outside_count": input_count - len(decisions),
+        }
+    cutoff = max((decision.as_of for decision in decisions), default=None)
+    schedules, captures = (), ()
+    if cutoff is not None:
+        schedules, captures = store.moneyline_audit_inputs_before(
+            source=source, as_of=cutoff, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
+        )
     coverage = audit_pregame_moneyline_coverage(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
         labels_as_of=labels_as_of, score_market=score_market, compare_elo=compare_elo,
     )
     result = {
-        "latest_decision_at": cutoff.isoformat(),
+        "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
         "decisions": coverage.decision_count,
         "unavailable_schedules": len(coverage.unavailable_schedule_ids),
         "eligible_schedules": coverage.eligible_schedule_count,
         "missing_quotes": len(coverage.missing_quote_ids),
         "matched_quotes": len(coverage.matched),
     }
+    if decision_window is not None:
+        result["decision_window"] = decision_window
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
     if coverage.outcomes is not None:
@@ -138,6 +158,8 @@ def main(argv=None) -> int:
     audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
     audit.add_argument("--score-market", action="store_true", help="Score matched quotes with --labels-as-of")
     audit.add_argument("--compare-elo", action="store_true", help="Compare Elo on the --score-market cohort")
+    audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
+    audit.add_argument("--decision-end", type=instant, help="Exclusive end of the decision window")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -186,6 +208,7 @@ def main(argv=None) -> int:
                 labels_as_of=args.labels_as_of,
                 score_market=args.score_market,
                 compare_elo=args.compare_elo,
+                decision_start=args.decision_start, decision_end=args.decision_end,
             )))
         else:
             store = SnapshotStore(args.db)
