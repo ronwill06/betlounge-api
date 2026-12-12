@@ -649,6 +649,12 @@ intervals below five games. The 2,000 draws use a fixed seed. Forecasts are
 held fixed, and dependencies across games, including repeated players, can
 make these intervals too narrow.
 
+Use `--paired-uncertainty` and `--paired-smoothing` together to also report
+`smoothed_vs_empirical_uncertainty`. It estimates smoothed-minus-raw Brier
+and log-loss differences on the same decisions, using the same sampled games
+as the empirical-versus-market calculation. Negative differences favor the
+smoothed forecast. The same minimum game count and dependence caveats apply.
+
 Add `--paired-reliability` with `--compare-empirical` to see how the market's
 and empirical forecast's probabilities compare with observed over rates.
 Each forecast uses the same scored decisions and frozen labels. The report

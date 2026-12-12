@@ -433,6 +433,8 @@ def audit_readiness(
             del comparison["reliability"]
         if not paired_smoothing:
             del comparison["smoothed_empirical"]
+        if not (paired_smoothing and paired_uncertainty):
+            del comparison["smoothed_vs_empirical_uncertainty"]
         result["empirical_comparison"] = comparison
     return result
 

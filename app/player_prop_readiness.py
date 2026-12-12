@@ -74,13 +74,14 @@ class ReadyPlayerPropEmpiricalComparison:
     uncertainty: PairedPropUncertainty | None = None
     reliability: PairedPropReliability | None = None
     smoothed_empirical: Metrics | None = None
+    smoothed_vs_empirical_uncertainty: PairedPropUncertainty | None = None
 
 
-def _paired_uncertainty(game_ids, market, empirical, labels) -> PairedPropUncertainty:
+def _paired_uncertainty(game_ids, reference, model, labels) -> PairedPropUncertainty:
     minimum_games, resamples, seed = 5, 2000, 0
     by_game = defaultdict(list)
-    for game_id, market_p, empirical_p, label in zip(game_ids, market, empirical, labels, strict=True):
-        by_game[game_id].append((market_p, empirical_p, label))
+    for game_id, reference_p, model_p, label in zip(game_ids, reference, model, labels, strict=True):
+        by_game[game_id].append((reference_p, model_p, label))
 
     game_count = len(by_game)
     if game_count < minimum_games:
@@ -88,14 +89,14 @@ def _paired_uncertainty(game_ids, market, empirical, labels) -> PairedPropUncert
 
     totals = []
     for game_id in sorted(by_game):
-        market_probs, empirical_probs, outcomes = zip(*by_game[game_id])
-        market_score = metrics(market_probs, outcomes)
-        empirical_score = metrics(empirical_probs, outcomes)
+        reference_probs, model_probs, outcomes = zip(*by_game[game_id])
+        reference_score = metrics(reference_probs, outcomes)
+        model_score = metrics(model_probs, outcomes)
         count = len(outcomes)
         totals.append((
             count,
-            count * (empirical_score.brier - market_score.brier),
-            count * (empirical_score.log_loss - market_score.log_loss),
+            count * (model_score.brier - reference_score.brier),
+            count * (model_score.log_loss - reference_score.log_loss),
         ))
 
     def differences(games):
@@ -203,6 +204,9 @@ def compare_ready_player_prop_empirical(
             market=calibration_bins(zip(market, labels, strict=True)),
             empirical=calibration_bins(zip(empirical, labels, strict=True)),
         )
+    smoothing_uncertainty = None
+    if with_smoothing and with_uncertainty:
+        smoothing_uncertainty = _paired_uncertainty(game_ids, empirical, smoothed, labels)
     return ReadyPlayerPropEmpiricalComparison(
         matched_count=len(readiness.market_ready), push_count=pushes,
         insufficient_history_count=insufficient_history, all_push_history_count=all_push_history,
@@ -212,6 +216,7 @@ def compare_ready_player_prop_empirical(
         uncertainty=_paired_uncertainty(game_ids, market, empirical, labels) if with_uncertainty else None,
         reliability=reliability,
         smoothed_empirical=metrics(smoothed, labels) if smoothed else None,
+        smoothed_vs_empirical_uncertainty=smoothing_uncertainty,
     )
 
 
