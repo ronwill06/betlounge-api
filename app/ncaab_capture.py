@@ -111,7 +111,7 @@ def audit_moneylines(
     path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
     include_fixtures: bool, quote_gaps: bool = False,
     labels_as_of: datetime | None = None, score_market: bool = False,
-    compare_elo: bool = False,
+    compare_elo: bool = False, paired_reliability: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None,
 ) -> dict:
@@ -142,6 +142,7 @@ def audit_moneylines(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
         labels_as_of=labels_as_of, score_market=score_market, compare_elo=compare_elo,
+        with_reliability=paired_reliability,
     )
     result = {
         "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
@@ -165,6 +166,8 @@ def audit_moneylines(
         result["market_score"] = asdict(coverage.market_score) if coverage.market_score is not None else None
     if compare_elo:
         result["elo_score"] = asdict(coverage.elo_score) if coverage.elo_score is not None else None
+    if paired_reliability:
+        result["reliability"] = asdict(coverage.reliability) if coverage.reliability is not None else None
     return result
 
 
@@ -193,6 +196,7 @@ def main(argv=None) -> int:
     audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
     audit.add_argument("--score-market", action="store_true", help="Score matched quotes with --labels-as-of")
     audit.add_argument("--compare-elo", action="store_true", help="Compare Elo on the --score-market cohort")
+    audit.add_argument("--paired-reliability", action="store_true", help="Report reliability with --compare-elo")
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
     audit.add_argument("--decision-end", type=instant, help="Exclusive end of the decision window")
     audit.add_argument("--expected-decisions-sha256", help="Verify the full original decision list")
@@ -234,6 +238,8 @@ def main(argv=None) -> int:
         elif args.command == "fingerprint-decisions":
             print(json.dumps(fingerprint_decisions(args.decisions)))
         elif args.command == "audit-moneylines":
+            if args.paired_reliability and not args.compare_elo:
+                audit.error("--paired-reliability requires --compare-elo")
             if args.compare_elo and not args.score_market:
                 audit.error("--compare-elo requires --score-market")
             if args.score_market and args.labels_as_of is None:
@@ -246,6 +252,7 @@ def main(argv=None) -> int:
                 labels_as_of=args.labels_as_of,
                 score_market=args.score_market,
                 compare_elo=args.compare_elo,
+                paired_reliability=args.paired_reliability,
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,
             )))

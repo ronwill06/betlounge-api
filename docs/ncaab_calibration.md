@@ -241,6 +241,13 @@ decision list. The separate label cutoff only selects the outcomes used for
 scoring. `elo_score` reports the same metrics as `market_score` and is null
 when no games qualify.
 
+Use `--paired-reliability` with `--compare-elo` to report ten fixed
+home-win probability bands for both forecasts on the scored games. Each
+band shows its sample count, mean predicted probability, and observed
+home-win rate. Empty bands have null means and rates. The entire
+`reliability` result is null when no games qualify. These summaries use the
+frozen outcomes and do not fit either forecast.
+
 For a chronological holdout, pass both `--decision-start` and
 `--decision-end` as ISO-8601 timestamps with offsets. The audit includes
 original decisions at the start and excludes decisions at the end. If a

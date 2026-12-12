@@ -225,6 +225,12 @@ class MoneylineOutcomeCoverage:
 
 
 @dataclass(frozen=True)
+class MoneylineAuditReliability:
+    market: tuple[CalibrationBin, ...]
+    elo: tuple[CalibrationBin, ...]
+
+
+@dataclass(frozen=True)
 class PregameMoneylineCoverage:
     decision_count: int
     unavailable_schedule_ids: tuple[str, ...]
@@ -234,20 +240,18 @@ class PregameMoneylineCoverage:
     outcomes: MoneylineOutcomeCoverage | None = None
     market_score: Metrics | None = None
     elo_score: Metrics | None = None
+    reliability: MoneylineAuditReliability | None = None
 
     @property
     def eligible_schedule_count(self) -> int:
         return self.decision_count - len(self.unavailable_schedule_ids)
 
 
-def _score_audit_elo(snapshots, matches, pregame_games, scored_results, *, include_fixtures) -> Metrics:
-    labels = {result.game.game_id: int(result.home_won) for result in scored_results}
-    cohort = [match for match in matches if match.decision.game_id in labels]
-
+def _audit_elo_probabilities(snapshots, cohort, pregame_games, *, include_fixtures) -> dict[str, float]:
     def cutoff(match):
         return _aware(match.decision.as_of)
 
-    probabilities, outcomes = [], []
+    probabilities = {}
     for as_of, decisions in groupby(sorted(cohort, key=cutoff), key=cutoff):
         history = materialize(snapshots, as_of=as_of, include_fixtures=include_fixtures)
         for match in decisions:
@@ -255,9 +259,8 @@ def _score_audit_elo(snapshots, matches, pregame_games, scored_results, *, inclu
             prediction = forecast(
                 history.finals, pregame_games[game_id], as_of=as_of, include_fixtures=include_fixtures,
             )
-            probabilities.append(prediction.home_probability)
-            outcomes.append(labels[game_id])
-    return metrics(probabilities, outcomes)
+            probabilities[game_id] = prediction.home_probability
+    return probabilities
 
 
 def audit_pregame_moneyline_coverage(
@@ -265,6 +268,7 @@ def audit_pregame_moneyline_coverage(
     quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
     include_fixtures: bool = False, labels_as_of: datetime | None = None,
     score_market: bool = False, compare_elo: bool = False,
+    with_reliability: bool = False,
 ) -> PregameMoneylineCoverage:
     """Audit pregame quotes and optionally score them against compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
@@ -275,6 +279,8 @@ def audit_pregame_moneyline_coverage(
         raise ValueError("market scoring requires an outcome cutoff")
     if compare_elo and not score_market:
         raise ValueError("Elo comparison requires market scoring")
+    if with_reliability and not compare_elo:
+        raise ValueError("paired reliability requires the Elo comparison")
     decisions = tuple(decisions)
     if labels_as_of is not None:
         labels_as_of = _aware(labels_as_of)
@@ -328,6 +334,7 @@ def audit_pregame_moneyline_coverage(
     outcomes = None
     market_score = None
     elo_score = None
+    reliability = None
     if labels_as_of is not None:
         result_history = materialize(
             (row for game_id in matched_games for row in schedules[game_id]),
@@ -339,17 +346,24 @@ def audit_pregame_moneyline_coverage(
         ready = [result for result in results if result.game == matched_games[result.game.game_id]]
         outcomes = MoneylineOutcomeCoverage(labels_as_of, len(ready), len(matched) - len(ready))
         if score_market and ready:
-            quotes_by_game = {match.decision.game_id: match.quote for match in matched}
-            market_score = metrics(
-                (quotes_by_game[result.game.game_id].home_probability for result in ready),
-                (int(result.home_won) for result in ready),
-            )
+            matches_by_game = {match.decision.game_id: match for match in matched}
+            labels = tuple(int(result.home_won) for result in ready)
+            cohort = tuple(matches_by_game[result.game.game_id] for result in ready)
+            market = tuple(match.quote.home_probability for match in cohort)
+            market_score = metrics(market, labels)
             if compare_elo:
-                elo_score = _score_audit_elo(
-                    elo_history, matched, matched_games, ready, include_fixtures=include_fixtures,
+                elo_by_game = _audit_elo_probabilities(
+                    elo_history, cohort, matched_games, include_fixtures=include_fixtures,
                 )
+                elo = tuple(elo_by_game[result.game.game_id] for result in ready)
+                elo_score = metrics(elo, labels)
+                if with_reliability:
+                    reliability = MoneylineAuditReliability(
+                        calibration_bins(zip(market, labels, strict=True)),
+                        calibration_bins(zip(elo, labels, strict=True)),
+                    )
 
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
-        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score,
+        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score, reliability,
     )
