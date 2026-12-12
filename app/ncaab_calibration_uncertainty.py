@@ -3,8 +3,8 @@
 from dataclasses import dataclass
 from random import Random
 
-from .ncaab_calibration import ModelCalibration, WalkForwardCalibrationReport
-from .probability_metrics import percentile_95
+from .ncaab_calibration import WalkForwardCalibrationReport
+from .probability_metrics import Metrics, percentile_95
 
 
 @dataclass(frozen=True)
@@ -31,14 +31,20 @@ class CalibrationUncertaintyReport:
     xgboost: CalibrationScoreUncertainty
 
 
-def _summarize(
-    evaluations: tuple[ModelCalibration, ...], *, resamples: int, seed: int,
+def bootstrap_paired_score_blocks(
+    blocks: tuple[tuple[Metrics, Metrics], ...], *, resamples: int, seed: int,
 ) -> CalibrationScoreUncertainty:
-    counts = tuple(e.calibrated.count for e in evaluations)
-    brier = tuple(e.calibrated.brier - e.uncalibrated.brier for e in evaluations)
-    log_loss = tuple(e.calibrated.log_loss - e.uncalibrated.log_loss for e in evaluations)
+    """Resample paired (reference, model) score blocks and weight by game count."""
+    if not blocks or any(reference.count <= 0 or reference.count != model.count
+                         for reference, model in blocks):
+        raise ValueError("paired blocks require positive, matching sample counts")
+    if type(resamples) is not int or resamples < 200 or type(seed) is not int:
+        raise ValueError("use at least 200 resamples and an integer seed")
+    counts = tuple(model.count for _, model in blocks)
+    brier = tuple(model.brier - reference.brier for reference, model in blocks)
+    log_loss = tuple(model.log_loss - reference.log_loss for reference, model in blocks)
     rng = Random(seed)
-    indices = range(len(evaluations))
+    indices = range(len(blocks))
 
     def weighted_differences(sample):
         count = sum(counts[i] for i in sample)
@@ -74,14 +80,11 @@ def bootstrap_calibration_differences(
     """
     if len(report.folds) < 5:
         raise ValueError("at least five test folds are required")
-    if type(resamples) is not int or resamples < 200 or type(seed) is not int:
-        raise ValueError("use at least 200 resamples and an integer seed")
-
     def summarize(model):
         # Restart from the same seed so models use the same sampled folds.
-        return _summarize(
-            tuple(getattr(fold.report, model) for fold in report.folds),
-            resamples=resamples, seed=seed,
+        evaluations = (getattr(fold.report, model) for fold in report.folds)
+        return bootstrap_paired_score_blocks(
+            tuple((e.uncalibrated, e.calibrated) for e in evaluations), resamples=resamples, seed=seed,
         )
 
     return CalibrationUncertaintyReport(

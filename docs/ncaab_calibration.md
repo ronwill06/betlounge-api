@@ -248,6 +248,15 @@ home-win rate. Empty bands have null means and rates. The entire
 `reliability` result is null when no games qualify. These summaries use the
 frozen outcomes and do not fit either forecast.
 
+Add `--paired-uncertainty` with `--compare-elo` to estimate exploratory
+95% intervals for Elo minus market Brier score and log loss. Negative
+differences favor Elo. Each of 2,000 draws resamples whole UTC ISO decision
+weeks, keeping the games and both forecasts paired and weighting by game
+count. The fixed seed is recorded. Intervals are null with fewer than five
+scored weeks. These intervals condition on the archived forecasts and
+outcomes. Shared teams and overlapping history can correlate weeks and
+make the intervals too narrow.
+
 For a chronological holdout, pass both `--decision-start` and
 `--decision-end` as ISO-8601 timestamps with offsets. The audit includes
 original decisions at the start and excludes decisions at the end. If a

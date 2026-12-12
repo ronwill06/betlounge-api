@@ -119,7 +119,7 @@ def test_mocked_capture_and_replay(monkeypatch, tmp_path, capsys):
 
 
 def make_quote_capture(schedule, *, source="test-book", version=1, minutes=15, price=2.2):
-    available = TIP - timedelta(minutes=minutes)
+    available = schedule.start - timedelta(minutes=minutes)
     rows = [dict(
         game_id=schedule.game_id, home_id=schedule.home_id, away_id=schedule.away_id,
         quoted_at=(available - timedelta(minutes=1)).isoformat(),
@@ -511,6 +511,51 @@ def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tm
         main([*args, "--labels-as-of", cutoff, "--score-market", "--paired-reliability"])
     assert failure.value.code == 2
     assert "--paired-reliability requires --compare-elo" in capsys.readouterr().err
+
+
+def test_moneyline_audit_bootstraps_paired_score_differences_by_utc_week(tmp_path, capsys):
+    store = make_store(tmp_path)
+    schedules, finals = [], []
+    for game_id, week in enumerate((0, 0, 1, 2, 3, 4), start=1):
+        start = TIP + timedelta(weeks=week)
+        fields = {"id": game_id, "startDate": start.isoformat()}
+        schedules.append(snap(start - timedelta(days=1), **fields))
+        finals.append(snap(
+            start + timedelta(hours=2), status="final", homePoints=75 if game_id % 2 else 65,
+            awayPoints=70, **fields,
+        ))
+    assert store.append([*schedules, *finals]) == 12
+    for version, schedule in enumerate(schedules, start=1):
+        assert store.append_moneyline_capture(make_quote_capture(schedule, version=version))
+
+    args = moneyline_audit_args(tmp_path, store.path, schedules[0])
+    label_cutoff = (schedules[-1].start + timedelta(days=1)).isoformat()
+    options = [*args, "--labels-as-of", label_cutoff, "--score-market", "--compare-elo", "--paired-uncertainty"]
+    path = tmp_path / "decisions.json"
+    decisions = [{"game_id": s.game_id, "as_of": s.start.isoformat()} for s in schedules]
+
+    path.write_text(json.dumps(decisions[:-1]))
+    assert main(options) == 0
+    assert json.loads(capsys.readouterr().out)["uncertainty"] == {
+        "game_count": 5, "week_count": 4, "minimum_weeks": 5,
+        "resamples": 0, "seed": 0, "intervals": None,
+    }
+
+    path.write_text(json.dumps(decisions))
+    assert main(options) == 0
+    report = json.loads(capsys.readouterr().out)
+    uncertainty = report["uncertainty"]
+    assert uncertainty["game_count"] == report["elo_score"]["count"] == 6
+    assert uncertainty["week_count"] == uncertainty["minimum_weeks"] == 5
+    assert uncertainty["resamples"] == 2000
+    for key in ("brier", "log_loss"):
+        interval = uncertainty["intervals"][key]
+        assert interval["difference"] == pytest.approx(report["elo_score"][key] - report["market_score"][key])
+        assert interval["lower"] < interval["upper"]
+
+    path.write_text(json.dumps(list(reversed(decisions))))
+    assert main(options) == 0
+    assert json.loads(capsys.readouterr().out)["uncertainty"] == uncertainty
 
 
 def test_moneyline_holdout_rejects_invalid_bounds_and_duplicate_games(tmp_path, capsys):
