@@ -253,8 +253,11 @@ def test_offline_moneyline_audit_applies_each_decision_cutoff(monkeypatch, tmp_p
         "unavailable_schedules": 1, "eligible_schedules": 2,
         "missing_quotes": 1, "matched_quotes": 1,
     }
-    assert main([*args, "3"]) == 0
-    assert json.loads(capsys.readouterr().out)["matched_quotes"] == 0
+    assert main([*args, "3", "--quote-gaps"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["matched_quotes"] == 0
+    assert report["quote_gaps"] == {"no_visible_quote": 1, "stale_quote": 1}
+    assert sum(report["quote_gaps"].values()) == report["missing_quotes"]
     assert main([*args, "6", "--fixtures"]) == 0
     assert json.loads(capsys.readouterr().out)["unavailable_schedules"] == 3
 
