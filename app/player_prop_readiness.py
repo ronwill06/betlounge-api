@@ -1,8 +1,10 @@
 """Outcome-and-price coverage gates for player-prop backtests."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import groupby
+from random import Random
 from typing import Iterable, Mapping
 
 from .player_prop_dataset import (
@@ -14,7 +16,7 @@ from .player_prop_market_benchmark import (
     audit_pregame_player_prop_coverage,
 )
 from .player_snapshot_store import PlayerSnapshotStore
-from .probability_metrics import Metrics, metrics
+from .probability_metrics import Metrics, metrics, percentile_95
 from .prop_forecasting import Observation, empirical_forecast
 
 
@@ -36,6 +38,23 @@ class ReadyPlayerPropMarketScore:
 
 
 @dataclass(frozen=True)
+class PairedScoreInterval:
+    difference: float
+    lower: float
+    upper: float
+
+
+@dataclass(frozen=True)
+class PairedPropUncertainty:
+    game_count: int
+    minimum_games: int
+    resamples: int
+    seed: int
+    brier: PairedScoreInterval | None
+    log_loss: PairedScoreInterval | None
+
+
+@dataclass(frozen=True)
 class ReadyPlayerPropEmpiricalComparison:
     matched_count: int
     push_count: int
@@ -46,6 +65,46 @@ class ReadyPlayerPropEmpiricalComparison:
     min_samples: int
     market: Metrics | None
     empirical: Metrics | None
+    uncertainty: PairedPropUncertainty | None = None
+
+
+def _paired_uncertainty(game_ids, market, empirical, labels) -> PairedPropUncertainty:
+    minimum_games, resamples, seed = 5, 2000, 0
+    by_game = defaultdict(list)
+    for game_id, market_p, empirical_p, label in zip(game_ids, market, empirical, labels, strict=True):
+        by_game[game_id].append((market_p, empirical_p, label))
+
+    game_count = len(by_game)
+    if game_count < minimum_games:
+        return PairedPropUncertainty(game_count, minimum_games, 0, seed, None, None)
+
+    totals = []
+    for game_id in sorted(by_game):
+        market_probs, empirical_probs, outcomes = zip(*by_game[game_id])
+        market_score = metrics(market_probs, outcomes)
+        empirical_score = metrics(empirical_probs, outcomes)
+        count = len(outcomes)
+        totals.append((
+            count,
+            count * (empirical_score.brier - market_score.brier),
+            count * (empirical_score.log_loss - market_score.log_loss),
+        ))
+
+    def differences(games):
+        counts, brier_totals, loss_totals = zip(*games)
+        count = sum(counts)
+        return sum(brier_totals) / count, sum(loss_totals) / count
+
+    rng = Random(seed)
+    brier_samples, loss_samples = zip(*(
+        differences(rng.choices(totals, k=game_count)) for _ in range(resamples)
+    ))
+    brier, log_loss = differences(totals)
+    return PairedPropUncertainty(
+        game_count, minimum_games, resamples, seed,
+        PairedScoreInterval(brier, *percentile_95(brier_samples)),
+        PairedScoreInterval(log_loss, *percentile_95(loss_samples)),
+    )
 
 
 def _matched_decisions(readiness: PlayerPropBacktestReadiness):
@@ -76,6 +135,7 @@ def score_ready_player_prop_market(
 def compare_ready_player_prop_empirical(
     store: PlayerSnapshotStore, readiness: PlayerPropBacktestReadiness, *,
     include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+    with_uncertainty: bool = False,
 ) -> ReadyPlayerPropEmpiricalComparison:
     """Score the market and empirical history on the same decisive decisions."""
     if type(lookback) is not int or type(min_samples) is not int or not 1 <= min_samples <= lookback:
@@ -85,7 +145,7 @@ def compare_ready_player_prop_empirical(
         decision = match[0]
         return decision.as_of, decision.provider, decision.dataset
 
-    market, empirical, labels = [], [], []
+    game_ids, market, empirical, labels = [], [], [], []
     pushes = insufficient_history = all_push_history = 0
     decisive = []
     for decision, quote, actual in _matched_decisions(readiness):
@@ -120,6 +180,7 @@ def compare_ready_player_prop_empirical(
             empirical.append(forecast.probability_over / decisive_probability)
             market.append(quote.over_probability)
             labels.append(int(actual > quote.line))
+            game_ids.append(decision.game_id)
 
     return ReadyPlayerPropEmpiricalComparison(
         matched_count=len(readiness.market_ready), push_count=pushes,
@@ -127,6 +188,7 @@ def compare_ready_player_prop_empirical(
         scored_count=len(labels), lookback=lookback, min_samples=min_samples,
         market=metrics(market, labels) if labels else None,
         empirical=metrics(empirical, labels) if labels else None,
+        uncertainty=_paired_uncertainty(game_ids, market, empirical, labels) if with_uncertainty else None,
     )
 
 

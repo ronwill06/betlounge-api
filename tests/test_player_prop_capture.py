@@ -808,9 +808,93 @@ def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, c
         "market": None, "empirical": None,
     }
 
+    assert main([*paired_args, "--empirical-min-samples", "5", "--paired-uncertainty"]) == 0
+    sparse = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert sparse.pop("uncertainty") == {
+        "game_count": 1, "minimum_games": 5, "resamples": 0, "seed": 0,
+        "brier": None, "log_loss": None,
+    }
+    assert sparse == paired
+
     with pytest.raises(SystemExit):
         main([*paired_args, "--empirical-min-samples", "6"])
     assert "Player-prop audit failed" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit):
+        main([*args, frozen_cutoff, "--paired-uncertainty"])
+    assert "Player-prop audit failed" in capsys.readouterr().err
+
+
+def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(tmp_path, capsys):
+    data = capture_data()
+    quote, = data["rows"]
+    decision, = data["decisions"]
+    data["rows"], data["decisions"] = [], []
+    outcomes = []
+    for game in range(1, 6):
+        line = 19.5 if game == 1 else 22.5
+        tip = TIP + timedelta(days=game - 1)
+        for player in (("p1", "p2") if game == 1 else ("p1",)):
+            identity = {
+                "game_id": f"nba:nba_stats:game:g{game}",
+                "player_id": f"nba:nba_stats:player:{player}",
+            }
+            data["rows"].append({
+                **quote, **identity, "line": line, "over_decimal": 2, "under_decimal": 2,
+            })
+            data["decisions"].append({
+                **decision, **identity, "target_start": tip.isoformat(),
+                "as_of": (tip - timedelta(minutes=5)).isoformat(),
+            })
+            outcomes.append({
+                "GAME_ID": f"g{game}", "PLAYER_ID": player, "GAME_START": tip.isoformat(),
+                "PTS": 26, "MIN": 30,
+            })
+    data["manifest"]["content_sha256"] = sha256_rows(data["rows"])
+    argv = arguments(tmp_path)
+    (tmp_path / "capture.json").write_text(json.dumps(data))
+    assert main(argv) == 0
+    capsys.readouterr()
+    store = PlayerSnapshotStore(argv[1])
+    history = [
+        {
+            "GAME_ID": f"history-{index}", "PLAYER_ID": player,
+            "GAME_START": (TIP - timedelta(days=index)).isoformat(), "PTS": points, "MIN": 30,
+        }
+        for player in ("p1", "p2") for index, points in enumerate((20, 24), 1)
+    ]
+    frozen_at = TIP + timedelta(days=4, hours=1)
+    for version, available, rows in ((1, AVAILABLE, history), (2, frozen_at, outcomes)):
+        snapshot = SourceSnapshot(
+            "nba_stats", "player_game_logs", version, "fixture://outcomes", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        assert store.append(snapshot, NbaGameLogAdapter().normalize(snapshot, rows))
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([
+        {**entry, "line": matched_quote["line"]}
+        for entry, matched_quote in zip(data["decisions"], data["rows"], strict=True)
+    ]))
+    args = [
+        *argv[:2], "audit-readiness", "--decisions", str(path), "--source", "fixture-book",
+        "--decision-lines", "--max-quote-age-minutes", "6000", "--fixtures", "--labels-as-of",
+        (frozen_at + timedelta(seconds=1)).isoformat(), "--compare-empirical",
+        "--empirical-min-samples", "2", "--paired-uncertainty",
+    ]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert report["scored_count"] == 6
+    assert report["uncertainty"] == {
+        "game_count": 5, "minimum_games": 5, "resamples": 2000, "seed": 0,
+        "brier": {"difference": pytest.approx(-1 / 12), "lower": -0.1875, "upper": 0},
+        "log_loss": {
+            "difference": pytest.approx(-log(2) / 3),
+            "lower": pytest.approx(-0.75 * log(2)), "upper": 0,
+        },
+    }
+    path.write_text(json.dumps(list(reversed(json.loads(path.read_text())))))
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["empirical_comparison"] == report
 
 
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):
