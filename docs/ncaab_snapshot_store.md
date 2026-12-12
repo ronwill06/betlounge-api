@@ -73,3 +73,18 @@ collection in CI, or production integration.
 Run `python -m pytest tests/test_ncaab_snapshot_store.py` and the full suite.
 Tests use synthetic/mocked data only. Verify an authorized capture locally
 before relying on the provider adapter.
+
+## Inspect the archive before auditing coverage
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  inspect-archive --as-of 2026-12-12T20:00:00Z
+```
+
+The inventory reads the existing database read-only. It counts game snapshot
+rows and distinct games observed strictly before the cutoff. For each quote
+source, it counts capture versions available before the same cutoff and
+reports the first and last availability times. A schedule-only archive has
+an empty source list. Add `--fixtures` to inventory fixture rows separately.
+The output contains counts and timestamps without game IDs, prices or scores.
+Use `audit-moneylines` to check which rows qualify at specific decisions.

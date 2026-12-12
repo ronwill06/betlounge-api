@@ -192,9 +192,7 @@ class SnapshotStore:
     def _moneyline_rows_before(self, db, source, cutoff, include_fixtures):
         if not isinstance(source, str) or not source.strip() or type(include_fixtures) is not bool:
             raise ValueError("moneyline source and fixture mode required")
-        if self._read_only and db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='moneyline_captures'"
-        ).fetchone() is None:
+        if self._read_only and not self._has_moneyline_captures(db):
             # Older archives contain only schedule snapshots.
             return []
         return db.execute(
@@ -202,6 +200,45 @@ class SnapshotStore:
             "source=? AND fixture=? AND available_at<? ORDER BY available_at, version",
             (source, int(include_fixtures), cutoff),
         ).fetchall()
+
+    @staticmethod
+    def _has_moneyline_captures(db: sqlite3.Connection) -> bool:
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='moneyline_captures'"
+        ).fetchone() is not None
+
+    def inventory_before(self, *, as_of: datetime, include_fixtures: bool = False) -> dict:
+        """Summarize visible archive rows from one snapshot without decoding their payloads."""
+        if type(include_fixtures) is not bool:
+            raise ValueError("fixture mode must be boolean")
+        cutoff = _stamp(as_of)
+        filters = (int(include_fixtures), cutoff)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            snapshots, games, first, last = db.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT game_id), MIN(observed_at), MAX(observed_at) "
+                "FROM snapshots WHERE fixture=? AND observed_at<?", filters,
+            ).fetchone()
+            sources = []
+            if self._has_moneyline_captures(db):
+                sources = db.execute(
+                    "SELECT source, COUNT(*), MIN(available_at), MAX(available_at) "
+                    "FROM moneyline_captures WHERE fixture=? AND available_at<? "
+                    "GROUP BY source ORDER BY source", filters,
+                ).fetchall()
+        return {
+            "as_of": cutoff,
+            "fixtures": include_fixtures,
+            "game_snapshots": {
+                "snapshots": snapshots, "distinct_games": games,
+                "first_observed_at": first, "last_observed_at": last,
+            },
+            "quote_sources": [
+                {"source": source, "captures": count,
+                 "first_available_at": earliest, "last_available_at": latest}
+                for source, count, earliest, latest in sources
+            ],
+        }
 
     def moneyline_audit_inputs_before(
         self, *, source: str, as_of: datetime, include_fixtures: bool = False,

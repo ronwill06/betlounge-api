@@ -299,6 +299,61 @@ def test_moneyline_audit_reads_schedule_only_archive_without_migrating_it(tmp_pa
     report = json.loads(capsys.readouterr().out)
     assert report["eligible_schedules"] == report["missing_quotes"] == 1
     assert report["matched_quotes"] == 0
+    assert main(["--db", str(store.path), "inspect-archive", "--as-of", TIP.isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["game_snapshots"]["distinct_games"] == 1
+    assert report["quote_sources"] == []
+    assert store.path.read_bytes() == original
+
+
+def test_ncaab_inventory_counts_versions_and_games_by_cutoff_and_mode(tmp_path, capsys, monkeypatch):
+    store = make_store(tmp_path)
+    first = snap(TIP - timedelta(days=2))
+    revision = snap(TIP - timedelta(days=1))
+    fixture = replace(first, game_id="fixture:cbbd:9", is_fixture=True)
+    assert store.append([first, revision, fixture]) == 3
+    older = make_quote_capture(first)
+    boundary = make_quote_capture(first, version=2, minutes=5)
+    other = make_quote_capture(first, source="other-book", minutes=10)
+    for capture in (older, boundary, other, make_quote_capture(fixture)):
+        assert store.append_moneyline_capture(capture)
+    original = store.path.read_bytes()
+
+    def unexpected_decode(_):
+        pytest.fail("Archive inventory must use row metadata")
+
+    monkeypatch.setattr("app.ncaab_snapshot_store._decode", unexpected_decode)
+    monkeypatch.setattr("app.ncaab_snapshot_store._decode_moneyline_capture", unexpected_decode)
+    base = ["--db", str(store.path), "inspect-archive", "--as-of"]
+    assert main([*base, first.observed_at.isoformat()]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["game_snapshots"] == {
+        "snapshots": 0, "distinct_games": 0, "first_observed_at": None, "last_observed_at": None,
+    }
+    assert empty["quote_sources"] == []
+
+    assert main([*base, boundary.manifest.available_at.isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["game_snapshots"] == {
+        "snapshots": 2, "distinct_games": 1,
+        "first_observed_at": first.observed_at.isoformat(timespec="microseconds"),
+        "last_observed_at": revision.observed_at.isoformat(timespec="microseconds"),
+    }
+    assert report["fixtures"] is False
+    assert report["quote_sources"] == [
+        {"source": capture.manifest.provider, "captures": 1,
+         "first_available_at": capture.manifest.available_at.isoformat(timespec="microseconds"),
+         "last_available_at": capture.manifest.available_at.isoformat(timespec="microseconds")}
+        for capture in (other, older)
+    ]
+
+    assert main([*base, TIP.isoformat()]) == 0
+    assert json.loads(capsys.readouterr().out)["quote_sources"][1]["captures"] == 2
+    assert main([*base, TIP.isoformat(), "--fixtures"]) == 0
+    fixtures = json.loads(capsys.readouterr().out)
+    assert fixtures["fixtures"] is True
+    assert fixtures["game_snapshots"]["snapshots"] == 1
+    assert fixtures["quote_sources"] == report["quote_sources"][1:]
     assert store.path.read_bytes() == original
 
 
