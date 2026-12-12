@@ -227,3 +227,9 @@ final or a schedule quarantined by that cutoff counts under
 `outcomes.missing_or_incompatible_outcomes`. Later outcomes and revisions
 cannot change the pregame quote matches. These counts measure data coverage
 before scoring a model.
+
+Use `--score-market` with `--labels-as-of` to report a market baseline on
+exactly the `outcomes.market_ready` games. The audit normalizes the two
+inverse decimal prices to a home-win probability and reports sample count,
+Brier score, log loss and accuracy against the frozen outcomes. `market_score`
+is null when no games qualify. The scores describe the matched games only.
