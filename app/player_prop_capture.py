@@ -222,6 +222,17 @@ def _decision_digest(rows: list[dict]) -> str:
     return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *rows])
 
 
+def _verify_decision_digest(
+    decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
+    *, expected: str | None, include_fixtures: bool,
+) -> None:
+    if expected is None:
+        return
+    rows = _canonical_decision_rows(decisions, lines, include_fixtures=include_fixtures)
+    if _decision_digest(rows) != expected:
+        raise DecisionDigestMismatchError("The decision file and lines do not match the expected digest.")
+
+
 def _decision_file_report(rows: list[dict]) -> dict:
     return {
         "format": DECISION_DIGEST_FORMAT,
@@ -279,10 +290,13 @@ def _open_audit_archive(path: Path) -> PlayerSnapshotStore:
 def audit_quotes(
     *, db: Path, path: Path, source: str, line: float | None,
     max_quote_age: timedelta, include_fixtures: bool,
-    quote_gaps: bool = False,
+    quote_gaps: bool = False, expected_decisions_sha256: str | None = None,
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
     decisions, lines = _audit_inputs(path, line)
+    _verify_decision_digest(
+        decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
+    )
     cutoff = max(decision.as_of for decision in decisions)
     captures = _open_audit_archive(db).player_prop_captures_before(
         source=source, as_of=cutoff, include_fixtures=include_fixtures,
@@ -302,6 +316,8 @@ def audit_quotes(
     }
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
+    if expected_decisions_sha256 is not None:
+        result["decisions_sha256"] = expected_decisions_sha256
     return result
 
 
@@ -347,11 +363,9 @@ def audit_readiness(
     if (decision_start is None) != (decision_end is None):
         raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
-    if expected_decisions_sha256 is not None:
-        rows = _canonical_decision_rows(decisions, lines, include_fixtures=include_fixtures)
-        digest = _decision_digest(rows)
-        if digest != expected_decisions_sha256:
-            raise DecisionDigestMismatchError("The decision file and lines do not match the expected digest.")
+    _verify_decision_digest(
+        decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
+    )
     input_count = len(decisions)
     if decision_start is not None and decision_end is not None:
         _aware(decision_start, "decision_start")
@@ -501,9 +515,10 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--decisions", type=Path, required=True)
     readiness.add_argument("--labels-as-of", type=instant, required=True)
-    readiness.add_argument(
-        "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
-    )
+    for audit_parser in (audit, history, readiness):
+        audit_parser.add_argument(
+            "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
+        )
     readiness.add_argument(
         "--decision-start", type=instant, help="Inclusive decision cutoff; requires --decision-end",
     )
@@ -576,15 +591,21 @@ def main(argv=None) -> int:
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
+                expected_decisions_sha256=args.expected_decisions_sha256,
             )
         elif args.command == "audit-history":
             decisions, lines = _audit_inputs(args.decisions, args.line)
+            _verify_decision_digest(
+                decisions, lines, expected=args.expected_decisions_sha256, include_fixtures=args.fixtures,
+            )
             with _open_audit_archive(args.db).read_snapshot() as store:
                 result = audit_player_prop_history(
                     store, decisions, line=lines, include_fixtures=args.fixtures,
                     lookback=args.empirical_lookback, min_samples=args.empirical_min_samples,
                     by_month=args.by_month,
                 )
+            if args.expected_decisions_sha256 is not None:
+                result = {**result, "decisions_sha256": args.expected_decisions_sha256}
         elif args.command == "fingerprint-decisions":
             result = fingerprint_decisions(path=args.decisions, line=args.line)
         elif args.command == "assemble-decisions":

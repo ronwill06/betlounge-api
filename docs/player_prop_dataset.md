@@ -624,12 +624,13 @@ python -m app.player_prop_capture fingerprint-decisions \
 ```
 
 Use `--line 20.5` in both commands if the protocol specifies one common line.
-Pass the recorded value as `--expected-decisions-sha256` to
-`audit-readiness`. The audit verifies the digest before filtering to the
-decision window or reading the archive. JSON formatting, row order and
-equivalent UTC offsets do not change it. The digest covers the decision
-records and their lines. Keep the window, quote source, freshness and label
-cutoffs with the digest in the evaluation plan.
+Pass the recorded value as `--expected-decisions-sha256` to `audit-history`,
+`audit`, or `audit-readiness` to verify that each report uses the same original
+decisions and lines. The audits verify the digest before reading the archive
+or selecting a holdout window, and include the verified `decisions_sha256`
+in their output. JSON formatting, row order and equivalent UTC offsets do
+not change it. Keep the window, quote source, freshness and label cutoffs
+with the digest in the evaluation plan.
 
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen

@@ -1410,6 +1410,42 @@ def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp
     assert report["decisions"] == report["decision_window"]["outside_count"] == 1
 
 
+@pytest.mark.parametrize("command, options", [
+    ("audit", ["--source", "fixture-book", "--max-quote-age-minutes", "30"]),
+    ("audit-history", ["--by-month"]),
+])
+def test_standalone_audits_verify_registered_lines_before_opening_archive(
+    tmp_path, capsys, command, options,
+):
+    decision, = capture_data()["decisions"]
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([decision]))
+    assert main(["fingerprint-decisions", "--decisions", str(path), "--line", "20.5"]) == 0
+    digest = json.loads(capsys.readouterr().out)["decisions_sha256"]
+    archive = tmp_path / "archive.sqlite3"
+    audit = [
+        "--db", str(archive), command, "--decisions", str(path), "--fixtures", *options,
+        "--expected-decisions-sha256", digest,
+    ]
+
+    with pytest.raises(SystemExit) as failure:
+        main([*audit, "--line", "21.5"])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert captured.err == (
+        "Player-prop audit failed. The decision file and lines do not match the expected digest.\n"
+    )
+    assert not archive.exists()
+
+    PlayerSnapshotStore(archive)
+    path.write_text(json.dumps([{**decision, "line": 20.5}]))
+    assert main([*audit, "--decision-lines"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions"] == 1
+    assert report["decisions_sha256"] == digest
+
+
 def test_decision_fingerprint_includes_common_lines_and_rejects_duplicate_rows(tmp_path, capsys):
     decision, = capture_data()["decisions"]
     path = tmp_path / "decisions.json"
