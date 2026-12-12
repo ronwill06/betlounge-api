@@ -637,8 +637,7 @@ and one under to the player's eligible pregame history, after excluding
 historical pushes. For example, three overs and no unders become a 4/5 over
 probability. This fixed Beta(1, 1) prior uses no holdout results. Decisions
 with insufficient history or all-push history are still excluded. The
-existing uncertainty and reliability sections continue to use the raw
-empirical and market forecasts.
+raw empirical and market forecasts remain available for comparison.
 
 With `--compare-empirical`, add `--paired-uncertainty` for exploratory 95%
 intervals on empirical-minus-market Brier and log loss. Negative differences
@@ -664,3 +663,7 @@ row count, mean predicted over probability, and observed over rate
 includes probability 1. Empty bins have a count of zero and null rates.
 These are descriptive summaries on the selected cohort. Read each rate with
 its sample count.
+
+Add `--paired-smoothing` to include a `smoothed_empirical` reliability curve
+on the same scored decisions and fixed probability bins. All three curves
+use the same frozen outcomes and exclude target pushes.
