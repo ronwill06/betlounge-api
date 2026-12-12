@@ -15,7 +15,7 @@ from .historical_ingestion import (
     AvailabilityBasis, SourceSnapshot, _aware, _nonempty, _number, sha256_rows,
 )
 from .odds_api_player_props import map_player_prop_snapshot
-from .player_prop_dataset import PlayerDecision
+from .player_prop_dataset import PlayerDecision, _validate_decisions
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
@@ -26,10 +26,15 @@ from .player_snapshot_store import PlayerSnapshotStore
 
 
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
+DECISION_DIGEST_FORMAT = "betlounge-player-decisions-v1"
 
 
 class SplitDecisionWindowError(ValueError):
     """A game has decisions on both sides of the holdout selection."""
+
+
+class DecisionDigestMismatchError(ValueError):
+    """The supplied decision file and lines differ from the registered inputs."""
 
 
 def instant(value: str) -> datetime:
@@ -190,6 +195,36 @@ def _audit_inputs(
     }
 
 
+def _decision_digest(
+    decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
+    *, include_fixtures: bool,
+) -> str:
+    _validate_decisions(decisions, include_fixtures=include_fixtures)
+    rows = [{"format": DECISION_DIGEST_FORMAT}]
+    for decision in sorted(decisions, key=lambda item: item.key):
+        row = asdict(decision)
+        for field in ("target_start", "as_of", "schedule_available_at"):
+            row[field] = row[field].astimezone(timezone.utc).isoformat()
+        line = lines[decision] if isinstance(lines, dict) else lines
+        # Treat equivalent positive and negative zero lines identically.
+        row["line"] = _number(line, "line") or 0.0
+        rows.append(row)
+    return sha256_rows(rows)
+
+
+def fingerprint_decisions(*, path: Path, line: float | None) -> dict:
+    """Validate one decision stream and summarize it without reading the archive."""
+    decisions, lines = _audit_inputs(path, line)
+    return {
+        "format": DECISION_DIGEST_FORMAT,
+        "decisions": len(decisions),
+        "games": len({decision.game_id for decision in decisions}),
+        "decisions_sha256": _decision_digest(
+            decisions, lines, include_fixtures=decisions[0].is_fixture,
+        ),
+    }
+
+
 def audit_quotes(
     *, db: Path, path: Path, source: str, line: float | None,
     max_quote_age: timedelta, include_fixtures: bool,
@@ -248,6 +283,7 @@ def audit_readiness(
     paired_uncertainty: bool = False, paired_reliability: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     quote_gaps: bool = False,
+    expected_decisions_sha256: str | None = None,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     if paired_uncertainty and not compare_empirical:
@@ -257,6 +293,10 @@ def audit_readiness(
     if (decision_start is None) != (decision_end is None):
         raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
+    if expected_decisions_sha256 is not None:
+        digest = _decision_digest(decisions, lines, include_fixtures=include_fixtures)
+        if digest != expected_decisions_sha256:
+            raise DecisionDigestMismatchError("The decision file and lines do not match the expected digest.")
     input_count = len(decisions)
     if decision_start is not None and decision_end is not None:
         _aware(decision_start, "decision_start")
@@ -318,6 +358,8 @@ def audit_readiness(
         result["by_month"] = _readiness_by_month(decisions, readiness)
     if quote_gaps:
         result["quote_gaps"] = asdict(quote_coverage.gaps)
+    if expected_decisions_sha256 is not None:
+        result["decisions_sha256"] = expected_decisions_sha256
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
     if compare_empirical:
@@ -356,6 +398,15 @@ def main(argv=None) -> int:
     inspect.add_argument("--market-key", choices=ENDZONE_MARKETS, default=ENDZONE_DEFAULT_MARKET)
     inspect.add_argument("--decision-lead-minutes", type=int, required=True)
     inspect.add_argument("--max-quote-age-minutes", type=int, required=True)
+    fingerprint = sub.add_parser(
+        "fingerprint-decisions", help="Validate and hash a predeclared decision file and its lines",
+    )
+    fingerprint.add_argument("--decisions", type=Path, required=True)
+    fingerprint_line = fingerprint.add_mutually_exclusive_group(required=True)
+    fingerprint_line.add_argument("--line", type=float)
+    fingerprint_line.add_argument(
+        "--decision-lines", action="store_true", help="Use the line on each decision",
+    )
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -369,6 +420,9 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--decisions", type=Path, required=True)
     readiness.add_argument("--labels-as-of", type=instant, required=True)
+    readiness.add_argument(
+        "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
+    )
     readiness.add_argument(
         "--decision-start", type=instant, help="Inclusive decision cutoff; requires --decision-end",
     )
@@ -433,6 +487,8 @@ def main(argv=None) -> int:
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
             )
+        elif args.command == "fingerprint-decisions":
+            result = fingerprint_decisions(path=args.decisions, line=args.line)
         else:
             result = audit_readiness(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
@@ -449,9 +505,10 @@ def main(argv=None) -> int:
                 decision_start=args.decision_start,
                 decision_end=args.decision_end,
                 quote_gaps=args.quote_gaps,
+                expected_decisions_sha256=args.expected_decisions_sha256,
             )
         print(json.dumps(result, sort_keys=True))
-    except SplitDecisionWindowError as exc:
+    except (SplitDecisionWindowError, DecisionDigestMismatchError) as exc:
         parser.exit(1, f"Player-prop audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError):

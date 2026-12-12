@@ -115,7 +115,7 @@ class PlayerOutcomeCoverage:
     labels_as_of: datetime
 
 
-def _validate_decisions(decisions, *, include_fixtures, labels_as_of):
+def _validate_decisions(decisions, *, include_fixtures, labels_as_of=None):
     if type(include_fixtures) is not bool:
         raise ValueError("invalid fixture mode")
     seen, starts = set(), {}
@@ -127,7 +127,7 @@ def _validate_decisions(decisions, *, include_fixtures, labels_as_of):
         if d.key in seen:
             raise ValueError("one decision per player/game")
         seen.add(d.key)
-        if d.as_of >= labels_as_of:
+        if labels_as_of is not None and d.as_of >= labels_as_of:
             raise ValueError("decision must precede label cutoff")
         if starts.setdefault(d.game_id, d.target_start) != d.target_start:
             raise ValueError("conflicting target schedules")
