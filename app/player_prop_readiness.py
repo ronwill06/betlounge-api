@@ -1,6 +1,6 @@
 """Outcome-and-price coverage gates for player-prop backtests."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from random import Random
@@ -181,7 +181,8 @@ def audit_player_prop_history(
     store: PlayerSnapshotStore, decisions: tuple[PlayerDecision, ...], *,
     line: float | Mapping[PlayerDecision, float],
     include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
-) -> dict[str, int]:
+    by_month: bool = False,
+) -> dict[str, int | list[dict[str, int | str]]]:
     """Count pregame empirical history coverage without quotes or target outcomes."""
     _validate_decisions(decisions, include_fixtures=include_fixtures)
     if isinstance(line, Mapping):
@@ -190,21 +191,33 @@ def audit_player_prop_history(
         lines = line
     else:
         lines = dict.fromkeys(decisions, line)
-    insufficient = all_pushes = ready = 0
-    for _, forecast in _empirical_forecasts(
+    fields = ("history_ready", "insufficient_history_count", "all_push_history_count")
+    counts: Counter[str] = Counter()
+    monthly_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for decision, forecast in _empirical_forecasts(
         store, lines, include_fixtures=include_fixtures, lookback=lookback, min_samples=min_samples,
     ):
         if forecast is None:
-            insufficient += 1
+            field = "insufficient_history_count"
         elif forecast.probability_over + forecast.probability_under == 0:
-            all_pushes += 1
+            field = "all_push_history_count"
         else:
-            ready += 1
-    return {
-        "decisions": len(decisions), "history_ready": ready,
-        "insufficient_history_count": insufficient, "all_push_history_count": all_pushes,
+            field = "history_ready"
+        counts[field] += 1
+        if by_month:
+            month = decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
+            monthly_counts[month][field] += 1
+    report: dict[str, int | list[dict[str, int | str]]] = {
+        "decisions": len(decisions), **{field: counts[field] for field in fields},
         "lookback": lookback, "min_samples": min_samples,
     }
+    if by_month:
+        report["by_month"] = [
+            {"month": month, "decisions": month_counts.total(),
+             **{field: month_counts[field] for field in fields}}
+            for month, month_counts in sorted(monthly_counts.items())
+        ]
+    return report
 
 
 def compare_ready_player_prop_empirical(

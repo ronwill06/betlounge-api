@@ -554,6 +554,9 @@ optional overrides, and strict pre-decision cutoff as the paired empirical
 comparison. It uses each original line and never needs target outcomes or
 quotes. A ready history count measures only the history side of coverage.
 
+Add `--by-month` to break down all three history counts by UTC decision
+month. Months with decisions and no ready history are included.
+
 After importing outcomes and paired prices, measure their overlap on the same
 explicit decision universe:
 
