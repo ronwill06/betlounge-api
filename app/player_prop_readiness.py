@@ -73,6 +73,7 @@ class ReadyPlayerPropEmpiricalComparison:
     empirical: Metrics | None
     uncertainty: PairedPropUncertainty | None = None
     reliability: PairedPropReliability | None = None
+    smoothed_empirical: Metrics | None = None
 
 
 def _paired_uncertainty(game_ids, market, empirical, labels) -> PairedPropUncertainty:
@@ -143,6 +144,7 @@ def compare_ready_player_prop_empirical(
     store: PlayerSnapshotStore, readiness: PlayerPropBacktestReadiness, *,
     include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
     with_uncertainty: bool = False, with_reliability: bool = False,
+    with_smoothing: bool = False,
 ) -> ReadyPlayerPropEmpiricalComparison:
     """Score the market and empirical history on the same decisive decisions."""
     if type(lookback) is not int or type(min_samples) is not int or not 1 <= min_samples <= lookback:
@@ -153,6 +155,7 @@ def compare_ready_player_prop_empirical(
         return decision.as_of, decision.provider, decision.dataset
 
     game_ids, market, empirical, labels = [], [], [], []
+    smoothed = []
     pushes = insufficient_history = all_push_history = 0
     decisive = []
     for decision, quote, actual in _matched_decisions(readiness):
@@ -185,6 +188,11 @@ def compare_ready_player_prop_empirical(
                 all_push_history += 1
                 continue
             empirical.append(forecast.probability_over / decisive_probability)
+            if with_smoothing:
+                # A Beta(1, 1) prior adds one over and one under after conditioning out pushes.
+                overs = forecast.probability_over * forecast.sample_size
+                decisive_games = decisive_probability * forecast.sample_size
+                smoothed.append((overs + 1) / (decisive_games + 2))
             market.append(quote.over_probability)
             labels.append(int(actual > quote.line))
             game_ids.append(decision.game_id)
@@ -203,6 +211,7 @@ def compare_ready_player_prop_empirical(
         empirical=metrics(empirical, labels) if labels else None,
         uncertainty=_paired_uncertainty(game_ids, market, empirical, labels) if with_uncertainty else None,
         reliability=reliability,
+        smoothed_empirical=metrics(smoothed, labels) if smoothed else None,
     )
 
 

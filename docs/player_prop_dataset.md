@@ -631,6 +631,15 @@ for both forecasts if no rows qualify. The empirical probabilities are
 uncalibrated. This comparison measures forecast accuracy on the audited
 sample and excludes wagering returns.
 
+Add `--paired-smoothing` with `--compare-empirical` to score a third forecast
+on exactly those decisions. The `smoothed_empirical` forecast adds one over
+and one under to the player's eligible pregame history, after excluding
+historical pushes. For example, three overs and no unders become a 4/5 over
+probability. This fixed Beta(1, 1) prior uses no holdout results. Decisions
+with insufficient history or all-push history are still excluded. The
+existing uncertainty and reliability sections continue to use the raw
+empirical and market forecasts.
+
 With `--compare-empirical`, add `--paired-uncertainty` for exploratory 95%
 intervals on empirical-minus-market Brier and log loss. Negative differences
 favor the empirical baseline. The report resamples whole games with replacement,

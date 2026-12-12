@@ -332,6 +332,7 @@ def audit_readiness(
     score_market: bool = False, compare_empirical: bool = False,
     empirical_lookback: int = 30, empirical_min_samples: int = 10,
     paired_uncertainty: bool = False, paired_reliability: bool = False,
+    paired_smoothing: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     quote_gaps: bool = False,
     expected_decisions_sha256: str | None = None,
@@ -341,6 +342,8 @@ def audit_readiness(
         raise ValueError("paired uncertainty requires an empirical comparison")
     if paired_reliability and not compare_empirical:
         raise ValueError("paired reliability requires an empirical comparison")
+    if paired_smoothing and not compare_empirical:
+        raise ValueError("paired smoothing requires an empirical comparison")
     if (decision_start is None) != (decision_end is None):
         raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
@@ -390,6 +393,7 @@ def audit_readiness(
                 lookback=empirical_lookback, min_samples=empirical_min_samples,
                 with_uncertainty=paired_uncertainty,
                 with_reliability=paired_reliability,
+                with_smoothing=paired_smoothing,
             ))
     outcomes, quote_coverage = readiness.outcome_coverage, readiness.quote_coverage
     result = {
@@ -427,6 +431,8 @@ def audit_readiness(
             del comparison["uncertainty"]
         if not paired_reliability:
             del comparison["reliability"]
+        if not paired_smoothing:
+            del comparison["smoothed_empirical"]
         result["empirical_comparison"] = comparison
     return result
 
@@ -521,6 +527,10 @@ def main(argv=None) -> int:
         "--paired-reliability", action="store_true",
         help="With --compare-empirical, report forecast reliability by probability decile",
     )
+    readiness.add_argument(
+        "--paired-smoothing", action="store_true",
+        help="With --compare-empirical, score a smoothed player-history baseline",
+    )
     for audit_parser in (audit, readiness):
         audit_parser.add_argument(
             "--quote-gaps", action="store_true", help="Count the reasons pregame quotes did not match",
@@ -571,6 +581,7 @@ def main(argv=None) -> int:
                 empirical_min_samples=args.empirical_min_samples,
                 paired_uncertainty=args.paired_uncertainty,
                 paired_reliability=args.paired_reliability,
+                paired_smoothing=args.paired_smoothing,
                 decision_start=args.decision_start,
                 decision_end=args.decision_end,
                 quote_gaps=args.quote_gaps,
