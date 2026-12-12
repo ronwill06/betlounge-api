@@ -518,9 +518,10 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--max-quote-age-minutes", type=int, required=True)
     readiness.add_argument("--fixtures", action="store_true")
-    readiness.add_argument(
-        "--by-month", action="store_true", help="Break down coverage by UTC decision month",
-    )
+    for monthly_parser in (history, readiness):
+        monthly_parser.add_argument(
+            "--by-month", action="store_true", help="Break down coverage by UTC decision month",
+        )
     readiness.add_argument(
         "--score-market", action="store_true", help="Score the market on the audited cohort",
     )
@@ -582,6 +583,7 @@ def main(argv=None) -> int:
                 result = audit_player_prop_history(
                     store, decisions, line=lines, include_fixtures=args.fixtures,
                     lookback=args.empirical_lookback, min_samples=args.empirical_min_samples,
+                    by_month=args.by_month,
                 )
         elif args.command == "fingerprint-decisions":
             result = fingerprint_decisions(path=args.decisions, line=args.line)

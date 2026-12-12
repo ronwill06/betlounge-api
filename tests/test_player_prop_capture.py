@@ -806,6 +806,29 @@ def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outco
         **report, "history_ready": 2, "all_push_history_count": 0,
     }
 
+    boundary = {
+        **decision, "game_id": "nba:nba_stats:game:g2",
+        "as_of": "2026-10-31T17:00:00-07:00",
+        "schedule_available_at": "2026-10-31T20:00:00Z",
+    }
+    early = {
+        **boundary, "game_id": "nba:nba_stats:game:g3",
+        "as_of": "2026-10-31T23:59:59Z",
+    }
+    path.write_text(json.dumps([
+        {**row, "line": line}
+        for row, line in zip([*decisions, boundary, early], (20.5, 20.5, 20, 20.5, 20.5), strict=True)
+    ]))
+    assert main([*args, "--decision-lines", "--by-month"]) == 0
+    monthly_report = json.loads(capsys.readouterr().out)
+    assert monthly_report.pop("by_month") == [
+        {"month": "2026-10", "decisions": 1, "history_ready": 0,
+         "insufficient_history_count": 1, "all_push_history_count": 0},
+        {"month": "2026-11", "decisions": 4, "history_ready": 1,
+         "insufficient_history_count": 2, "all_push_history_count": 1},
+    ]
+    assert monthly_report == {**report, "decisions": 5, "insufficient_history_count": 3}
+
 
 @pytest.mark.parametrize("command", ["audit", "audit-readiness"])
 def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys, command):
