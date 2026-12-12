@@ -1,9 +1,11 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import sqlite3
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from app import player_snapshot_store
 from app.historical_ingestion import (
     AvailabilityBasis, NbaGameLogAdapter, SourceSnapshot, sha256_rows,
 )
@@ -51,6 +53,43 @@ def test_roundtrip_and_strict_revision_cutoff(tmp_path):
     assert read(reopened, 4) == {}
     assert read(reopened, 8)["points"] == 20
     assert read(reopened, 9)["points"] == 25
+
+
+def test_batched_cutoffs_decode_each_visible_version_once_and_isolate_modes(tmp_path, monkeypatch):
+    writer = store(tmp_path)
+    for version, points, hours in ((1, 20, 4), (2, 24, 8), (3, 25, 8), (4, 30, 11)):
+        assert writer.append(*capture(version, points, hours=hours))
+    assert writer.append(*capture(points=99, fixture=False))
+
+    decoded_versions = []
+    decode = player_snapshot_store._decode
+
+    def track_decode(payload):
+        entry = decode(payload)
+        decoded_versions.append(entry.manifest.version)
+        return entry
+
+    monkeypatch.setattr(player_snapshot_store, "_decode", track_decode)
+    reader = PlayerSnapshotStore(writer.path, read_only=True)
+    cutoffs = tuple(TIP + timedelta(hours=hours) for hours in (4, 8, 9, 9, 11))
+    with reader.read_snapshot() as frozen:
+        views = list(frozen.point_in_time_many(
+            provider=PROVIDER, dataset=DATASET, cutoffs=cutoffs, include_fixtures=True,
+        ))
+    points = [next((row.value for row in view if row.market == "points"), None) for view in views]
+    assert points == [None, 20, 25, 25, 25]
+    assert decoded_versions == [1, 2, 3]
+    assert views[2] == views[3] and views[2] is not views[3]
+    with pytest.raises(ValueError, match="ascending"):
+        list(reader.point_in_time_many(provider=PROVIDER, dataset=DATASET, cutoffs=reversed(cutoffs)))
+    pacific = ZoneInfo("America/Los_Angeles")
+    repeated_hour = (
+        datetime(2026, 11, 1, 1, 45, tzinfo=pacific, fold=0),
+        datetime(2026, 11, 1, 1, 15, tzinfo=pacific, fold=1),
+    )
+    assert list(reader.point_in_time_many(
+        provider=PROVIDER, dataset=DATASET, cutoffs=repeated_hour, include_fixtures=True,
+    )) == [views[2], views[2]]
 
 
 def test_read_only_store_reads_legacy_archive_without_migrating_it(tmp_path):
