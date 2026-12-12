@@ -62,10 +62,18 @@ class PregamePlayerPropMatch:
 
 
 @dataclass(frozen=True)
+class PlayerPropQuoteGaps:
+    no_visible_quote: int = 0
+    different_line_only: int = 0
+    stale_exact_line: int = 0
+
+
+@dataclass(frozen=True)
 class PregamePlayerPropCoverage:
     decision_count: int
     missing_quote_keys: tuple[tuple[str, str, str], ...]
     matched: tuple[PregamePlayerPropMatch, ...]
+    gaps: PlayerPropQuoteGaps = PlayerPropQuoteGaps()
 
 
 def audit_pregame_player_prop_coverage(
@@ -104,24 +112,38 @@ def audit_pregame_player_prop_coverage(
     by_market = defaultdict(list)
     for quote in quotes:
         key = (quote.player_id, quote.game_id, quote.market)
-        if quote.source == source and quote.line == lines_by_key.get(key):
+        if quote.source == source and quote.is_fixture == include_fixtures and key in lines_by_key:
             by_market[key].append(quote)
 
     missing, matched = [], []
+    no_visible_quote = different_line_only = stale_exact_line = 0
     for decision in sorted(
         decisions, key=lambda item: (item.as_of, item.game_id, item.player_id, item.market),
     ):
         key = (*decision.key, decision.market)
+        requested_line = lines_by_key[key]
+        candidates = by_market.get(key, ())
         quote = latest_visible_quote(
-            by_market[key], as_of=decision.as_of, max_quote_age=max_quote_age,
+            (candidate for candidate in candidates if candidate.line == requested_line),
+            as_of=decision.as_of, max_quote_age=max_quote_age,
             is_fixture=include_fixtures, market_id=key,
         )
         if quote is None:
             missing.append(key)
+            visible_lines = {
+                candidate.line for candidate in candidates if candidate.available_at < decision.as_of
+            }
+            if requested_line in visible_lines:
+                stale_exact_line += 1
+            elif visible_lines:
+                different_line_only += 1
+            else:
+                no_visible_quote += 1
         else:
             matched.append(PregamePlayerPropMatch(decision, quote))
     return PregamePlayerPropCoverage(
         len(decisions), tuple(missing), tuple(matched),
+        PlayerPropQuoteGaps(no_visible_quote, different_line_only, stale_exact_line),
     )
 
 

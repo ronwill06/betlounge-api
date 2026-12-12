@@ -495,6 +495,14 @@ fit a model, make network requests or print private identifiers. Missing quote
 coverage is not imputed; it remains an explicit blocker for representative
 market backtesting.
 
+Add `--quote-gaps` to `audit` or `audit-readiness` to break down missing
+matches. `no_visible_quote` means no paired quote from the chosen source and
+data mode was available for that player, game and market strictly before the
+decision. `different_line_only` means quotes were visible, all at other lines.
+`stale_exact_line` means an exact-line quote was visible and every visible
+exact-line quote exceeded the age limit. The counts sum to missing quotes.
+A quote recorded at or after a decision cannot affect its reason.
+
 To audit different lines on the same slate, add a finite numeric `line` to
 each item in the decisions JSON and use `--decision-lines` in place of
 `--line`. This works for both `audit` and `audit-readiness`. Record each line

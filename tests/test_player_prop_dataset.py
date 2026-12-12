@@ -19,7 +19,7 @@ from app.player_prop_intervals import (
 from app.paper_execution import PaperExecutionCosts
 from app.player_prop_paper_value import evaluate_paper_player_props
 from app.player_prop_market_benchmark import (
-    PlayerPropQuote, audit_pregame_player_prop_coverage,
+    PlayerPropQuote, PlayerPropQuoteGaps, audit_pregame_player_prop_coverage,
     benchmark_player_prop_market, compare_walk_forward_prop_market,
 )
 from app.player_prop_quote_ingestion import normalize_player_prop_capture
@@ -552,8 +552,8 @@ def test_prop_market_benchmark_requires_same_player_source_and_fixture_mode():
 
 
 def test_player_prop_quote_audit_uses_each_original_decision_cutoff():
-    decisions = tuple(decision(game, day(game)) for game in (5, 6, 7))
-    current = prop_quote(5)
+    decisions = tuple(decision(game, day(game)) for game in (5, 6, 7, 8))
+    current = prop_quote(5, quoted_at=day(5) - timedelta(hours=1))
     stale = prop_quote(6, quoted_at=day(6) - timedelta(hours=2))
     late = prop_quote(7, quoted_at=day(7) - timedelta(minutes=5), available_at=day(7))
     options = dict(
@@ -562,12 +562,18 @@ def test_player_prop_quote_audit_uses_each_original_decision_cutoff():
     )
 
     audit = audit_pregame_player_prop_coverage(
-        reversed(decisions), [late, stale, current], **options,
+        reversed(decisions),
+        [current, stale, prop_quote(6, line=20.5), late, prop_quote(7, source="other-book"),
+         prop_quote(8, is_fixture=False), prop_quote(8, available_at=day(8)),
+         prop_quote(8, line=20.5, quoted_at=day(8) - timedelta(hours=2))],
+        **options,
     )
-    assert audit.decision_count == 3
-    assert audit.missing_quote_keys == (
-        (decisions[1].player_id, decisions[1].game_id, "points"),
-        (decisions[2].player_id, decisions[2].game_id, "points"),
+    assert audit.decision_count == 4
+    assert audit.missing_quote_keys == tuple(
+        (item.player_id, item.game_id, item.market) for item in decisions[1:]
+    )
+    assert audit.gaps == PlayerPropQuoteGaps(
+        no_visible_quote=1, different_line_only=1, stale_exact_line=1,
     )
     match, = audit.matched
     assert match.decision == decisions[0] and match.quote == current

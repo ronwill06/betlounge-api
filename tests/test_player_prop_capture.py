@@ -695,12 +695,27 @@ def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys,
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert (report["matched_quotes"], report["missing_quotes"]) == (2, 1)
+    assert "quote_gaps" not in report
 
     decisions[0]["line"] = 22.5
     path.write_text(json.dumps(decisions))
-    assert main(args) == 0
+    assert main([*args, "--quote-gaps"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert (report["matched_quotes"], report["missing_quotes"]) == (1, 2)
+    assert report["quote_gaps"] == {
+        "no_visible_quote": 1, "different_line_only": 1, "stale_exact_line": 0,
+    }
+
+    # The available market snapshot has timely availability but an older quoted timestamp.
+    decisions[0]["line"] = 20.5
+    path.write_text(json.dumps(decisions))
+    args[args.index("--max-quote-age-minutes") + 1] = "25"
+    assert main([*args, "--quote-gaps"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["missing_quotes"] == 3
+    assert report["quote_gaps"] == {
+        "no_visible_quote": 1, "different_line_only": 0, "stale_exact_line": 2,
+    }
 
     decisions[0].pop("line")
     path.write_text(json.dumps(decisions))
@@ -939,7 +954,7 @@ def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_aud
     args, _, frozen_at = paired_game_audit
     first_decision_at = TIP - timedelta(minutes=5)
     assert main([
-        *args, "--by-month", "--score-market",
+        *args, "--by-month", "--score-market", "--quote-gaps",
         "--decision-start", (first_decision_at - timedelta(days=1)).isoformat(),
         "--decision-end", first_decision_at.isoformat(),
     ]) == 0
@@ -948,6 +963,9 @@ def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_aud
     assert empty["latest_decision_at"] is None
     assert empty["decisions"] == empty["stored_captures"] == empty["stored_quotes"] == 0
     assert empty["by_month"] == []
+    assert empty["quote_gaps"] == {
+        "no_visible_quote": 0, "different_line_only": 0, "stale_exact_line": 0,
+    }
     assert empty["market_score"]["market"] is None
     assert empty["empirical_comparison"]["empirical"] is None
     assert empty["empirical_comparison"]["uncertainty"]["game_count"] == 0
