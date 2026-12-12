@@ -495,6 +495,11 @@ fit a model, make network requests or print private identifiers. Missing quote
 coverage is not imputed; it remains an explicit blocker for representative
 market backtesting.
 
+Both `audit` and `audit-readiness` open an existing private player archive
+read-only. Check `--db` if the archive cannot be opened. An archive created
+before quote storage can still supply player outcomes, with zero stored
+quote captures until quotes are imported.
+
 Add `--quote-gaps` to `audit` or `audit-readiness` to break down missing
 matches. `no_visible_quote` means no paired quote from the chosen source and
 data mode was available for that player, game and market strictly before the
