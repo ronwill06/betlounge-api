@@ -219,3 +219,11 @@ schedules. `no_visible_quote` means no quote from the selected source and
 data mode was available strictly before the decision. `stale_quote` means
 one or more quotes were visible, and all exceeded the configured maximum
 age. The two counts sum to `missing_quotes`.
+
+Add `--labels-as-of` with an ISO-8601 timestamp after the last decision
+to count quote-matched games with usable outcomes. `outcomes.market_ready`
+requires a compatible final observed strictly before that cutoff. A missing
+final or a schedule quarantined by that cutoff counts under
+`outcomes.missing_or_incompatible_outcomes`. Later outcomes and revisions
+cannot change the pregame quote matches. These counts measure data coverage
+before scoring a model.

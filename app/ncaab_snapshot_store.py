@@ -205,12 +205,16 @@ class SnapshotStore:
 
     def moneyline_audit_inputs_before(
         self, *, source: str, as_of: datetime, include_fixtures: bool = False,
+        labels_as_of: datetime | None = None,
     ) -> tuple[tuple[Snapshot, ...], tuple[IngestedMoneylineSnapshot, ...]]:
         """Read both inputs to the audit from one committed archive state."""
         cutoff = _stamp(as_of)
+        snapshot_cutoff = cutoff if labels_as_of is None else _stamp(labels_as_of)
+        if labels_as_of is not None and snapshot_cutoff <= cutoff:
+            raise ValueError("outcome cutoff must follow every decision")
         with self._connect() as db:
             db.execute("BEGIN")
-            schedules = self._snapshot_rows_before(db, cutoff, include_fixtures)
+            schedules = self._snapshot_rows_before(db, snapshot_cutoff, include_fixtures)
             captures = self._moneyline_rows_before(db, source, cutoff, include_fixtures)
         return (
             tuple(_decode(row[0]) for row in schedules),
