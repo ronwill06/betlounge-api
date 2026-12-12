@@ -1,10 +1,12 @@
 """Private, local, append-only store for normalized CBBD snapshots."""
+from contextlib import contextmanager
 import json
 import os
 import sqlite3
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISREG
 from typing import Iterable
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot
@@ -65,19 +67,25 @@ def _decode_moneyline_capture(payload: str) -> IngestedMoneylineSnapshot:
 class SnapshotStore:
     """An immutable-by-application ledger; not a tamper-proof archive."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, read_only: bool = False):
         self.path = Path(path).expanduser()
+        self._read_only = read_only
         if self.path.is_symlink():
             raise ValueError("database cannot be a symbolic link")
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not read_only:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.stat().st_mode & 0o077:
             raise ValueError("database directory must be private (chmod 700)")
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        access = os.O_RDONLY | os.O_NONBLOCK if read_only else os.O_CREAT | os.O_RDWR
+        fd = os.open(self.path, access | os.O_NOFOLLOW, 0o600)
         try:
-            if os.fstat(fd).st_mode & 0o077:
+            mode = os.fstat(fd).st_mode
+            if not S_ISREG(mode) or mode & 0o077:
                 raise ValueError("database must be private (chmod 600)")
         finally:
             os.close(fd)
+        if read_only:
+            return
         with self._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS snapshots (
                 game_id TEXT NOT NULL, observed_at TEXT NOT NULL,
@@ -103,19 +111,17 @@ class SnapshotStore:
                     BEFORE {action} ON moneyline_captures BEGIN
                     SELECT RAISE(ABORT, 'moneyline captures are append-only'); END""")
 
+    @contextmanager
     def _connect(self):
-        # Closing explicitly also avoids retaining file locks.
-        from contextlib import contextmanager
-
-        @contextmanager
-        def connection():
+        if self._read_only:
+            db = sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True)
+        else:
             db = sqlite3.connect(self.path)
-            try:
-                with db:
-                    yield db
-            finally:
-                db.close()
-        return connection()
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def append(self, snapshots: Iterable[Snapshot]) -> int:
         """Atomic batch, idempotent exact retry; reject conflicting same-time rows."""
@@ -138,12 +144,15 @@ class SnapshotStore:
 
     def before(self, *, as_of: datetime, include_fixtures: bool = False) -> tuple[Snapshot, ...]:
         with self._connect() as db:
-            rows = db.execute(
-                "SELECT payload FROM snapshots WHERE fixture=? AND observed_at<? "
-                "ORDER BY observed_at, game_id",
-                (int(include_fixtures), _stamp(as_of)),
-            ).fetchall()
+            rows = self._snapshot_rows_before(db, _stamp(as_of), include_fixtures)
         return tuple(_decode(row[0]) for row in rows)
+
+    @staticmethod
+    def _snapshot_rows_before(db, cutoff, include_fixtures):
+        return db.execute(
+            "SELECT payload FROM snapshots WHERE fixture=? AND observed_at<? "
+            "ORDER BY observed_at, game_id", (int(include_fixtures), cutoff),
+        ).fetchall()
 
     def append_moneyline_capture(self, capture: IngestedMoneylineSnapshot) -> bool:
         """Persist a validated capture atomically. An identical retry adds nothing."""
@@ -176,12 +185,34 @@ class SnapshotStore:
         self, *, source: str, as_of: datetime, include_fixtures: bool = False,
     ) -> tuple[IngestedMoneylineSnapshot, ...]:
         """Return complete captures from one source strictly before the cutoff."""
+        with self._connect() as db:
+            rows = self._moneyline_rows_before(db, source, _stamp(as_of), include_fixtures)
+        return tuple(_decode_moneyline_capture(row[0]) for row in rows)
+
+    def _moneyline_rows_before(self, db, source, cutoff, include_fixtures):
         if not isinstance(source, str) or not source.strip() or type(include_fixtures) is not bool:
             raise ValueError("moneyline source and fixture mode required")
+        if self._read_only and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='moneyline_captures'"
+        ).fetchone() is None:
+            # Older archives contain only schedule snapshots.
+            return []
+        return db.execute(
+            "SELECT payload FROM moneyline_captures WHERE "
+            "source=? AND fixture=? AND available_at<? ORDER BY available_at, version",
+            (source, int(include_fixtures), cutoff),
+        ).fetchall()
+
+    def moneyline_audit_inputs_before(
+        self, *, source: str, as_of: datetime, include_fixtures: bool = False,
+    ) -> tuple[tuple[Snapshot, ...], tuple[IngestedMoneylineSnapshot, ...]]:
+        """Read both inputs to the audit from one committed archive state."""
+        cutoff = _stamp(as_of)
         with self._connect() as db:
-            rows = db.execute(
-                "SELECT payload FROM moneyline_captures WHERE "
-                "source=? AND fixture=? AND available_at<? ORDER BY available_at, version",
-                (source, int(include_fixtures), _stamp(as_of)),
-            ).fetchall()
-        return tuple(_decode_moneyline_capture(row[0]) for row in rows)
+            db.execute("BEGIN")
+            schedules = self._snapshot_rows_before(db, cutoff, include_fixtures)
+            captures = self._moneyline_rows_before(db, source, cutoff, include_fixtures)
+        return (
+            tuple(_decode(row[0]) for row in schedules),
+            tuple(_decode_moneyline_capture(row[0]) for row in captures),
+        )

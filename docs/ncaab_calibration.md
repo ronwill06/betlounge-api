@@ -207,6 +207,9 @@ python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
 ```
 
 The command prints aggregate coverage using the schedule and quote
-archives. It applies the age and availability checks at each decision.
+archives. It opens the existing database read-only and reads both inputs
+in one SQLite transaction. A capture committed during that read appears
+in a later audit. Older schedule-only archives report zero matched quotes.
+The audit applies the age and availability checks at each decision.
 Use `--fixtures` for synthetic data. The audit uses no network access
 and prints no prices or archive contents.
