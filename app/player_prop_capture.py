@@ -20,7 +20,7 @@ from .player_prop_dataset import PlayerDecision, _validate_decisions
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
-    PlayerPropBacktestReadiness, audit_player_prop_backtest_readiness,
+    PlayerPropBacktestReadiness, audit_player_prop_backtest_readiness, audit_player_prop_history,
     compare_ready_player_prop_empirical, score_ready_player_prop_market,
 )
 from .player_snapshot_store import PlayerSnapshotStore
@@ -490,6 +490,12 @@ def main(argv=None) -> int:
     audit_line.add_argument("--decision-lines", action="store_true", help="Use the line on each decision")
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
+    history = sub.add_parser("audit-history", help="Check pregame player history without quotes or labels")
+    history.add_argument("--decisions", type=Path, required=True)
+    history.add_argument("--fixtures", action="store_true")
+    history_line = history.add_mutually_exclusive_group(required=True)
+    history_line.add_argument("--line", type=float)
+    history_line.add_argument("--decision-lines", action="store_true", help="Use the line on each decision")
     readiness = sub.add_parser(
         "audit-readiness", help="Audit joint outcome and quote coverage",
     )
@@ -522,8 +528,9 @@ def main(argv=None) -> int:
         "--compare-empirical", action="store_true",
         help="Compare the market and historical baseline on the same decisive outcomes",
     )
-    readiness.add_argument("--empirical-lookback", type=int, default=30)
-    readiness.add_argument("--empirical-min-samples", type=int, default=10)
+    for empirical_parser in (history, readiness):
+        empirical_parser.add_argument("--empirical-lookback", type=int, default=30)
+        empirical_parser.add_argument("--empirical-min-samples", type=int, default=10)
     readiness.add_argument(
         "--paired-uncertainty", action="store_true",
         help="With --compare-empirical, bootstrap score differences by game",
@@ -569,6 +576,13 @@ def main(argv=None) -> int:
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
             )
+        elif args.command == "audit-history":
+            decisions, lines = _audit_inputs(args.decisions, args.line)
+            with _open_audit_archive(args.db).read_snapshot() as store:
+                result = audit_player_prop_history(
+                    store, decisions, line=lines, include_fixtures=args.fixtures,
+                    lookback=args.empirical_lookback, min_samples=args.empirical_min_samples,
+                )
         elif args.command == "fingerprint-decisions":
             result = fingerprint_decisions(path=args.decisions, line=args.line)
         elif args.command == "assemble-decisions":

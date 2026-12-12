@@ -745,6 +745,51 @@ def test_cli_archive_inventory_counts_visible_versions_without_mixing_modes(tmp_
     assert store.path.read_bytes() == original
 
 
+def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outcomes(tmp_path, capsys):
+    decision, = capture_data()["decisions"]
+    latest_at = datetime.fromisoformat(decision["as_of"])
+    archive = PlayerSnapshotStore(tmp_path / "private" / "players.sqlite3")
+    historical = {
+        "GAME_ID": "past", "GAME_START": (TIP - timedelta(days=2)).isoformat(), "MIN": 30,
+    }
+    pregame = [{**historical, "PLAYER_ID": "p1", "PTS": 17},
+               {**historical, "PLAYER_ID": "p3", "PTS": 20}]
+    at_cutoff = [{**historical, "PLAYER_ID": "p2", "PTS": 18},
+                 {**historical, "PLAYER_ID": "p3", "PTS": 31}]
+    for version, available, rows in (
+        (1, TIP - timedelta(days=1), pregame), (2, latest_at, at_cutoff),
+    ):
+        snapshot = SourceSnapshot(
+            "nba_stats", "player_game_logs", version, "fixture://outcomes", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        assert archive.append(snapshot, NbaGameLogAdapter().normalize(snapshot, rows))
+    path = tmp_path / "decisions.json"
+    decisions = [
+        {**decision, "player_id": f"nba:nba_stats:player:p{number}"}
+        for number in (1, 2, 3)
+    ]
+    path.write_text(json.dumps([
+        {**row, "line": line} for row, line in zip(decisions, (20.5, 20.5, 20), strict=True)
+    ]))
+    args = [
+        "--db", str(archive.path), "audit-history", "--decisions", str(path),
+        "--fixtures", "--empirical-lookback", "5", "--empirical-min-samples", "1",
+    ]
+    assert main([*args, "--decision-lines"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report == {
+        "decisions": 3, "history_ready": 1, "insufficient_history_count": 1,
+        "all_push_history_count": 1, "lookback": 5, "min_samples": 1,
+    }
+
+    path.write_text(json.dumps(decisions))
+    assert main([*args, "--line", "20.5"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        **report, "history_ready": 2, "all_push_history_count": 0,
+    }
+
+
 @pytest.mark.parametrize("command", ["audit", "audit-readiness"])
 def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys, command):
     data = capture_data()
