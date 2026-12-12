@@ -231,6 +231,7 @@ class PregameMoneylineCoverage:
     matched: tuple[PregameMoneylineMatch, ...]
     gaps: MoneylineQuoteGaps = MoneylineQuoteGaps()
     outcomes: MoneylineOutcomeCoverage | None = None
+    market_score: Metrics | None = None
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -241,12 +242,15 @@ def audit_pregame_moneyline_coverage(
     snapshots: Iterable[Snapshot], decisions: Iterable[Decision],
     quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
     include_fixtures: bool = False, labels_as_of: datetime | None = None,
+    score_market: bool = False,
 ) -> PregameMoneylineCoverage:
-    """Audit pregame quotes and optionally count compatible frozen outcomes."""
+    """Audit pregame quotes and optionally score them against compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
         raise ValueError("quote source and positive maximum age required")
     if type(include_fixtures) is not bool:
         raise ValueError("fixture mode must be boolean")
+    if score_market and labels_as_of is None:
+        raise ValueError("market scoring requires an outcome cutoff")
     decisions = tuple(decisions)
     if labels_as_of is not None:
         labels_as_of = _aware(labels_as_of)
@@ -293,6 +297,7 @@ def audit_pregame_moneyline_coverage(
             matched_games[game_id] = history.games[0]
 
     outcomes = None
+    market_score = None
     if labels_as_of is not None:
         result_history = materialize(
             (row for game_id in matched_games for row in schedules[game_id]),
@@ -301,10 +306,16 @@ def audit_pregame_moneyline_coverage(
         results = visible_results(
             result_history.finals, as_of=labels_as_of, include_fixtures=include_fixtures,
         )
-        ready = sum(result.game == matched_games[result.game.game_id] for result in results)
-        outcomes = MoneylineOutcomeCoverage(labels_as_of, ready, len(matched) - ready)
+        ready = [result for result in results if result.game == matched_games[result.game.game_id]]
+        outcomes = MoneylineOutcomeCoverage(labels_as_of, len(ready), len(matched) - len(ready))
+        if score_market and ready:
+            quotes_by_game = {match.decision.game_id: match.quote for match in matched}
+            market_score = metrics(
+                (quotes_by_game[result.game.game_id].home_probability for result in ready),
+                (int(result.home_won) for result in ready),
+            )
 
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
-        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes,
+        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score,
     )

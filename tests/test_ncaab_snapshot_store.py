@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+from math import log
 import sqlite3
 
 import pytest
@@ -334,7 +335,8 @@ def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, ca
     schedules = [snap(TIP - timedelta(days=1), id=game) for game in (9, 10, 11, 12)]
     assert store.append(schedules) == 4
     for version, schedule in enumerate(schedules, start=1):
-        assert store.append_moneyline_capture(make_quote_capture(schedule, version=version))
+        price = 1.5 if version == 2 else 2.2
+        assert store.append_moneyline_capture(make_quote_capture(schedule, version=version, price=price))
 
     label_cutoff = TIP + timedelta(hours=3)
     completed = TIP + timedelta(hours=2)
@@ -342,7 +344,7 @@ def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, ca
     assert store.append([
         snap(completed, id=9, **score),
         snap(label_cutoff + timedelta(hours=1), id=9, neutralSite=True, **score),
-        snap(label_cutoff, id=10, **score),
+        snap(label_cutoff, id=10, status="final", homePoints=70, awayPoints=75),
         snap(completed, id=11, **score),
         snap(completed + timedelta(minutes=30), id=11, neutralSite=True, **score),
         snap(completed, id=12, **score),
@@ -370,11 +372,37 @@ def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, ca
     }
     assert audit == quote_only
 
+    assert main([*args, "--labels-as-of", label_cutoff.isoformat(), "--score-market"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["market_score"] == pytest.approx({
+        "count": 1, "brier": (1.0 - 0.45) ** 2, "log_loss": -log(0.45), "accuracy": 0.0,
+    })
+
     later = label_cutoff + timedelta(seconds=1)
-    assert main([*args, "--labels-as-of", later.isoformat()]) == 0
-    assert json.loads(capsys.readouterr().out)["outcomes"]["market_ready"] == 2
+    assert main([*args, "--labels-as-of", later.isoformat(), "--score-market"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    second_home_probability = 1.8 / (1.5 + 1.8)
+    assert report["outcomes"]["market_ready"] == 2
+    assert report["market_score"] == pytest.approx({
+        "count": 2, "brier": ((1.0 - 0.45) ** 2 + second_home_probability ** 2) / 2,
+        "log_loss": -(log(0.45) + log(1 - second_home_probability)) / 2, "accuracy": 0.0,
+    })
+
+    assert main([*args, "--labels-as-of", completed.isoformat(), "--score-market"]) == 0
+    assert json.loads(capsys.readouterr().out)["market_score"] is None
 
     with pytest.raises(SystemExit) as failure:
         main([*args, "--labels-as-of", TIP.isoformat()])
     assert failure.value.code == 1
     assert capsys.readouterr().out == ""
+
+
+def test_moneyline_audit_market_scoring_requires_an_outcome_cutoff(tmp_path, capsys):
+    archive = tmp_path / "missing.sqlite3"
+    schedule = snap(TIP - timedelta(days=1))
+    args = moneyline_audit_args(tmp_path, archive, schedule)
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--score-market"])
+    assert failure.value.code == 2
+    assert "--score-market requires --labels-as-of" in capsys.readouterr().err
+    assert not archive.exists()

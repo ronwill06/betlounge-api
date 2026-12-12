@@ -72,7 +72,7 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
 def audit_moneylines(
     path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
     include_fixtures: bool, quote_gaps: bool = False,
-    labels_as_of: datetime | None = None,
+    labels_as_of: datetime | None = None, score_market: bool = False,
 ) -> dict:
     """Report coverage on an explicit, unfiltered set of historical decisions."""
     rows = json.loads(path.read_text(encoding="utf-8"))
@@ -91,7 +91,7 @@ def audit_moneylines(
     coverage = audit_pregame_moneyline_coverage(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
-        labels_as_of=labels_as_of,
+        labels_as_of=labels_as_of, score_market=score_market,
     )
     result = {
         "latest_decision_at": cutoff.isoformat(),
@@ -107,6 +107,8 @@ def audit_moneylines(
         result["outcomes"] = {
             **asdict(coverage.outcomes), "labels_as_of": coverage.outcomes.labels_as_of.isoformat(),
         }
+    if score_market:
+        result["market_score"] = asdict(coverage.market_score) if coverage.market_score is not None else None
     return result
 
 
@@ -131,6 +133,7 @@ def main(argv=None) -> int:
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--quote-gaps", action="store_true", help="Count why pregame quotes did not match")
     audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
+    audit.add_argument("--score-market", action="store_true", help="Score matched quotes with --labels-as-of")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -167,12 +170,15 @@ def main(argv=None) -> int:
         elif args.command == "import-moneylines":
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         elif args.command == "audit-moneylines":
+            if args.score_market and args.labels_as_of is None:
+                audit.error("--score-market requires --labels-as-of")
             print(json.dumps(audit_moneylines(
                 args.decisions, SnapshotStore(args.db, read_only=True), source=args.source,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
                 labels_as_of=args.labels_as_of,
+                score_market=args.score_market,
             )))
         else:
             store = SnapshotStore(args.db)
