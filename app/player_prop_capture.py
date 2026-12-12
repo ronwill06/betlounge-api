@@ -371,18 +371,26 @@ def audit_readiness(
         if isinstance(lines, dict):
             lines = {d: lines[d] for d in decisions}
     cutoff = max((decision.as_of for decision in decisions), default=None)
-    store = _open_audit_archive(db)
-    captures = ()
-    if cutoff is not None:
-        captures = store.player_prop_captures_before(
-            source=source, as_of=cutoff, include_fixtures=include_fixtures,
+    comparison = None
+    with _open_audit_archive(db).read_snapshot() as store:
+        captures = ()
+        if cutoff is not None:
+            captures = store.player_prop_captures_before(
+                source=source, as_of=cutoff, include_fixtures=include_fixtures,
+            )
+        quotes = tuple(quote for capture in captures for quote in capture.quotes)
+        readiness = audit_player_prop_backtest_readiness(
+            store, decisions, quotes, labels_as_of=labels_as_of,
+            source=source, line=lines, max_quote_age=max_quote_age,
+            include_fixtures=include_fixtures,
         )
-    quotes = tuple(quote for capture in captures for quote in capture.quotes)
-    readiness = audit_player_prop_backtest_readiness(
-        store, decisions, quotes, labels_as_of=labels_as_of,
-        source=source, line=lines, max_quote_age=max_quote_age,
-        include_fixtures=include_fixtures,
-    )
+        if compare_empirical:
+            comparison = asdict(compare_ready_player_prop_empirical(
+                store, readiness, include_fixtures=include_fixtures,
+                lookback=empirical_lookback, min_samples=empirical_min_samples,
+                with_uncertainty=paired_uncertainty,
+                with_reliability=paired_reliability,
+            ))
     outcomes, quote_coverage = readiness.outcome_coverage, readiness.quote_coverage
     result = {
         "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
@@ -414,13 +422,7 @@ def audit_readiness(
         result["decisions_sha256"] = expected_decisions_sha256
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
-    if compare_empirical:
-        comparison = asdict(compare_ready_player_prop_empirical(
-            store, readiness, include_fixtures=include_fixtures,
-            lookback=empirical_lookback, min_samples=empirical_min_samples,
-            with_uncertainty=paired_uncertainty,
-            with_reliability=paired_reliability,
-        ))
+    if comparison is not None:
         if not paired_uncertainty:
             del comparison["uncertainty"]
         if not paired_reliability:

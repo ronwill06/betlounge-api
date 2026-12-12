@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from math import log
+import sqlite3
 from stat import S_IMODE
 
 import pytest
@@ -953,6 +954,42 @@ def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(paired_ga
     path.write_text(json.dumps(list(reversed(json.loads(path.read_text())))))
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["empirical_comparison"] == report
+
+
+def test_readiness_audit_reads_one_archive_snapshot_during_an_import(
+    paired_game_audit, capsys, monkeypatch,
+):
+    args, _, frozen_at = paired_game_audit
+    writer = PlayerSnapshotStore(args[1])
+    with sqlite3.connect(writer.path) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    rows = [{
+        "GAME_ID": "g1", "PLAYER_ID": "p1", "GAME_START": TIP.isoformat(),
+        "PTS": 18, "MIN": 30,
+    }]
+    correction = SourceSnapshot(
+        "nba_stats", "player_game_logs", 3, "fixture://outcomes", "fixture://terms",
+        frozen_at, frozen_at, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+    )
+    observations = NbaGameLogAdapter().normalize(correction, rows)
+    read_quotes = PlayerSnapshotStore.player_prop_captures_before
+
+    def read_quotes_during_import(store, **kwargs):
+        captures = read_quotes(store, **kwargs)
+        assert writer.append(correction, observations)
+        return captures
+
+    monkeypatch.setattr(PlayerSnapshotStore, "player_prop_captures_before", read_quotes_during_import)
+    assert main(args) == 0
+    original = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert original["scored_count"] == 6
+    assert original["empirical"]["brier"] == pytest.approx(1 / 6)
+
+    monkeypatch.setattr(PlayerSnapshotStore, "player_prop_captures_before", read_quotes)
+    assert main(args) == 0
+    revised = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert revised["scored_count"] == 6
+    assert revised["empirical"]["brier"] == pytest.approx(1 / 3)
 
 
 def test_cli_paired_reliability_reports_observed_rates_and_empty_bins(paired_game_audit, capsys):

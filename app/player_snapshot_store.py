@@ -6,6 +6,7 @@ only caller-supplied normalized observations and manifests.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -108,6 +109,7 @@ class PlayerSnapshotStore:
     def __init__(self, path: Path, *, read_only: bool = False):
         self.path = Path(path).expanduser()
         self._read_only = read_only
+        self._snapshot_connection: sqlite3.Connection | None = None
         self._has_quote_captures = True
         if not read_only:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -124,19 +126,7 @@ class PlayerSnapshotStore:
 
         if read_only:
             with self._db() as db:
-                db.execute(
-                    "SELECT provider, dataset, fixture, version, available_at, payload "
-                    "FROM player_snapshots LIMIT 0"
-                )
-                # Archives created before quote persistence only have player_snapshots.
-                self._has_quote_captures = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_prop_captures'"
-                ).fetchone() is not None
-                if self._has_quote_captures:
-                    db.execute(
-                        "SELECT source, fixture, version, available_at, payload "
-                        "FROM player_prop_captures LIMIT 0"
-                    )
+                self._has_quote_captures = self._read_schema(db)
             return
 
         with self._db() as db:
@@ -177,8 +167,40 @@ class PlayerSnapshotStore:
                     SELECT RAISE(ABORT, 'player-prop captures are append-only'); END;
             """)
 
+    @staticmethod
+    def _read_schema(db: sqlite3.Connection) -> bool:
+        db.execute(
+            "SELECT provider, dataset, fixture, version, available_at, payload "
+            "FROM player_snapshots LIMIT 0"
+        )
+        # Archives created before quote persistence only have player_snapshots.
+        has_quote_captures = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_prop_captures'"
+        ).fetchone() is not None
+        if has_quote_captures:
+            db.execute(
+                "SELECT source, fixture, version, available_at, payload "
+                "FROM player_prop_captures LIMIT 0"
+            )
+        return has_quote_captures
+
+    @contextmanager
+    def read_snapshot(self):
+        """Use one committed archive state for reads inside this context."""
+        if not self._read_only or self._snapshot_connection is not None:
+            raise ValueError("read snapshots require a read-only store outside a snapshot")
+        with self._db() as db:
+            db.execute("BEGIN")
+            reader = copy(self)
+            reader._snapshot_connection = db
+            reader._has_quote_captures = self._read_schema(db)
+            yield reader
+
     @contextmanager
     def _db(self):
+        if self._snapshot_connection is not None:
+            yield self._snapshot_connection
+            return
         if self._read_only:
             db = sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True, timeout=30)
         else:
