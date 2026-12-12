@@ -211,6 +211,42 @@ class PlayerSnapshotStore:
         finally:
             db.close()
 
+    def inventory_before(self, *, as_of: datetime, include_fixtures: bool = False) -> dict:
+        """List visible stream counts and availability without decoding private payloads."""
+        if type(include_fixtures) is not bool:
+            raise ValueError("fixture mode must be boolean")
+        cutoff = _stamp(as_of)
+        filters = (int(include_fixtures), cutoff)
+        with self._db() as db:
+            player_rows = db.execute(
+                "SELECT provider, dataset, COUNT(*), MIN(available_at), MAX(available_at) "
+                "FROM player_snapshots WHERE fixture=? AND available_at<? "
+                "GROUP BY provider, dataset ORDER BY provider, dataset",
+                filters,
+            ).fetchall()
+            quote_rows = []
+            if self._has_quote_captures:
+                quote_rows = db.execute(
+                    "SELECT source, COUNT(*), MIN(available_at), MAX(available_at) "
+                    "FROM player_prop_captures WHERE fixture=? AND available_at<? "
+                    "GROUP BY source ORDER BY source",
+                    filters,
+                ).fetchall()
+        return {
+            "as_of": cutoff,
+            "fixtures": include_fixtures,
+            "player_streams": [
+                {"provider": provider, "dataset": dataset, "snapshots": count,
+                 "first_available_at": first, "last_available_at": last}
+                for provider, dataset, count, first, last in player_rows
+            ],
+            "quote_sources": [
+                {"source": source, "captures": count,
+                 "first_available_at": first, "last_available_at": last}
+                for source, count, first, last in quote_rows
+            ],
+        }
+
     def append(self, snapshot: SourceSnapshot,
                observations: Iterable[NormalizedObservation]) -> bool:
         # Delegate manifest/observation provenance and duplicate validation to

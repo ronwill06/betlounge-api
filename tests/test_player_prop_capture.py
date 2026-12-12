@@ -690,6 +690,61 @@ def test_cli_rejects_missing_or_uninitialized_archive(tmp_path, capsys, command)
             assert archive.read_bytes() == b""
 
 
+def test_cli_archive_inventory_counts_visible_versions_without_mixing_modes(tmp_path, capsys):
+    argv = arguments(tmp_path)
+    assert main(argv) == 0
+    capsys.readouterr()
+    store = PlayerSnapshotStore(argv[1])
+    rows = [{
+        "GAME_ID": "past", "PLAYER_ID": "p1",
+        "GAME_START": (TIP - timedelta(days=2)).isoformat(), "PTS": 25, "MIN": 30,
+    }]
+    first = TIP - timedelta(days=1)
+    for fixture, version, available in ((True, 1, first), (True, 2, AVAILABLE), (False, 1, first)):
+        manifest = SourceSnapshot(
+            "nba_stats", "player_game_logs", version,
+            "fixture://scores" if fixture else "https://example.invalid/authorized",
+            "fixture://terms" if fixture else "https://example.invalid/terms",
+            available, available,
+            AvailabilityBasis.FIXTURE_DECLARED if fixture else AvailabilityBasis.FIRST_OBSERVED_AT,
+            sha256_rows(rows), fixture,
+        )
+        assert store.append(manifest, NbaGameLogAdapter().normalize(manifest, rows))
+    original = store.path.read_bytes()
+    command = [*argv[:2], "inspect-archive", "--as-of"]
+
+    assert main([*command, AVAILABLE.isoformat(), "--fixtures"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    expected_player_row = {
+        "provider": "nba_stats", "dataset": "player_game_logs", "snapshots": 1,
+        "first_available_at": first.isoformat(timespec="microseconds"),
+        "last_available_at": first.isoformat(timespec="microseconds"),
+    }
+    assert report == {
+        "as_of": AVAILABLE.isoformat(timespec="microseconds"), "fixtures": True,
+        "player_streams": [expected_player_row], "quote_sources": [],
+    }
+
+    cutoff = (AVAILABLE + timedelta(seconds=1)).isoformat()
+    assert main([*command, cutoff, "--fixtures"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    visible_at = AVAILABLE.isoformat(timespec="microseconds")
+    assert report["player_streams"] == [
+        {**expected_player_row, "snapshots": 2, "last_available_at": visible_at},
+    ]
+    assert report["quote_sources"] == [{
+        "source": "fixture-book", "captures": 1,
+        "first_available_at": visible_at, "last_available_at": visible_at,
+    }]
+
+    assert main([*command, cutoff]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["fixtures"] is False
+    assert report["player_streams"] == [expected_player_row]
+    assert report["quote_sources"] == []
+    assert store.path.read_bytes() == original
+
+
 @pytest.mark.parametrize("command", ["audit", "audit-readiness"])
 def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys, command):
     data = capture_data()

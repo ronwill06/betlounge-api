@@ -65,6 +65,10 @@ def test_read_only_store_reads_legacy_archive_without_migrating_it(tmp_path):
     assert reader.player_prop_captures_before(
         source="fixture-book", as_of=TIP + timedelta(hours=9), include_fixtures=True,
     ) == ()
+    with reader.read_snapshot() as frozen:
+        inventory = frozen.inventory_before(as_of=TIP + timedelta(hours=9), include_fixtures=True)
+    assert len(inventory["player_streams"]) == 1
+    assert inventory["quote_sources"] == []
     with pytest.raises(sqlite3.OperationalError, match="readonly"):
         reader.append(*capture(version=2, hours=8))
     assert s.path.read_bytes() == original
