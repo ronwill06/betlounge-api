@@ -58,6 +58,7 @@ class PairedPropUncertainty:
 class PairedPropReliability:
     market: tuple[CalibrationBin, ...]
     empirical: tuple[CalibrationBin, ...]
+    smoothed_empirical: tuple[CalibrationBin, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -200,9 +201,13 @@ def compare_ready_player_prop_empirical(
 
     reliability = None
     if with_reliability:
+        smoothed_bins = (
+            calibration_bins(zip(smoothed, labels, strict=True)) if with_smoothing else None
+        )
         reliability = PairedPropReliability(
             market=calibration_bins(zip(market, labels, strict=True)),
             empirical=calibration_bins(zip(empirical, labels, strict=True)),
+            smoothed_empirical=smoothed_bins,
         )
     smoothing_uncertainty = None
     if with_smoothing and with_uncertainty:

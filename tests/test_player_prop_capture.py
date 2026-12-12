@@ -1075,6 +1075,7 @@ def test_cli_paired_reliability_reports_observed_rates_and_empty_bins(paired_gam
     args = [*args, "--paired-reliability"]
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert set(report["reliability"]) == {"market", "empirical"}
     market = report["reliability"]["market"]
     empirical = report["reliability"]["empirical"]
     assert len(market) == len(empirical) == 10
@@ -1104,6 +1105,33 @@ def test_cli_paired_reliability_reports_observed_rates_and_empty_bins(paired_gam
         for bucket in curve:
             assert bucket["count"] == 0
             assert bucket["mean_probability"] is bucket["observed_win_rate"] is None
+
+
+def test_cli_smoothed_reliability_bins_use_the_same_holdout(paired_game_audit, capsys):
+    args, _, _ = paired_game_audit
+    args = [*args, "--paired-smoothing", "--paired-reliability"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    bins = report["reliability"]["smoothed_empirical"]
+    assert len(bins) == 10
+    assert sum(bucket["count"] for bucket in bins) == report["scored_count"] == 6
+    assert bins[5]["count"] == 4
+    assert bins[5]["observed_win_rate"] == 0.75
+    assert bins[7] == {
+        "lower": 0.7, "upper": 0.8, "count": 2,
+        "mean_probability": 0.75, "observed_win_rate": 1,
+    }
+    assert bins[9]["count"] == 0
+    assert report["reliability"]["empirical"][9]["count"] == 2
+
+    args[args.index("--empirical-min-samples") + 1] = "3"
+    assert main(args) == 0
+    empty = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert empty["scored_count"] == 0
+    bins = empty["reliability"]["smoothed_empirical"]
+    assert len(bins) == 10
+    assert all(bucket["count"] == 0 for bucket in bins)
+    assert all(bucket["mean_probability"] is bucket["observed_win_rate"] is None for bucket in bins)
 
 
 def test_cli_smoothing_moves_certain_forecasts_toward_half(paired_game_audit, capsys):
