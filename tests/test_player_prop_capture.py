@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from math import log
+from stat import S_IMODE
 
 import pytest
 
@@ -1142,6 +1143,71 @@ def test_decision_fingerprint_includes_common_lines_and_rejects_duplicate_rows(t
     captured = capsys.readouterr()
     assert not captured.out
     assert "Player-prop fingerprint failed" in captured.err
+
+
+def test_assemble_decisions_writes_new_private_audit_input(tmp_path, capsys):
+    decision, = capture_data()["decisions"]
+    first = {**decision, "line": 20.5}
+    retry = {**first, "as_of": datetime.fromisoformat(first["as_of"]).astimezone(
+        timezone(timedelta(hours=-8)),
+    ).isoformat()}
+    second = {**decision, "game_id": "nba:nba_stats:game:g2", "line": 18.5}
+    file_a, file_b, output = (tmp_path / name for name in ("a.json", "b.json", "combined.json"))
+    file_a.write_text(json.dumps([first]))
+    file_b.write_text(json.dumps([second, retry]))
+    db = tmp_path / "archive.sqlite3"
+    args = ["--db", str(db), "assemble-decisions", "--decisions", str(file_b), str(file_a),
+            "--output", str(output)]
+
+    assert main(args) == 0
+    assembled = json.loads(capsys.readouterr().out)
+    assert assembled.pop("input_files") == 2
+    assert assembled.pop("repeated_decisions") == 1
+    assert assembled["decisions"] == assembled["games"] == 2
+    assert not db.exists()
+    assert S_IMODE(output.stat().st_mode) == 0o600
+    content = output.read_bytes()
+    assert json.loads(content) == [first, second]
+    assert main(["fingerprint-decisions", "--decisions", str(output), "--decision-lines"]) == 0
+    assert json.loads(capsys.readouterr().out) == assembled
+
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "Player-prop assemble failed" in capsys.readouterr().err
+    assert output.read_bytes() == content
+
+    assert main([
+        "--db", str(db), "audit-readiness", "--decisions", str(output), "--decision-lines",
+        "--labels-as-of", (TIP + timedelta(hours=1)).isoformat(), "--source", "fixture-book",
+        "--max-quote-age-minutes", "30", "--fixtures",
+        "--expected-decisions-sha256", assembled["decisions_sha256"],
+    ]) == 0
+    audited = json.loads(capsys.readouterr().out)
+    assert audited["decisions"] == audited["missing_quotes"] == audited["missing_outcomes"] == 2
+
+
+@pytest.mark.parametrize("conflict", ["line", "schedule", "stream"])
+def test_assemble_decisions_rejects_conflicts_before_writing(tmp_path, capsys, conflict):
+    decision, = capture_data()["decisions"]
+    first = {**decision, "line": 20.5}
+    if conflict == "line":
+        second = {**first, "line": 21.5}
+    else:
+        second = {**first, "player_id": "nba:nba_stats:player:p2"}
+        if conflict == "schedule":
+            second["target_start"] = (TIP + timedelta(minutes=5)).isoformat()
+        else:
+            second["market"] = "rebounds"
+    file_a, file_b, output = (tmp_path / name for name in ("a.json", "b.json", "combined.json"))
+    file_a.write_text(json.dumps([first]))
+    file_b.write_text(json.dumps([second]))
+    with pytest.raises(SystemExit) as failure:
+        main(["assemble-decisions", "--decisions", str(file_a), str(file_b), "--output", str(output)])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "Player-prop assemble failed" in captured.err
+    assert not output.exists()
 
 
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):

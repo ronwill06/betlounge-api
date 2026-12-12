@@ -5,12 +5,12 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .endzone_player_props import DEFAULT_MARKET, ENDZONE_MARKETS
 from .historical_ingestion import _aware, _nonempty, _timestamp, sha256_rows
+from .private_files import write_new_private_file
 
 
 ENDPOINT = "https://mcp.endzoneapi.com/v1/get_player_props"
@@ -76,10 +76,7 @@ def download_snapshot(
                for row in data["props"]):
             raise CaptureWindowError("A provider capture timestamp is later than the observation.")
     digest = sha256_rows([snapshot])
-    with NamedTemporaryFile(dir=output.parent) as temporary:
-        temporary.write(raw)
-        temporary.flush()
-        os.link(temporary.name, output)
+    write_new_private_file(output, raw)
     result = {
         "observed_at": observed_at.isoformat(),
         "snapshot_sha256": digest,
