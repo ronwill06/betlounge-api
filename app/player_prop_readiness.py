@@ -150,19 +150,27 @@ def _empirical_forecasts(store, lines, *, include_fixtures, lookback, min_sample
     def history_cutoff(decision):
         return decision.as_of, decision.provider, decision.dataset
 
+    def history_key(row):
+        return row.sport, row.player_id, row.market
+
     for (as_of, provider, dataset), decisions in groupby(
         sorted(lines, key=history_cutoff), key=history_cutoff,
     ):
-        history = [
-            Observation(row.sport, row.game_id, row.player_id, row.market,
-                        row.game_start, row.available_at, row.value)
-            for row in store.point_in_time(
-                provider=provider, dataset=dataset, as_of=as_of, include_fixtures=include_fixtures,
-            )
-        ]
+        decisions = tuple(decisions)
+        histories = {history_key(decision): [] for decision in decisions}
+        for row in store.point_in_time(
+            provider=provider, dataset=dataset, as_of=as_of, include_fixtures=include_fixtures,
+        ):
+            history = histories.get(history_key(row))
+            if history is not None:
+                history.append(Observation(
+                    row.sport, row.game_id, row.player_id, row.market,
+                    row.game_start, row.available_at, row.value,
+                ))
         for decision in decisions:
             yield decision, empirical_forecast(
-                history, sport=decision.sport, player_id=decision.player_id, market=decision.market,
+                histories[history_key(decision)],
+                sport=decision.sport, player_id=decision.player_id, market=decision.market,
                 as_of=as_of, target_game_id=decision.game_id, line=lines[decision],
                 lookback=lookback, min_samples=min_samples,
             )
