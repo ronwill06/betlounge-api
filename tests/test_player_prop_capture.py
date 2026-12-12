@@ -1030,6 +1030,45 @@ def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_aud
         assert "Player-prop audit failed" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("boundary", ["start", "end"])
+def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundary):
+    decision, = capture_data()["decisions"]
+    early_at = TIP - timedelta(minutes=10)
+    late_at = TIP - timedelta(minutes=5)
+    early = {**decision, "as_of": early_at.isoformat(), "line": 20.5}
+    late = {
+        **decision, "as_of": late_at.isoformat(), "line": 18.5,
+        "player_id": "nba:nba_stats:player:p2",
+    }
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([late, early]))
+    db = tmp_path / "archive.sqlite3"
+    args = [
+        "--db", str(db), "audit-readiness", "--decisions", str(path),
+        "--labels-as-of", (TIP + timedelta(hours=1)).isoformat(),
+        "--source", "fixture-book", "--decision-lines",
+        "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+    start = late_at if boundary == "start" else early_at
+    end = TIP if boundary == "start" else late_at
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--decision-start", start.isoformat(), "--decision-end", end.isoformat()])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert captured.err == (
+        "Player-prop audit failed. The decision window splits decisions for the same game.\n"
+    )
+    assert not db.exists()
+
+    assert main([
+        *args, "--decision-start", early_at.isoformat(), "--decision-end", TIP.isoformat(),
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions"] == 2
+    assert report["decision_window"]["outside_count"] == 0
+
+
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):
     argv = arguments(tmp_path)
     assert main(argv) == 0

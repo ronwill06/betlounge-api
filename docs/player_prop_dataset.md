@@ -549,6 +549,12 @@ the original pregame timing rules for those decisions. The report records the
 UTC window and counts decisions outside it. An empty window gives zero
 coverage and null scores.
 
+Use the full predeclared decision file when comparing adjacent windows. The
+audit rejects a window that includes some decisions for a game and excludes
+others for that same game. This keeps a game's props together even when their
+original decision times differ. The check uses the records in the supplied
+file.
+
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen
 outcomes and each decision's exact matched line. The report includes Brier
