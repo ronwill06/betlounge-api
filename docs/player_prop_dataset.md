@@ -555,6 +555,21 @@ others for that same game. This keeps a game's props together even when their
 original decision times differ. The check uses the records in the supplied
 file.
 
+If the decisions were recorded in separate files, assemble them before the
+audit. Each input is an array of predeclared decisions with its own `line`.
+
+```sh
+python -m app.player_prop_capture assemble-decisions \
+  --decisions ~/.betlounge-private/game-a.json ~/.betlounge-private/game-b.json \
+  --output ~/.betlounge-private/player-decisions.json
+```
+
+The command writes a new private file and reports its fingerprint. It keeps
+one copy of identical repeat records and rejects conflicting decisions or
+lines for the same player and game, mixed data streams, and conflicting game
+schedules. It keeps decisions even when their quotes or outcomes are missing.
+Use the output with `audit-readiness --decision-lines`.
+
 To freeze the full decision list and exact lines before running the backtest,
 record the `decisions_sha256` from this command:
 

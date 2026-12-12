@@ -23,6 +23,7 @@ from .player_prop_readiness import (
     compare_ready_player_prop_empirical, score_ready_player_prop_market,
 )
 from .player_snapshot_store import PlayerSnapshotStore
+from .private_files import write_new_private_file
 
 
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
@@ -195,12 +196,12 @@ def _audit_inputs(
     }
 
 
-def _decision_digest(
+def _canonical_decision_rows(
     decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
     *, include_fixtures: bool,
-) -> str:
+) -> list[dict]:
     _validate_decisions(decisions, include_fixtures=include_fixtures)
-    rows = [{"format": DECISION_DIGEST_FORMAT}]
+    rows = []
     for decision in sorted(decisions, key=lambda item: item.key):
         row = asdict(decision)
         for field in ("target_start", "as_of", "schedule_available_at"):
@@ -209,20 +210,56 @@ def _decision_digest(
         # Treat equivalent positive and negative zero lines identically.
         row["line"] = _number(line, "line") or 0.0
         rows.append(row)
-    return sha256_rows(rows)
+    return rows
+
+
+def _decision_digest(rows: list[dict]) -> str:
+    return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *rows])
+
+
+def _decision_file_report(rows: list[dict]) -> dict:
+    return {
+        "format": DECISION_DIGEST_FORMAT,
+        "decisions": len(rows),
+        "games": len({row["game_id"] for row in rows}),
+        "decisions_sha256": _decision_digest(rows),
+    }
 
 
 def fingerprint_decisions(*, path: Path, line: float | None) -> dict:
     """Validate one decision stream and summarize it without reading the archive."""
     decisions, lines = _audit_inputs(path, line)
-    return {
-        "format": DECISION_DIGEST_FORMAT,
-        "decisions": len(decisions),
-        "games": len({decision.game_id for decision in decisions}),
-        "decisions_sha256": _decision_digest(
-            decisions, lines, include_fixtures=decisions[0].is_fixture,
-        ),
-    }
+    rows = _canonical_decision_rows(decisions, lines, include_fixtures=decisions[0].is_fixture)
+    return _decision_file_report(rows)
+
+
+def assemble_decisions(*, paths: list[Path], output: Path) -> dict:
+    """Combine predeclared decisions and their lines without reading quotes or outcomes."""
+    if not paths:
+        raise ValueError("provide at least one decision file")
+    by_key = {}
+    repeated = 0
+    for path in paths:
+        decisions, lines = _audit_inputs(path, None)
+        for decision in decisions:
+            entry = decision, lines[decision]
+            previous = by_key.get(decision.key)
+            if previous is None:
+                by_key[decision.key] = entry
+            elif previous == entry:
+                repeated += 1
+            else:
+                raise ValueError("conflicting decisions or lines for the same player and game")
+
+    lines = dict(by_key.values())
+    decisions = tuple(lines)
+    rows = _canonical_decision_rows(
+        decisions, lines, include_fixtures=decisions[0].is_fixture,
+    )
+    report = _decision_file_report(rows)
+    payload = json.dumps(rows, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    write_new_private_file(output, payload.encode("utf-8"))
+    return {**report, "input_files": len(paths), "repeated_decisions": repeated}
 
 
 def audit_quotes(
@@ -294,7 +331,8 @@ def audit_readiness(
         raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
     if expected_decisions_sha256 is not None:
-        digest = _decision_digest(decisions, lines, include_fixtures=include_fixtures)
+        rows = _canonical_decision_rows(decisions, lines, include_fixtures=include_fixtures)
+        digest = _decision_digest(rows)
         if digest != expected_decisions_sha256:
             raise DecisionDigestMismatchError("The decision file and lines do not match the expected digest.")
     input_count = len(decisions)
@@ -407,6 +445,11 @@ def main(argv=None) -> int:
     fingerprint_line.add_argument(
         "--decision-lines", action="store_true", help="Use the line on each decision",
     )
+    assemble = sub.add_parser(
+        "assemble-decisions", help="Combine private predeclared decision files with their original lines",
+    )
+    assemble.add_argument("--decisions", type=Path, nargs="+", required=True)
+    assemble.add_argument("--output", type=Path, required=True, help="New private JSON file")
     audit = sub.add_parser("audit", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -489,6 +532,8 @@ def main(argv=None) -> int:
             )
         elif args.command == "fingerprint-decisions":
             result = fingerprint_decisions(path=args.decisions, line=args.line)
+        elif args.command == "assemble-decisions":
+            result = assemble_decisions(paths=args.decisions, output=args.output)
         else:
             result = audit_readiness(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
