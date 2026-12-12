@@ -538,6 +538,22 @@ line from the quote or outcome archive.
 
 ### Joint backtest-readiness audit
 
+Before collecting quotes, check whether the archive has enough eligible
+player history for the empirical baseline:
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  audit-history --decisions ~/.betlounge-private/player-decisions.json --decision-lines
+```
+
+This read-only audit counts every supplied decision. It reports sufficient
+history, insufficient history, and sufficient history with every result
+equal to the line. It applies the same 30-game lookback, 10-game minimum,
+optional overrides, and strict pre-decision cutoff as the paired empirical
+comparison. It uses each original line and never needs target outcomes or
+quotes. A ready history count measures only the history side of coverage.
+
 After importing outcomes and paired prices, measure their overlap on the same
 explicit decision universe:
 

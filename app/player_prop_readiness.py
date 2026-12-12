@@ -8,7 +8,7 @@ from random import Random
 from typing import Iterable, Mapping
 
 from .player_prop_dataset import (
-    PlayerDecision, PlayerOutcomeCoverage, audit_player_outcome_coverage,
+    PlayerDecision, PlayerOutcomeCoverage, _validate_decisions, audit_player_outcome_coverage,
 )
 from .player_prop_features import OPPORTUNITY
 from .player_prop_market_benchmark import (
@@ -143,32 +143,15 @@ def score_ready_player_prop_market(
     )
 
 
-def compare_ready_player_prop_empirical(
-    store: PlayerSnapshotStore, readiness: PlayerPropBacktestReadiness, *,
-    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
-    with_uncertainty: bool = False, with_reliability: bool = False,
-    with_smoothing: bool = False,
-) -> ReadyPlayerPropEmpiricalComparison:
-    """Score the market and empirical history on the same decisive decisions."""
+def _empirical_forecasts(store, lines, *, include_fixtures, lookback, min_samples):
     if type(lookback) is not int or type(min_samples) is not int or not 1 <= min_samples <= lookback:
         raise ValueError("invalid sample requirements")
 
-    def history_cutoff(match):
-        decision = match[0]
+    def history_cutoff(decision):
         return decision.as_of, decision.provider, decision.dataset
 
-    game_ids, market, empirical, labels = [], [], [], []
-    smoothed = []
-    pushes = insufficient_history = all_push_history = 0
-    decisive = []
-    for decision, quote, actual in _matched_decisions(readiness):
-        if actual == quote.line:
-            pushes += 1
-        else:
-            decisive.append((decision, quote, actual))
-
-    for (as_of, provider, dataset), matches in groupby(
-        sorted(decisive, key=history_cutoff), key=history_cutoff,
+    for (as_of, provider, dataset), decisions in groupby(
+        sorted(lines, key=history_cutoff), key=history_cutoff,
     ):
         history = [
             Observation(row.sport, row.game_id, row.player_id, row.market,
@@ -177,28 +160,82 @@ def compare_ready_player_prop_empirical(
                 provider=provider, dataset=dataset, as_of=as_of, include_fixtures=include_fixtures,
             )
         ]
-        for decision, quote, actual in matches:
-            forecast = empirical_forecast(
+        for decision in decisions:
+            yield decision, empirical_forecast(
                 history, sport=decision.sport, player_id=decision.player_id, market=decision.market,
-                as_of=as_of, target_game_id=decision.game_id, line=quote.line,
+                as_of=as_of, target_game_id=decision.game_id, line=lines[decision],
                 lookback=lookback, min_samples=min_samples,
             )
-            if forecast is None:
-                insufficient_history += 1
-                continue
-            decisive_probability = forecast.probability_over + forecast.probability_under
-            if decisive_probability == 0:
-                all_push_history += 1
-                continue
-            empirical.append(forecast.probability_over / decisive_probability)
-            if with_smoothing:
-                # A Beta(1, 1) prior adds one over and one under after conditioning out pushes.
-                overs = forecast.probability_over * forecast.sample_size
-                decisive_games = decisive_probability * forecast.sample_size
-                smoothed.append((overs + 1) / (decisive_games + 2))
-            market.append(quote.over_probability)
-            labels.append(int(actual > quote.line))
-            game_ids.append(decision.game_id)
+
+
+def audit_player_prop_history(
+    store: PlayerSnapshotStore, decisions: tuple[PlayerDecision, ...], *,
+    line: float | Mapping[PlayerDecision, float],
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+) -> dict[str, int]:
+    """Count pregame empirical history coverage without quotes or target outcomes."""
+    _validate_decisions(decisions, include_fixtures=include_fixtures)
+    if isinstance(line, Mapping):
+        if set(line) != set(decisions):
+            raise ValueError("supply exactly one line per decision")
+        lines = line
+    else:
+        lines = dict.fromkeys(decisions, line)
+    insufficient = all_pushes = ready = 0
+    for _, forecast in _empirical_forecasts(
+        store, lines, include_fixtures=include_fixtures, lookback=lookback, min_samples=min_samples,
+    ):
+        if forecast is None:
+            insufficient += 1
+        elif forecast.probability_over + forecast.probability_under == 0:
+            all_pushes += 1
+        else:
+            ready += 1
+    return {
+        "decisions": len(decisions), "history_ready": ready,
+        "insufficient_history_count": insufficient, "all_push_history_count": all_pushes,
+        "lookback": lookback, "min_samples": min_samples,
+    }
+
+
+def compare_ready_player_prop_empirical(
+    store: PlayerSnapshotStore, readiness: PlayerPropBacktestReadiness, *,
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+    with_uncertainty: bool = False, with_reliability: bool = False,
+    with_smoothing: bool = False,
+) -> ReadyPlayerPropEmpiricalComparison:
+    """Score the market and empirical history on the same decisive decisions."""
+    game_ids, market, empirical, labels = [], [], [], []
+    smoothed = []
+    pushes = insufficient_history = all_push_history = 0
+    decisive = {}
+    for decision, quote, actual in _matched_decisions(readiness):
+        if actual == quote.line:
+            pushes += 1
+        else:
+            decisive[decision] = quote, actual
+
+    for decision, forecast in _empirical_forecasts(
+        store, {decision: quote.line for decision, (quote, _) in decisive.items()},
+        include_fixtures=include_fixtures, lookback=lookback, min_samples=min_samples,
+    ):
+        if forecast is None:
+            insufficient_history += 1
+            continue
+        decisive_probability = forecast.probability_over + forecast.probability_under
+        if decisive_probability == 0:
+            all_push_history += 1
+            continue
+        quote, actual = decisive[decision]
+        empirical.append(forecast.probability_over / decisive_probability)
+        if with_smoothing:
+            # A Beta(1, 1) prior adds one over and one under after conditioning out pushes.
+            overs = forecast.probability_over * forecast.sample_size
+            decisive_games = decisive_probability * forecast.sample_size
+            smoothed.append((overs + 1) / (decisive_games + 2))
+        market.append(quote.over_probability)
+        labels.append(int(actual > quote.line))
+        game_ids.append(decision.game_id)
 
     reliability = None
     if with_reliability:
