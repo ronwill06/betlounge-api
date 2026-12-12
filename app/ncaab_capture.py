@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -82,8 +83,7 @@ def audit_moneylines(
             raise ValueError("each decision requires a game ID and ISO-8601 timestamp")
         decisions.append(Decision(row["game_id"], instant(row["as_of"])))
     cutoff = max(d.as_of for d in decisions)
-    schedules = store.before(as_of=cutoff, include_fixtures=include_fixtures)
-    captures = store.moneyline_captures_before(
+    schedules, captures = store.moneyline_audit_inputs_before(
         source=source, as_of=cutoff, include_fixtures=include_fixtures,
     )
     coverage = audit_pregame_moneyline_coverage(
@@ -156,7 +156,7 @@ def main(argv=None) -> int:
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         elif args.command == "audit-moneylines":
             print(json.dumps(audit_moneylines(
-                args.decisions, SnapshotStore(args.db), source=args.source,
+                args.decisions, SnapshotStore(args.db, read_only=True), source=args.source,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
             )))
@@ -173,7 +173,8 @@ def main(argv=None) -> int:
         parser.exit(1, str(exc) + "\n")
     except HTTPError as exc:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
-    except (URLError, OSError, ValueError, KeyError, TypeError, OverflowError, argparse.ArgumentTypeError):
+    except (URLError, OSError, ValueError, KeyError, TypeError, OverflowError,
+            argparse.ArgumentTypeError, sqlite3.Error):
         # Avoid logging response bodies, credentials, or local manifest contents.
         parser.exit(1, "NCAAB operation failed. Check the private store, arguments and input schema.\n")
     return 0

@@ -262,3 +262,65 @@ def test_offline_moneyline_audit_applies_each_decision_cutoff(monkeypatch, tmp_p
     with pytest.raises(SystemExit) as failure:
         main([*args, "6"])
     assert failure.value.code == 1
+
+
+def moneyline_audit_args(tmp_path, archive, schedule):
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([{"game_id": schedule.game_id, "as_of": TIP.isoformat()}]))
+    return [
+        "--db", str(archive), "audit-moneylines", "--decisions", str(path),
+        "--source", "test-book", "--max-quote-age-minutes", "30",
+    ]
+
+
+def test_moneyline_audit_refuses_to_create_missing_archive(tmp_path, capsys):
+    archive = tmp_path / "missing-private" / "db.sqlite3"
+    schedule = snap(TIP - timedelta(days=1))
+    with pytest.raises(SystemExit) as failure:
+        main(moneyline_audit_args(tmp_path, archive, schedule))
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+    assert not archive.parent.exists()
+
+
+def test_moneyline_audit_reads_schedule_only_archive_without_migrating_it(tmp_path, capsys):
+    store = SnapshotStore(tmp_path / "private" / "archive #1?.sqlite3")
+    schedule = snap(TIP - timedelta(days=1))
+    assert store.append([schedule]) == 1
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP TABLE moneyline_captures")
+    original = store.path.read_bytes()
+
+    assert main(moneyline_audit_args(tmp_path, store.path, schedule)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["eligible_schedules"] == report["missing_quotes"] == 1
+    assert report["matched_quotes"] == 0
+    assert store.path.read_bytes() == original
+
+
+def test_moneyline_audit_reads_one_archive_state_during_concurrent_import(tmp_path, capsys, monkeypatch):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    assert store.append([schedule]) == 1
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    capture = make_quote_capture(schedule)
+    read_schedules = SnapshotStore._snapshot_rows_before
+
+    def read_then_import(db, cutoff, include_fixtures):
+        rows = read_schedules(db, cutoff, include_fixtures)
+        assert store.append_moneyline_capture(capture)
+        return rows
+
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    with monkeypatch.context() as patch:
+        patch.setattr(SnapshotStore, "_snapshot_rows_before", staticmethod(read_then_import))
+        assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["eligible_schedules"] == report["missing_quotes"] == 1
+    assert report["matched_quotes"] == 0
+
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["eligible_schedules"] == report["matched_quotes"] == 1
+    assert report["missing_quotes"] == 0
