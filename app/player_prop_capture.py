@@ -452,6 +452,11 @@ def main(argv=None) -> int:
     inspect.add_argument("--market-key", choices=ENDZONE_MARKETS, default=ENDZONE_DEFAULT_MARKET)
     inspect.add_argument("--decision-lead-minutes", type=int, required=True)
     inspect.add_argument("--max-quote-age-minutes", type=int, required=True)
+    archive = sub.add_parser(
+        "inspect-archive", help="List snapshot streams and quote sources before a cutoff",
+    )
+    archive.add_argument("--as-of", type=instant, required=True)
+    archive.add_argument("--fixtures", action="store_true")
     fingerprint = sub.add_parser(
         "fingerprint-decisions", help="Validate and hash a predeclared decision file and its lines",
     )
@@ -539,6 +544,9 @@ def main(argv=None) -> int:
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 market_key=args.market_key,
             )
+        elif args.command == "inspect-archive":
+            with _open_audit_archive(args.db).read_snapshot() as store:
+                result = store.inventory_before(as_of=args.as_of, include_fixtures=args.fixtures)
         elif args.command == "audit":
             result = audit_quotes(
                 db=args.db, path=args.decisions, source=args.source, line=args.line,

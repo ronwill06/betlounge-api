@@ -476,6 +476,21 @@ The original decision time still has to be strictly later than availability.
 
 ### Offline quote coverage audit
 
+Use the archive inventory to see which inputs you already have:
+
+```sh
+python -m app.player_prop_capture \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  inspect-archive --as-of 2026-12-11T10:03:05Z
+```
+
+The command lists player-stat streams and quote sources with version counts
+and the first and last availability times strictly before the cutoff. Use
+`--fixtures` for the fixture inventory. It reads an existing archive without
+changing it and works on older archives that contain only player stats. The
+counts describe imported snapshots, which can include revisions. Use the
+coverage audit to find how many original decisions actually match.
+
 Before fitting or comparing a model, audit one explicit array of the original
 `PlayerDecision` objects against the private quote archive. Choose the source,
 exact line, maximum acceptable quote age and fixture mode before running it.
