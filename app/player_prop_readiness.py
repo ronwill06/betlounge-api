@@ -16,7 +16,7 @@ from .player_prop_market_benchmark import (
     audit_pregame_player_prop_coverage,
 )
 from .player_snapshot_store import PlayerSnapshotStore
-from .probability_metrics import Metrics, metrics, percentile_95
+from .probability_metrics import CalibrationBin, Metrics, calibration_bins, metrics, percentile_95
 from .prop_forecasting import Observation, empirical_forecast
 
 
@@ -55,6 +55,12 @@ class PairedPropUncertainty:
 
 
 @dataclass(frozen=True)
+class PairedPropReliability:
+    market: tuple[CalibrationBin, ...]
+    empirical: tuple[CalibrationBin, ...]
+
+
+@dataclass(frozen=True)
 class ReadyPlayerPropEmpiricalComparison:
     matched_count: int
     push_count: int
@@ -66,6 +72,7 @@ class ReadyPlayerPropEmpiricalComparison:
     market: Metrics | None
     empirical: Metrics | None
     uncertainty: PairedPropUncertainty | None = None
+    reliability: PairedPropReliability | None = None
 
 
 def _paired_uncertainty(game_ids, market, empirical, labels) -> PairedPropUncertainty:
@@ -135,7 +142,7 @@ def score_ready_player_prop_market(
 def compare_ready_player_prop_empirical(
     store: PlayerSnapshotStore, readiness: PlayerPropBacktestReadiness, *,
     include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
-    with_uncertainty: bool = False,
+    with_uncertainty: bool = False, with_reliability: bool = False,
 ) -> ReadyPlayerPropEmpiricalComparison:
     """Score the market and empirical history on the same decisive decisions."""
     if type(lookback) is not int or type(min_samples) is not int or not 1 <= min_samples <= lookback:
@@ -182,6 +189,12 @@ def compare_ready_player_prop_empirical(
             labels.append(int(actual > quote.line))
             game_ids.append(decision.game_id)
 
+    reliability = None
+    if with_reliability:
+        reliability = PairedPropReliability(
+            market=calibration_bins(zip(market, labels, strict=True)),
+            empirical=calibration_bins(zip(empirical, labels, strict=True)),
+        )
     return ReadyPlayerPropEmpiricalComparison(
         matched_count=len(readiness.market_ready), push_count=pushes,
         insufficient_history_count=insufficient_history, all_push_history_count=all_push_history,
@@ -189,6 +202,7 @@ def compare_ready_player_prop_empirical(
         market=metrics(market, labels) if labels else None,
         empirical=metrics(empirical, labels) if labels else None,
         uncertainty=_paired_uncertainty(game_ids, market, empirical, labels) if with_uncertainty else None,
+        reliability=reliability,
     )
 
 

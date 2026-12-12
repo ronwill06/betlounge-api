@@ -5,6 +5,8 @@ from itertools import groupby
 from math import isfinite, log
 from typing import Iterable
 
+from .probability_metrics import CalibrationBin, calibration_bins
+
 METHOD = "ncaab_elo_v1"
 
 
@@ -157,34 +159,12 @@ def forecast(history: Iterable[FinalResult], game: Game, *, as_of: datetime,
 
 
 @dataclass(frozen=True)
-class CalibrationBin:
-    lower: float
-    upper: float
-    count: int
-    mean_probability: float | None
-    observed_win_rate: float | None
-
-
-@dataclass(frozen=True)
 class Evaluation:
     count: int
     missing_results: int
     brier_score: float | None
     log_loss: float | None
     bins: tuple[CalibrationBin, ...]
-
-
-def calibration_bins(forecasts: Iterable[tuple[float, int]]) -> tuple[CalibrationBin, ...]:
-    """Summarize fixed probability deciles, including empty bins."""
-    forecasts = tuple(forecasts)
-    bins = []
-    for i in range(10):
-        values = [(p, y) for p, y in forecasts if min(9, int(p * 10)) == i]
-        count = len(values)
-        bins.append(CalibrationBin(i / 10, (i + 1) / 10, count,
-                    sum(p for p, _ in values) / count if count else None,
-                    sum(y for _, y in values) / count if count else None))
-    return tuple(bins)
 
 
 def evaluate(history: Iterable[FinalResult], games: Iterable[Game], *,

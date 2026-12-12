@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite, log
 from statistics import quantiles
+from typing import Iterable
 
 
 @dataclass(frozen=True)
@@ -11,6 +12,30 @@ class Metrics:
     brier: float
     log_loss: float
     accuracy: float
+
+
+@dataclass(frozen=True)
+class CalibrationBin:
+    lower: float
+    upper: float
+    count: int
+    mean_probability: float | None
+    observed_win_rate: float | None
+
+
+def calibration_bins(forecasts: Iterable[tuple[float, int]]) -> tuple[CalibrationBin, ...]:
+    """Summarize fixed probability deciles, including empty bins."""
+    forecasts = tuple(forecasts)
+    bins = []
+    for i in range(10):
+        values = [(p, y) for p, y in forecasts if min(9, int(p * 10)) == i]
+        count = len(values)
+        bins.append(CalibrationBin(
+            i / 10, (i + 1) / 10, count,
+            sum(p for p, _ in values) / count if count else None,
+            sum(y for _, y in values) / count if count else None,
+        ))
+    return tuple(bins)
 
 
 def metrics(probabilities, labels) -> Metrics:

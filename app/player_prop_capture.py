@@ -241,13 +241,15 @@ def audit_readiness(
     line: float | None, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
     score_market: bool = False, compare_empirical: bool = False,
     empirical_lookback: int = 30, empirical_min_samples: int = 10,
-    paired_uncertainty: bool = False,
+    paired_uncertainty: bool = False, paired_reliability: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     quote_gaps: bool = False,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     if paired_uncertainty and not compare_empirical:
         raise ValueError("paired uncertainty requires an empirical comparison")
+    if paired_reliability and not compare_empirical:
+        raise ValueError("paired reliability requires an empirical comparison")
     if (decision_start is None) != (decision_end is None):
         raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
@@ -308,9 +310,12 @@ def audit_readiness(
             store, readiness, include_fixtures=include_fixtures,
             lookback=empirical_lookback, min_samples=empirical_min_samples,
             with_uncertainty=paired_uncertainty,
+            with_reliability=paired_reliability,
         ))
         if not paired_uncertainty:
             del comparison["uncertainty"]
+        if not paired_reliability:
+            del comparison["reliability"]
         result["empirical_comparison"] = comparison
     return result
 
@@ -379,6 +384,10 @@ def main(argv=None) -> int:
         "--paired-uncertainty", action="store_true",
         help="With --compare-empirical, bootstrap score differences by game",
     )
+    readiness.add_argument(
+        "--paired-reliability", action="store_true",
+        help="With --compare-empirical, report forecast reliability by probability decile",
+    )
     for audit_parser in (audit, readiness):
         audit_parser.add_argument(
             "--quote-gaps", action="store_true", help="Count the reasons pregame quotes did not match",
@@ -421,6 +430,7 @@ def main(argv=None) -> int:
                 empirical_lookback=args.empirical_lookback,
                 empirical_min_samples=args.empirical_min_samples,
                 paired_uncertainty=args.paired_uncertainty,
+                paired_reliability=args.paired_reliability,
                 decision_start=args.decision_start,
                 decision_end=args.decision_end,
                 quote_gaps=args.quote_gaps,

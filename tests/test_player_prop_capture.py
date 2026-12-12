@@ -831,13 +831,22 @@ def test_cli_scores_market_and_empirical_history_on_paired_decisions(tmp_path, c
     }
     assert sparse == paired
 
+    assert main([*paired_args, "--empirical-min-samples", "5", "--paired-reliability"]) == 0
+    with_bins = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    bins = with_bins.pop("reliability")
+    assert with_bins == paired
+    for curve in bins.values():
+        assert sum(bucket["count"] for bucket in curve) == 1
+        assert sum(bucket["observed_win_rate"] or 0 for bucket in curve) == 1
+
     with pytest.raises(SystemExit):
         main([*paired_args, "--empirical-min-samples", "6"])
     assert "Player-prop audit failed" in capsys.readouterr().err
 
-    with pytest.raises(SystemExit):
-        main([*args, frozen_cutoff, "--paired-uncertainty"])
-    assert "Player-prop audit failed" in capsys.readouterr().err
+    for flag in ("--paired-uncertainty", "--paired-reliability"):
+        with pytest.raises(SystemExit):
+            main([*args, frozen_cutoff, flag])
+        assert "Player-prop audit failed" in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -864,7 +873,7 @@ def paired_game_audit(tmp_path, capsys):
             })
             outcomes.append({
                 "GAME_ID": f"g{game}", "PLAYER_ID": player, "GAME_START": tip.isoformat(),
-                "PTS": 26, "MIN": 30,
+                "PTS": 18 if game == 5 else 26, "MIN": 30,
             })
     data["manifest"]["content_sha256"] = sha256_rows(data["rows"])
     argv = arguments(tmp_path)
@@ -916,6 +925,42 @@ def test_cli_uncertainty_resamples_whole_games_and_weights_paired_rows(paired_ga
     path.write_text(json.dumps(list(reversed(json.loads(path.read_text())))))
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["empirical_comparison"] == report
+
+
+def test_cli_paired_reliability_reports_observed_rates_and_empty_bins(paired_game_audit, capsys):
+    args, _, _ = paired_game_audit
+    args = [*args, "--paired-reliability"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    market = report["reliability"]["market"]
+    empirical = report["reliability"]["empirical"]
+    assert len(market) == len(empirical) == 10
+    assert sum(bucket["count"] for bucket in market) == report["scored_count"] == 6
+    assert sum(bucket["count"] for bucket in empirical) == report["scored_count"]
+    assert market[5] == {
+        "lower": 0.5, "upper": 0.6, "count": 6,
+        "mean_probability": 0.5, "observed_win_rate": pytest.approx(5 / 6),
+    }
+    assert empirical[5] == {
+        "lower": 0.5, "upper": 0.6, "count": 4, "mean_probability": 0.5, "observed_win_rate": 0.75,
+    }
+    assert empirical[9] == {
+        "lower": 0.9, "upper": 1, "count": 2, "mean_probability": 1, "observed_win_rate": 1,
+    }
+    assert empirical[0] == {
+        "lower": 0, "upper": 0.1, "count": 0, "mean_probability": None, "observed_win_rate": None,
+    }
+
+    args[args.index("--empirical-min-samples") + 1] = "3"
+    assert main(args) == 0
+    empty = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    assert empty["scored_count"] == 0
+    assert empty["market"] is empty["empirical"] is None
+    for curve in empty["reliability"].values():
+        assert len(curve) == 10
+        for bucket in curve:
+            assert bucket["count"] == 0
+            assert bucket["mean_probability"] is bucket["observed_win_rate"] is None
 
 
 def test_cli_scores_only_decisions_inside_the_holdout_window(paired_game_audit, capsys):
