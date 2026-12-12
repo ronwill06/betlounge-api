@@ -12,6 +12,7 @@ from .ncaab_calibration import (
     CalibrationMetrics, CalibrationReport, CalibrationWindow,
     WalkForwardCalibrationReport, pool_metrics,
 )
+from .ncaab_calibration_uncertainty import CalibrationScoreUncertainty, bootstrap_paired_score_blocks
 from .ncaab_forecasting import CalibrationBin, Game, calibration_bins, forecast, visible_results
 from .ncaab_ingestion import Snapshot, _aware, materialize
 from .ncaab_logistic import Decision, Metrics, metrics
@@ -231,6 +232,16 @@ class MoneylineAuditReliability:
 
 
 @dataclass(frozen=True)
+class MoneylineAuditUncertainty:
+    game_count: int
+    week_count: int
+    minimum_weeks: int
+    resamples: int
+    seed: int
+    intervals: CalibrationScoreUncertainty | None
+
+
+@dataclass(frozen=True)
 class PregameMoneylineCoverage:
     decision_count: int
     unavailable_schedule_ids: tuple[str, ...]
@@ -241,6 +252,7 @@ class PregameMoneylineCoverage:
     market_score: Metrics | None = None
     elo_score: Metrics | None = None
     reliability: MoneylineAuditReliability | None = None
+    uncertainty: MoneylineAuditUncertainty | None = None
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -263,12 +275,30 @@ def _audit_elo_probabilities(snapshots, cohort, pregame_games, *, include_fixtur
     return probabilities
 
 
+def _audit_uncertainty(cohort, market, elo, labels) -> MoneylineAuditUncertainty:
+    minimum_weeks, resamples, seed = 5, 2000, 0
+    by_week = defaultdict(list)
+    for match, market_p, elo_p, label in zip(cohort, market, elo, labels, strict=True):
+        week = _aware(match.decision.as_of).isocalendar()[:2]
+        by_week[week].append((market_p, elo_p, label))
+    week_count = len(by_week)
+    if week_count < minimum_weeks:
+        return MoneylineAuditUncertainty(len(cohort), week_count, minimum_weeks, 0, seed, None)
+
+    blocks = []
+    for week in sorted(by_week):
+        market_probs, elo_probs, outcomes = zip(*by_week[week])
+        blocks.append((metrics(market_probs, outcomes), metrics(elo_probs, outcomes)))
+    intervals = bootstrap_paired_score_blocks(tuple(blocks), resamples=resamples, seed=seed)
+    return MoneylineAuditUncertainty(len(cohort), week_count, minimum_weeks, resamples, seed, intervals)
+
+
 def audit_pregame_moneyline_coverage(
     snapshots: Iterable[Snapshot], decisions: Iterable[Decision],
     quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
     include_fixtures: bool = False, labels_as_of: datetime | None = None,
     score_market: bool = False, compare_elo: bool = False,
-    with_reliability: bool = False,
+    with_reliability: bool = False, with_uncertainty: bool = False,
 ) -> PregameMoneylineCoverage:
     """Audit pregame quotes and optionally score them against compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
@@ -281,6 +311,8 @@ def audit_pregame_moneyline_coverage(
         raise ValueError("Elo comparison requires market scoring")
     if with_reliability and not compare_elo:
         raise ValueError("paired reliability requires the Elo comparison")
+    if with_uncertainty and not compare_elo:
+        raise ValueError("paired uncertainty requires the Elo comparison")
     decisions = tuple(decisions)
     if labels_as_of is not None:
         labels_as_of = _aware(labels_as_of)
@@ -335,6 +367,7 @@ def audit_pregame_moneyline_coverage(
     market_score = None
     elo_score = None
     reliability = None
+    uncertainty = None
     if labels_as_of is not None:
         result_history = materialize(
             (row for game_id in matched_games for row in schedules[game_id]),
@@ -362,8 +395,13 @@ def audit_pregame_moneyline_coverage(
                         calibration_bins(zip(market, labels, strict=True)),
                         calibration_bins(zip(elo, labels, strict=True)),
                     )
+                if with_uncertainty:
+                    uncertainty = _audit_uncertainty(cohort, market, elo, labels)
+    if with_uncertainty and uncertainty is None:
+        uncertainty = _audit_uncertainty((), (), (), ())
 
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
-        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score, reliability,
+        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score,
+        reliability, uncertainty,
     )
