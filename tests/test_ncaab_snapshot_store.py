@@ -406,3 +406,52 @@ def test_moneyline_audit_market_scoring_requires_an_outcome_cutoff(tmp_path, cap
     assert failure.value.code == 2
     assert "--score-market requires --labels-as-of" in capsys.readouterr().err
     assert not archive.exists()
+
+
+def test_moneyline_audit_compares_elo_using_history_at_each_original_decision(tmp_path, capsys):
+    store = make_store(tmp_path)
+    first_decision = TIP - timedelta(minutes=20)
+    earlier_tip = TIP - timedelta(hours=4)
+    earlier_game = {"id": 8, "startDate": earlier_tip.isoformat(), "neutralSite": True}
+    first = snap(TIP - timedelta(days=1))
+    second = snap(TIP - timedelta(days=1), id=10)
+    completed = TIP + timedelta(hours=2)
+    assert store.append([
+        first, second,
+        snap(earlier_tip - timedelta(days=1), **earlier_game),
+        snap(first_decision, status="final", homePoints=75, awayPoints=70, **earlier_game),
+        snap(TIP, status="final", homePoints=70, awayPoints=75, **earlier_game),
+        snap(completed, status="final", homePoints=75, awayPoints=70),
+        snap(completed, id=10, status="final", homePoints=70, awayPoints=75),
+    ]) == 7
+    assert store.append_moneyline_capture(make_quote_capture(first, minutes=30))
+    assert store.append_moneyline_capture(make_quote_capture(second, version=2))
+    args = moneyline_audit_args(tmp_path, store.path, first)
+    (tmp_path / "decisions.json").write_text(json.dumps([
+        {"game_id": first.game_id, "as_of": first_decision.isoformat()},
+        {"game_id": second.game_id, "as_of": TIP.isoformat()},
+    ]))
+    cutoff = (completed + timedelta(minutes=1)).isoformat()
+    assert main([*args, "--labels-as-of", cutoff, "--score-market", "--compare-elo"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["market_score"]["count"] == report["outcomes"]["market_ready"] == 2
+    # No result was visible at the first decision. At the second only the original
+    # neutral-site home win was visible, adding 20 points to the ratings difference.
+    first_probability = 1 / (1 + 10 ** (-65 / 400))
+    second_probability = 1 / (1 + 10 ** (-85 / 400))
+    assert report["elo_score"] == pytest.approx({
+        "count": 2, "brier": ((1 - first_probability) ** 2 + second_probability ** 2) / 2,
+        "log_loss": -(log(first_probability) + log(1 - second_probability)) / 2,
+        "accuracy": 0.5,
+    })
+
+    assert main([
+        *args, "--labels-as-of", completed.isoformat(), "--score-market", "--compare-elo",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["elo_score"] is report["market_score"] is None
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--labels-as-of", cutoff, "--compare-elo"])
+    assert failure.value.code == 2
+    assert "--compare-elo requires --score-market" in capsys.readouterr().err

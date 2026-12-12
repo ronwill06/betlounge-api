@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import groupby
 from math import isfinite
 from typing import Iterable
 
@@ -11,7 +12,7 @@ from .ncaab_calibration import (
     CalibrationMetrics, CalibrationReport, CalibrationWindow,
     WalkForwardCalibrationReport, pool_metrics,
 )
-from .ncaab_forecasting import CalibrationBin, Game, calibration_bins, visible_results
+from .ncaab_forecasting import CalibrationBin, Game, calibration_bins, forecast, visible_results
 from .ncaab_ingestion import Snapshot, _aware, materialize
 from .ncaab_logistic import Decision, Metrics, metrics
 
@@ -232,17 +233,38 @@ class PregameMoneylineCoverage:
     gaps: MoneylineQuoteGaps = MoneylineQuoteGaps()
     outcomes: MoneylineOutcomeCoverage | None = None
     market_score: Metrics | None = None
+    elo_score: Metrics | None = None
 
     @property
     def eligible_schedule_count(self) -> int:
         return self.decision_count - len(self.unavailable_schedule_ids)
 
 
+def _score_audit_elo(snapshots, matches, pregame_games, scored_results, *, include_fixtures) -> Metrics:
+    labels = {result.game.game_id: int(result.home_won) for result in scored_results}
+    cohort = [match for match in matches if match.decision.game_id in labels]
+
+    def cutoff(match):
+        return _aware(match.decision.as_of)
+
+    probabilities, outcomes = [], []
+    for as_of, decisions in groupby(sorted(cohort, key=cutoff), key=cutoff):
+        history = materialize(snapshots, as_of=as_of, include_fixtures=include_fixtures)
+        for match in decisions:
+            game_id = match.decision.game_id
+            prediction = forecast(
+                history.finals, pregame_games[game_id], as_of=as_of, include_fixtures=include_fixtures,
+            )
+            probabilities.append(prediction.home_probability)
+            outcomes.append(labels[game_id])
+    return metrics(probabilities, outcomes)
+
+
 def audit_pregame_moneyline_coverage(
     snapshots: Iterable[Snapshot], decisions: Iterable[Decision],
     quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
     include_fixtures: bool = False, labels_as_of: datetime | None = None,
-    score_market: bool = False,
+    score_market: bool = False, compare_elo: bool = False,
 ) -> PregameMoneylineCoverage:
     """Audit pregame quotes and optionally score them against compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
@@ -251,6 +273,8 @@ def audit_pregame_moneyline_coverage(
         raise ValueError("fixture mode must be boolean")
     if score_market and labels_as_of is None:
         raise ValueError("market scoring requires an outcome cutoff")
+    if compare_elo and not score_market:
+        raise ValueError("Elo comparison requires market scoring")
     decisions = tuple(decisions)
     if labels_as_of is not None:
         labels_as_of = _aware(labels_as_of)
@@ -260,9 +284,14 @@ def audit_pregame_moneyline_coverage(
     if len(game_ids) != len(decisions):
         raise ValueError("one decision per game")
     schedules = defaultdict(list)
+    elo_history = []
     for snapshot in snapshots:
-        if snapshot.game_id in game_ids and snapshot.is_fixture == include_fixtures:
+        if snapshot.is_fixture != include_fixtures:
+            continue
+        if snapshot.game_id in game_ids:
             schedules[snapshot.game_id].append(snapshot)
+        if compare_elo:
+            elo_history.append(snapshot)
     by_game = defaultdict(list)
     for quote in quotes:
         if (quote.game_id in game_ids and quote.source == source
@@ -298,6 +327,7 @@ def audit_pregame_moneyline_coverage(
 
     outcomes = None
     market_score = None
+    elo_score = None
     if labels_as_of is not None:
         result_history = materialize(
             (row for game_id in matched_games for row in schedules[game_id]),
@@ -314,8 +344,12 @@ def audit_pregame_moneyline_coverage(
                 (quotes_by_game[result.game.game_id].home_probability for result in ready),
                 (int(result.home_won) for result in ready),
             )
+            if compare_elo:
+                elo_score = _score_audit_elo(
+                    elo_history, matched, matched_games, ready, include_fixtures=include_fixtures,
+                )
 
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
-        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score,
+        MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score,
     )

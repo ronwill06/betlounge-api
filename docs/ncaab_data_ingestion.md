@@ -44,9 +44,10 @@ download is not sufficient. Real captures and synthetic fixtures are isolated.
 
 A materialization must be replayed at each historical decision cutoff; using
 a late materialization for all earlier decisions could retrospectively remove
-games because of later schedule corrections. The existing Elo evaluator
-does not yet accept snapshot replay callbacks. Until that is wired, do not
-claim a strict historical benchmark on a revision-affected dataset.
+games because of later schedule corrections. The offline `audit-moneylines`
+command with `--compare-elo` uses per-decision snapshot replay when scoring
+the quote-matched games. Passing one late materialization to the standalone
+Elo evaluator still misses revisions that were visible at earlier decisions.
 
 ## Verification and remaining work
 
