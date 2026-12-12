@@ -233,3 +233,10 @@ exactly the `outcomes.market_ready` games. The audit normalizes the two
 inverse decimal prices to a home-win probability and reports sample count,
 Brier score, log loss and accuracy against the frozen outcomes. `market_score`
 is null when no games qualify. The scores describe the matched games only.
+
+With `--score-market`, add `--compare-elo` to score the default uncalibrated
+Elo baseline on those same games. Each forecast replays all archived results
+strictly before its original decision, including historical games outside the
+decision list. The separate label cutoff only selects the outcomes used for
+scoring. `elo_score` reports the same metrics as `market_score` and is null
+when no games qualify.
