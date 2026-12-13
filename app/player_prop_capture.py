@@ -190,7 +190,7 @@ def _audit_inputs(
 ) -> tuple[tuple[PlayerDecision, ...], float | dict[PlayerDecision, float]]:
     rows = json.loads(path.read_text(encoding="utf-8"))
     if line is not None:
-        return _decision_rows(rows), line
+        return _decision_rows(rows), _number(line, "line")
     if (not isinstance(rows, list) or not rows
             or any(not isinstance(row, dict) for row in rows)):
         raise ValueError("a nonempty decisions array is required")
@@ -342,6 +342,40 @@ def _readiness_by_month(
     ]
 
 
+def _select_decision_window(
+    decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
+    *, start: datetime | None, end: datetime | None,
+) -> tuple[tuple[PlayerDecision, ...], float | dict[PlayerDecision, float], dict | None]:
+    if (start is None) != (end is None):
+        raise ValueError("provide both decision window bounds")
+    if start is None or end is None:
+        return decisions, lines, None
+    _aware(start, "decision_start")
+    _aware(end, "decision_end")
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    if start >= end:
+        raise ValueError("the decision window must have positive duration")
+
+    selected = []
+    inside_games, outside_games = set(), set()
+    for decision in decisions:
+        game = (decision.sport, decision.game_id)
+        if start <= decision.as_of < end:
+            selected.append(decision)
+            inside_games.add(game)
+        else:
+            outside_games.add(game)
+    if inside_games & outside_games:
+        raise SplitDecisionWindowError("The decision window splits decisions for the same game.")
+    if isinstance(lines, dict):
+        lines = {decision: lines[decision] for decision in selected}
+    return tuple(selected), lines, {
+        "start_inclusive": start.isoformat(),
+        "end_exclusive": end.isoformat(),
+        "outside_count": len(decisions) - len(selected),
+    }
+
+
 def audit_readiness(
     *, db: Path, path: Path, labels_as_of: datetime, source: str,
     line: float | None, max_quote_age: timedelta, include_fixtures: bool, by_month: bool = False,
@@ -360,33 +394,17 @@ def audit_readiness(
         raise ValueError("paired reliability requires an empirical comparison")
     if paired_smoothing and not compare_empirical:
         raise ValueError("paired smoothing requires an empirical comparison")
-    if (decision_start is None) != (decision_end is None):
-        raise ValueError("provide both decision window bounds")
     decisions, lines = _audit_inputs(path, line)
     _verify_decision_digest(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
     )
-    input_count = len(decisions)
-    if decision_start is not None and decision_end is not None:
-        _aware(decision_start, "decision_start")
-        _aware(decision_end, "decision_end")
+    decisions, lines, window = _select_decision_window(
+        decisions, lines, start=decision_start, end=decision_end,
+    )
+    if decision_end is not None:
         _aware(labels_as_of, "labels_as_of")
-        if not decision_start < decision_end <= labels_as_of:
+        if decision_end.astimezone(timezone.utc) > labels_as_of.astimezone(timezone.utc):
             raise ValueError("the decision window must end by the label cutoff")
-        selected = []
-        inside_games, outside_games = set(), set()
-        for decision in decisions:
-            game = (decision.sport, decision.game_id)
-            if decision_start <= decision.as_of < decision_end:
-                selected.append(decision)
-                inside_games.add(game)
-            else:
-                outside_games.add(game)
-        if inside_games & outside_games:
-            raise SplitDecisionWindowError("The decision window splits decisions for the same game.")
-        decisions = tuple(selected)
-        if isinstance(lines, dict):
-            lines = {d: lines[d] for d in decisions}
     cutoff = max((decision.as_of for decision in decisions), default=None)
     comparison = None
     with _open_audit_archive(db).read_snapshot() as store:
@@ -426,12 +444,8 @@ def audit_readiness(
         "market_ready": len(readiness.market_ready),
         "efficiency_ready": len(readiness.efficiency_ready),
     }
-    if decision_start is not None and decision_end is not None:
-        result["decision_window"] = {
-            "start_inclusive": decision_start.astimezone(timezone.utc).isoformat(),
-            "end_exclusive": decision_end.astimezone(timezone.utc).isoformat(),
-            "outside_count": input_count - len(decisions),
-        }
+    if window is not None:
+        result["decision_window"] = window
     if by_month:
         result["by_month"] = _readiness_by_month(decisions, readiness)
     if quote_gaps:
@@ -519,12 +533,13 @@ def main(argv=None) -> int:
         audit_parser.add_argument(
             "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
         )
-    readiness.add_argument(
-        "--decision-start", type=instant, help="Inclusive decision cutoff; requires --decision-end",
-    )
-    readiness.add_argument(
-        "--decision-end", type=instant, help="Exclusive decision cutoff; requires --decision-start",
-    )
+    for window_parser in (history, readiness):
+        window_parser.add_argument(
+            "--decision-start", type=instant, help="Inclusive decision cutoff; requires --decision-end",
+        )
+        window_parser.add_argument(
+            "--decision-end", type=instant, help="Exclusive decision cutoff; requires --decision-start",
+        )
     readiness.add_argument("--source", required=True)
     readiness_line = readiness.add_mutually_exclusive_group(required=True)
     readiness_line.add_argument("--line", type=float)
@@ -598,12 +613,18 @@ def main(argv=None) -> int:
             _verify_decision_digest(
                 decisions, lines, expected=args.expected_decisions_sha256, include_fixtures=args.fixtures,
             )
+            _validate_decisions(decisions, include_fixtures=args.fixtures)
+            decisions, lines, window = _select_decision_window(
+                decisions, lines, start=args.decision_start, end=args.decision_end,
+            )
             with _open_audit_archive(args.db).read_snapshot() as store:
                 result = audit_player_prop_history(
                     store, decisions, line=lines, include_fixtures=args.fixtures,
                     lookback=args.empirical_lookback, min_samples=args.empirical_min_samples,
                     by_month=args.by_month,
                 )
+            if window is not None:
+                result["decision_window"] = window
             if args.expected_decisions_sha256 is not None:
                 result = {**result, "decisions_sha256": args.expected_decisions_sha256}
         elif args.command == "fingerprint-decisions":

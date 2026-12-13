@@ -829,6 +829,45 @@ def test_history_audit_uses_predecision_revisions_without_quotes_or_target_outco
     ]
     assert monthly_report == {**report, "decisions": 5, "insufficient_history_count": 3}
 
+    window_args = [*args, "--decision-lines", "--by-month"]
+    assert main([
+        *window_args, "--decision-start", boundary["as_of"], "--decision-end", decision["as_of"],
+    ]) == 0
+    selected = json.loads(capsys.readouterr().out)
+    assert selected.pop("by_month") == [
+        {"month": "2026-11", "decisions": 1, "history_ready": 0,
+         "insufficient_history_count": 1, "all_push_history_count": 0},
+    ]
+    assert selected.pop("decision_window") == {
+        "start_inclusive": "2026-11-01T00:00:00+00:00",
+        "end_exclusive": latest_at.isoformat(), "outside_count": 4,
+    }
+    assert selected == {**report, "decisions": 1, "history_ready": 0, "all_push_history_count": 0}
+
+    assert main([
+        *window_args, "--decision-start", decision["as_of"], "--decision-end", TIP.isoformat(),
+    ]) == 0
+    selected = json.loads(capsys.readouterr().out)
+    assert selected["history_ready"] == 1
+    assert selected["insufficient_history_count"] == 1
+    assert selected["all_push_history_count"] == 1
+
+    assert main([
+        *window_args, "--decision-start", TIP.isoformat(),
+        "--decision-end", (TIP + timedelta(minutes=1)).isoformat(),
+    ]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["decisions"] == empty["history_ready"] == 0
+    assert empty["decision_window"]["outside_count"] == 5
+    assert empty["by_month"] == []
+
+    path.write_text(json.dumps(decisions))
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--line", "nan", "--decision-start", TIP.isoformat(),
+              "--decision-end", (TIP + timedelta(minutes=1)).isoformat()])
+    assert failure.value.code == 1
+    assert "Player-prop audit failed" in capsys.readouterr().err
+
 
 @pytest.mark.parametrize("command", ["audit", "audit-readiness"])
 def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys, command):
@@ -1316,7 +1355,8 @@ def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_aud
 
 
 @pytest.mark.parametrize("boundary", ["start", "end"])
-def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundary):
+@pytest.mark.parametrize("command", ["audit-readiness", "audit-history"])
+def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundary, command):
     decision, = capture_data()["decisions"]
     early_at = TIP - timedelta(minutes=10)
     late_at = TIP - timedelta(minutes=5)
@@ -1329,11 +1369,11 @@ def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundar
     path.write_text(json.dumps([late, early]))
     db = tmp_path / "archive.sqlite3"
     args = [
-        "--db", str(db), "audit-readiness", "--decisions", str(path),
-        "--labels-as-of", (TIP + timedelta(hours=1)).isoformat(),
-        "--source", "fixture-book", "--decision-lines",
-        "--max-quote-age-minutes", "30", "--fixtures",
+        "--db", str(db), command, "--decisions", str(path), "--decision-lines", "--fixtures",
     ]
+    if command == "audit-readiness":
+        args += ["--labels-as-of", (TIP + timedelta(hours=1)).isoformat(),
+                 "--source", "fixture-book", "--max-quote-age-minutes", "30"]
     start = late_at if boundary == "start" else early_at
     end = TIP if boundary == "start" else late_at
     with pytest.raises(SystemExit) as failure:
@@ -1355,7 +1395,8 @@ def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundar
     assert report["decision_window"]["outside_count"] == 0
 
 
-def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp_path, capsys):
+@pytest.mark.parametrize("command", ["audit-readiness", "audit-history"])
+def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp_path, capsys, command):
     original, = capture_data()["decisions"]
     later = {**original, "game_id": "nba:nba_stats:game:g2"}
     for field in ("target_start", "as_of", "schedule_available_at"):
@@ -1384,11 +1425,13 @@ def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp
     assert json.loads(capsys.readouterr().out) == registered
 
     audit = [
-        "--db", str(archive), "audit-readiness", "--decisions", str(path), "--decision-lines",
-        "--labels-as-of", (TIP + timedelta(hours=1)).isoformat(), "--source", "fixture-book",
-        "--max-quote-age-minutes", "30", "--fixtures", "--expected-decisions-sha256", digest,
+        "--db", str(archive), command, "--decisions", str(path), "--decision-lines",
+        "--fixtures", "--expected-decisions-sha256", digest,
         "--decision-start", original["as_of"], "--decision-end", TIP.isoformat(),
     ]
+    if command == "audit-readiness":
+        audit += ["--labels-as-of", (TIP + timedelta(hours=1)).isoformat(),
+                  "--source", "fixture-book", "--max-quote-age-minutes", "30"]
     decisions[0]["line"] = 19.5
     path.write_text(json.dumps(decisions))
     with pytest.raises(SystemExit) as failure:
