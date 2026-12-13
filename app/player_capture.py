@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import sqlite3
 
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_prop_dataset import (
@@ -14,6 +15,10 @@ from .player_snapshot_store import PlayerSnapshotStore
 
 
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
+
+
+class OutcomeArchiveError(ValueError):
+    """The existing player archive could not be opened for the outcome audit."""
 
 
 def instant(value: str) -> datetime:
@@ -89,9 +94,15 @@ def audit_outcomes(
     if (not isinstance(rows, list) or not rows
             or any(not isinstance(row, dict) for row in rows)):
         raise ValueError("coverage audit requires a nonempty decisions array")
+    decisions = tuple(_decision(row) for row in rows)
+    try:
+        store = PlayerSnapshotStore(db, read_only=True)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise OutcomeArchiveError(
+            "Cannot read the existing private player archive. Check the --db path and permissions."
+        ) from exc
     coverage = audit_player_outcome_coverage(
-        PlayerSnapshotStore(db), tuple(_decision(row) for row in rows),
-        labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+        store, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
     )
     return {
         "labels_as_of": coverage.labels_as_of.isoformat(),
@@ -116,7 +127,7 @@ def main(argv=None) -> int:
     nflverse.add_argument("--observed-at", type=instant, required=True)
     nflverse.add_argument("--version", type=int, required=True)
     nflverse.add_argument("--fixtures", action="store_true")
-    audit = subparsers.add_parser("audit-outcomes")
+    audit = subparsers.add_parser("audit-outcomes", help="Audit outcomes in an existing private archive")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--labels-as-of", type=instant, required=True)
     audit.add_argument("--fixtures", action="store_true")
@@ -136,8 +147,10 @@ def main(argv=None) -> int:
                 include_fixtures=args.fixtures,
             )
         print(json.dumps(result, sort_keys=True))
+    except OutcomeArchiveError as exc:
+        parser.exit(1, f"Player-data audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
-            json.JSONDecodeError, argparse.ArgumentTypeError):
+            json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):
         action = "import" if args.command == "import-nflverse-weekly" else "audit"
         parser.exit(1, f"Player-data {action} failed. Check the private files and input schema.\n")
     return 0

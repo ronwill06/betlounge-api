@@ -196,6 +196,10 @@ pregame decision are quarantined as temporal conflicts rather than accepted
 as labels. The command builds no features, fits no model, makes no network
 requests and prints no player or game identifiers.
 
+The audit opens an existing archive read-only. It also supports older
+player-stat archives created before quote storage. A missing or invalid
+database path stops the audit without creating or migrating a database.
+
 Run this alongside the separate quote-coverage audit. A decision needs both a
 verified outcome and a valid point-in-time price before it can enter a market
 backtest. Missing values remain explicit and are never imputed.
