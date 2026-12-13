@@ -291,7 +291,7 @@ def audit_moneylines(
     paired_uncertainty: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None, fingerprint_archive: bool = False,
-    expected_archive_sha256: str | None = None,
+    expected_archive_sha256: str | None = None, by_month: bool = False,
 ) -> dict:
     """Report coverage on explicit historical decisions in an optional holdout window."""
     if (decision_start is None) != (decision_end is None):
@@ -325,7 +325,7 @@ def audit_moneylines(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
         labels_as_of=labels_as_of, score_market=score_market, compare_elo=compare_elo,
-        with_reliability=paired_reliability, with_uncertainty=paired_uncertainty,
+        with_reliability=paired_reliability, with_uncertainty=paired_uncertainty, by_month=by_month,
     )
     result = {
         "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
@@ -344,6 +344,8 @@ def audit_moneylines(
         result["archive_digest_format"] = ARCHIVE_DIGEST_FORMAT
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
+    if by_month:
+        result["by_month"] = [asdict(month) for month in coverage.by_month]
     if coverage.outcomes is not None:
         result["outcomes"] = {
             **asdict(coverage.outcomes), "labels_as_of": coverage.outcomes.labels_as_of.isoformat(),
@@ -405,6 +407,7 @@ def main(argv=None) -> int:
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--quote-gaps", action="store_true", help="Count why pregame quotes did not match")
+    audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
     audit.add_argument("--score-market", action="store_true", help="Score matched quotes with --labels-as-of")
     audit.add_argument("--compare-elo", action="store_true", help="Compare Elo on the --score-market cohort")
@@ -497,6 +500,7 @@ def main(argv=None) -> int:
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,
                 fingerprint_archive=args.fingerprint_archive, expected_archive_sha256=args.expected_archive_sha256,
+                by_month=args.by_month,
             )))
         else:
             store = SnapshotStore(args.db)

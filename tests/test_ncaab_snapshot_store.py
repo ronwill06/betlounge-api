@@ -627,6 +627,62 @@ def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, ca
     assert capsys.readouterr().out == ""
 
 
+def test_moneyline_audit_reports_monthly_coverage_for_selected_decisions(tmp_path, capsys):
+    store = make_store(tmp_path)
+    dec_start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    label_cutoff = TIP + timedelta(hours=3)
+    first, second = (snap(TIP - timedelta(days=1), id=game_id) for game_id in (9, 11))
+    unquoted = snap(dec_start - timedelta(days=1), id=10)
+    assert store.append([first, second, unquoted]) == 3
+    for version, schedule in enumerate((first, second), 1):
+        assert store.append_moneyline_capture(make_quote_capture(schedule, version=version))
+    score = {"status": "final", "homePoints": 75, "awayPoints": 70}
+    assert store.append([
+        snap(label_cutoff - timedelta(seconds=1), id=9, **score),
+        snap(label_cutoff, id=11, **score),
+    ]) == 2
+    args = moneyline_audit_args(tmp_path, store.path, first)
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([
+        {"game_id": second.game_id, "as_of": TIP.isoformat()},
+        {"game_id": "cbbd:99", "as_of": "2026-11-30T15:59:59-08:00"},
+        {"game_id": first.game_id, "as_of": TIP.isoformat()},
+        {"game_id": unquoted.game_id, "as_of": "2026-11-30T16:00:00-08:00"},
+    ]))
+
+    assert main([*args, "--by-month"]) == 0
+    rows = json.loads(capsys.readouterr().out)["by_month"]
+    november = {
+        "month": "2026-11", "decisions": 1, "eligible_schedules": 0, "unavailable_schedules": 1,
+        "matched_quotes": 0, "missing_quotes": 0, "market_ready": None,
+        "missing_or_incompatible_outcomes": None,
+    }
+    december = {
+        **november, "month": "2026-12", "decisions": 3, "eligible_schedules": 3,
+        "unavailable_schedules": 0, "matched_quotes": 2, "missing_quotes": 1,
+    }
+    assert rows == [november, december]
+
+    scored = [*args, "--by-month", "--labels-as-of", label_cutoff.isoformat(), "--score-market"]
+    assert main(scored) == 0
+    report = json.loads(capsys.readouterr().out)
+    december = {**december, "market_ready": 1, "missing_or_incompatible_outcomes": 1}
+    assert report["by_month"] == [
+        {**november, "market_ready": 0, "missing_or_incompatible_outcomes": 0}, december,
+    ]
+    assert report["market_score"]["count"] == report["outcomes"]["market_ready"] == 1
+
+    assert main([*scored, "--decision-start", dec_start.isoformat(),
+                 "--decision-end", label_cutoff.isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["by_month"] == [december]
+    assert report["decision_window"]["outside_count"] == 1
+
+    assert main([*scored, "--decision-start", (TIP + timedelta(seconds=1)).isoformat(),
+                 "--decision-end", label_cutoff.isoformat()]) == 0
+    assert json.loads(capsys.readouterr().out)["by_month"] == []
+
+
 def test_moneyline_audit_market_scoring_requires_an_outcome_cutoff(tmp_path, capsys):
     archive = tmp_path / "missing.sqlite3"
     schedule = snap(TIP - timedelta(days=1))
