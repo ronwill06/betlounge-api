@@ -907,23 +907,25 @@ def test_cli_matches_predeclared_lines_at_each_decision_cutoff(tmp_path, capsys,
 
     decisions[0]["line"] = 22.5
     path.write_text(json.dumps(decisions))
-    assert main([*args, "--quote-gaps"]) == 0
+    assert main([*args, "--quote-gaps", "--by-month"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert (report["matched_quotes"], report["missing_quotes"]) == (1, 2)
     assert report["quote_gaps"] == {
         "no_visible_quote": 1, "different_line_only": 1, "stale_exact_line": 0,
     }
+    assert report["by_month"][0]["quote_gaps"] == report["quote_gaps"]
 
     # The available market snapshot has timely availability but an older quoted timestamp.
     decisions[0]["line"] = 20.5
     path.write_text(json.dumps(decisions))
     args[args.index("--max-quote-age-minutes") + 1] = "25"
-    assert main([*args, "--quote-gaps"]) == 0
+    assert main([*args, "--quote-gaps", "--by-month"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["missing_quotes"] == 3
     assert report["quote_gaps"] == {
         "no_visible_quote": 1, "different_line_only": 0, "stale_exact_line": 2,
     }
+    assert report["by_month"][0]["quote_gaps"] == report["quote_gaps"]
 
     decisions[0].pop("line")
     path.write_text(json.dumps(decisions))
@@ -1389,6 +1391,18 @@ def test_quote_audit_reports_utc_months_with_and_without_matches(tmp_path, capsy
     ]
     assert report == totals
 
+    original["line"] = 21.5
+    path.write_text(json.dumps([at_midnight, original, before_midnight]))
+    assert main([*args, "--by-month", "--quote-gaps"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["quote_gaps"] == {
+        "no_visible_quote": 2, "different_line_only": 1, "stale_exact_line": 0,
+    }
+    assert [row["quote_gaps"] for row in report["by_month"]] == [
+        {"no_visible_quote": 1, "different_line_only": 0, "stale_exact_line": 0},
+        {"no_visible_quote": 1, "different_line_only": 1, "stale_exact_line": 0},
+    ]
+
 
 def test_quote_audit_uses_selected_decisions_and_older_quotes(paired_game_audit, capsys, monkeypatch):
     readiness_args, path, _ = paired_game_audit
@@ -1418,7 +1432,8 @@ def test_quote_audit_uses_selected_decisions_and_older_quotes(paired_game_audit,
     assert selected["decisions"] == selected["matched_quotes"] == selected["stored_captures"] == 1
     assert selected["missing_quotes"] == 0
     assert selected["by_month"] == [
-        {"month": "2026-11", "decisions": 1, "matched_quotes": 1, "missing_quotes": 0},
+        {"month": "2026-11", "decisions": 1, "matched_quotes": 1, "missing_quotes": 0,
+         "quote_gaps": {"no_visible_quote": 0, "different_line_only": 0, "stale_exact_line": 0}},
     ]
     assert reads == [start]
 

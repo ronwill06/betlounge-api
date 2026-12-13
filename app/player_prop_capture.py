@@ -18,7 +18,7 @@ from .historical_ingestion import (
 )
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_prop_dataset import PlayerDecision, _validate_decisions
-from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
+from .player_prop_market_benchmark import PlayerPropQuoteGaps, audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
     audit_player_prop_backtest_readiness, audit_player_prop_history,
@@ -312,6 +312,7 @@ def audit_quotes(
     coverage = audit_pregame_player_prop_coverage(
         decisions, quotes, source=source, line=lines,
         max_quote_age=max_quote_age, include_fixtures=include_fixtures,
+        quote_gaps_by_month=by_month and quote_gaps,
     )
     result = {
         "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
@@ -326,6 +327,7 @@ def audit_quotes(
     if by_month:
         matched = {match.decision for match in coverage.matched}
         result["by_month"] = _decision_counts_by_month(
+            quote_gaps=coverage.gaps_by_month if quote_gaps else None,
             decisions=decisions, matched_quotes=matched,
             missing_quotes=(decision for decision in decisions if decision not in matched),
         )
@@ -337,17 +339,23 @@ def audit_quotes(
 
 
 def _decision_counts_by_month(
+    *, quote_gaps: tuple[tuple[str, PlayerPropQuoteGaps], ...] | None = None,
     **cohorts: Iterable[PlayerDecision],
-) -> list[dict[str, int | str]]:
+) -> list[dict]:
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     for field, cohort in cohorts.items():
         for decision in cohort:
             month = decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
             counts[month][field] += 1
-    return [
+    report = [
         {"month": month, **{field: counts[month][field] for field in cohorts}}
         for month in sorted(counts)
     ]
+    if quote_gaps is not None:
+        gaps_by_month = dict(quote_gaps)
+        for row in report:
+            row["quote_gaps"] = asdict(gaps_by_month.get(row["month"], PlayerPropQuoteGaps()))
+    return report
 
 
 def _select_decision_window(
@@ -426,6 +434,7 @@ def audit_readiness(
             store, decisions, quotes, labels_as_of=labels_as_of,
             source=source, line=lines, max_quote_age=max_quote_age,
             include_fixtures=include_fixtures,
+            quote_gaps_by_month=by_month and quote_gaps,
         )
         if compare_empirical:
             comparison = asdict(compare_ready_player_prop_empirical(
@@ -456,6 +465,7 @@ def audit_readiness(
         result["decision_window"] = window
     if by_month:
         result["by_month"] = _decision_counts_by_month(
+            quote_gaps=quote_coverage.gaps_by_month if quote_gaps else None,
             decisions=decisions,
             matched_outcomes=(match.decision for match in outcomes.matched),
             matched_quotes=(match.decision for match in quote_coverage.matched),

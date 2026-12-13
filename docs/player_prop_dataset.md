@@ -542,6 +542,9 @@ decision. `different_line_only` means quotes were visible, all at other lines.
 `stale_exact_line` means an exact-line quote was visible and every visible
 exact-line quote exceeded the age limit. The counts sum to missing quotes.
 A quote recorded at or after a decision cannot affect its reason.
+Combine `--quote-gaps` with `--by-month` to get the same reason counts
+for each UTC decision month in the selected window. Months with all
+quotes matched report zero for each reason.
 
 To audit different lines on the same slate, add a finite numeric `line` to
 each item in the decisions JSON and use `--decision-lines` in place of

@@ -1,8 +1,8 @@
 """Offline comparison with paired pregame player-prop prices."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Iterable, Mapping
 
@@ -74,12 +74,13 @@ class PregamePlayerPropCoverage:
     missing_quote_keys: tuple[tuple[str, str, str], ...]
     matched: tuple[PregamePlayerPropMatch, ...]
     gaps: PlayerPropQuoteGaps = PlayerPropQuoteGaps()
+    gaps_by_month: tuple[tuple[str, PlayerPropQuoteGaps], ...] = ()
 
 
 def audit_pregame_player_prop_coverage(
     decisions: Iterable[PlayerDecision], quotes: Iterable[PlayerPropQuote], *,
     source: str, line: float | Mapping[PlayerDecision, float], max_quote_age: timedelta,
-    include_fixtures: bool = False,
+    include_fixtures: bool = False, quote_gaps_by_month: bool = False,
 ) -> PregamePlayerPropCoverage:
     """Audit exact-line quote coverage at each original pregame decision.
 
@@ -116,7 +117,8 @@ def audit_pregame_player_prop_coverage(
             by_market[key].append(quote)
 
     missing, matched = [], []
-    no_visible_quote = different_line_only = stale_exact_line = 0
+    gap_counts: Counter[str] = Counter()
+    monthly_gaps: dict[str, Counter[str]] = defaultdict(Counter)
     for decision in sorted(
         decisions, key=lambda item: (item.as_of, item.game_id, item.player_id, item.market),
     ):
@@ -134,16 +136,21 @@ def audit_pregame_player_prop_coverage(
                 candidate.line for candidate in candidates if candidate.available_at < decision.as_of
             }
             if requested_line in visible_lines:
-                stale_exact_line += 1
+                reason = "stale_exact_line"
             elif visible_lines:
-                different_line_only += 1
+                reason = "different_line_only"
             else:
-                no_visible_quote += 1
+                reason = "no_visible_quote"
+            gap_counts[reason] += 1
+            if quote_gaps_by_month:
+                month = decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
+                monthly_gaps[month][reason] += 1
         else:
             matched.append(PregamePlayerPropMatch(decision, quote))
     return PregamePlayerPropCoverage(
         len(decisions), tuple(missing), tuple(matched),
-        PlayerPropQuoteGaps(no_visible_quote, different_line_only, stale_exact_line),
+        PlayerPropQuoteGaps(**gap_counts),
+        tuple((month, PlayerPropQuoteGaps(**counts)) for month, counts in sorted(monthly_gaps.items())),
     )
 
 
