@@ -46,8 +46,10 @@ A materialization must be replayed at each historical decision cutoff; using
 a late materialization for all earlier decisions could retrospectively remove
 games because of later schedule corrections. The offline `audit-moneylines`
 command with `--compare-elo` uses per-decision snapshot replay when scoring
-the quote-matched games. Passing one late materialization to the standalone
-Elo evaluator still misses revisions that were visible at earlier decisions.
+the quote-matched games. Games that share a decision cutoff reuse the
+materialized history and the Elo ratings for their season. Passing one late
+materialization to the standalone Elo evaluator still misses revisions that
+were visible at earlier decisions.
 
 ## Verification and remaining work
 

@@ -13,7 +13,7 @@ from .ncaab_calibration import (
     WalkForwardCalibrationReport, pool_metrics,
 )
 from .ncaab_calibration_uncertainty import CalibrationScoreUncertainty, bootstrap_paired_score_blocks
-from .ncaab_forecasting import CalibrationBin, Game, calibration_bins, forecast, visible_results
+from .ncaab_forecasting import CalibrationBin, Game, calibration_bins, forecast_many, visible_results
 from .ncaab_ingestion import Snapshot, _aware, materialize
 from .ncaab_logistic import Decision, Metrics, metrics
 
@@ -266,12 +266,11 @@ def _audit_elo_probabilities(snapshots, cohort, pregame_games, *, include_fixtur
     probabilities = {}
     for as_of, decisions in groupby(sorted(cohort, key=cutoff), key=cutoff):
         history = materialize(snapshots, as_of=as_of, include_fixtures=include_fixtures)
-        for match in decisions:
-            game_id = match.decision.game_id
-            prediction = forecast(
-                history.finals, pregame_games[game_id], as_of=as_of, include_fixtures=include_fixtures,
-            )
-            probabilities[game_id] = prediction.home_probability
+        predictions = forecast_many(
+            history.finals, (pregame_games[match.decision.game_id] for match in decisions),
+            as_of=as_of, include_fixtures=include_fixtures,
+        )
+        probabilities.update((prediction.game_id, prediction.home_probability) for prediction in predictions)
     return probabilities
 
 

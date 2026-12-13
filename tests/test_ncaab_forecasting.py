@@ -2,8 +2,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app import ncaab_forecasting
 from app.ncaab_forecasting import (
-    EloConfig, FinalResult, Game, evaluate, forecast, visible_results,
+    EloConfig, FinalResult, Game, evaluate, forecast, forecast_many, visible_results,
 )
 
 BASE = datetime(2025, 1, 1, tzinfo=timezone.utc)
@@ -121,3 +122,42 @@ def test_invalid_scores_and_timestamps():
 def test_invalid_elo_parameters():
     with pytest.raises(ValueError):
         EloConfig(k=0)
+
+
+def test_same_cutoff_forecasts_share_a_replay_per_season(monkeypatch):
+    past = game(1, id="original")
+    history = [
+        result(game(2, season=2026, home="B", away="A")),
+        result(past),
+        result(game(1, id="simultaneous", away="C")),
+        result(past, home=60, away=70, delay=72),
+        result(game(3, fixture=False)),
+    ]
+    targets = [game(4, id="x"), game(4, id="y", season=2026), game(4, id="z", away="C")]
+    cutoff = targets[0].start
+    expected = tuple(pred(history, game) for game in targets)
+    assert [p.historical_games for p in expected] == [2, 1, 2]
+
+    replay = ncaab_forecasting._replay_ratings
+    replays = []
+
+    def count_replay(rows, config):
+        replays.append([row.game.season for row in rows])
+        return replay(rows, config)
+
+    monkeypatch.setattr(ncaab_forecasting, "_replay_ratings", count_replay)
+    assert forecast_many(iter(history), iter(targets), as_of=cutoff, include_fixtures=True) == expected
+    assert replays == [[2025, 2025], [2026]]
+
+
+def test_batch_forecast_excludes_older_result_with_same_target_id():
+    earlier = game(1, id="rescheduled")
+    target = game(4, id=earlier.game_id)
+    other = game(4, id="other")
+    omitted, included = forecast_many(
+        [result(earlier)], [target, other], as_of=target.start, include_fixtures=True,
+    )
+    assert omitted.historical_games == 0
+    assert omitted.home_probability == 0.5
+    assert included.historical_games == 1
+    assert included.home_probability > 0.5
