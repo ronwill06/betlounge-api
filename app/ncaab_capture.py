@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, sha256_rows
 from .ncaab_quote_ingestion import normalize_moneyline_capture
-from .ncaab_ingestion import _aware, fetch_games, materialize
+from .ncaab_ingestion import MAX_BYTES, _aware, fetch_games, materialize, normalize_games
 from .ncaab_logistic import Decision
 from .ncaab_market_benchmark import audit_pregame_moneyline_coverage
 from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
@@ -76,6 +76,27 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
     return {
         "inserted": inserted, "quotes": len(capture.quotes),
         "available_at": manifest.available_at.isoformat(),
+    }
+
+
+def import_games(
+    path: Path, *, db: Path, observed_at: datetime, season: int,
+    membership_path: Path, include_fixtures: bool = False,
+) -> dict:
+    """Import a saved response with a caller-verified original observation time."""
+    observed_at = _aware(observed_at)
+    teams = membership(membership_path, season)
+    with path.open("rb") as capture:
+        raw = capture.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("saved capture exceeds the maximum response size")
+    snapshots = normalize_games(
+        json.loads(raw), observed_at=observed_at, d1_teams=teams, is_fixture=include_fixtures,
+    )
+    inserted = SnapshotStore(db).append(snapshots)
+    return {
+        "received": len(snapshots), "inserted": inserted,
+        "observed_at": observed_at.isoformat(), "fixtures": include_fixtures,
     }
 
 
@@ -252,6 +273,12 @@ def main(argv=None) -> int:
     capture.add_argument("--quota-db", type=Path, default=DEFAULT_ROOT / "api-quota.sqlite3")
     capture.add_argument("--cache-seconds", type=int, default=300)
     capture.add_argument("--reserve", type=int, default=0)
+    games = sub.add_parser("import-games", help="Import one saved CBBD games capture offline")
+    games.add_argument("--file", type=Path, required=True)
+    games.add_argument("--season", type=int, required=True)
+    games.add_argument("--membership", type=Path, required=True)
+    games.add_argument("--observed-at", type=instant, required=True, help="Original capture timestamp")
+    games.add_argument("--fixtures", action="store_true")
     moneylines = sub.add_parser("import-moneylines", help="Import validated prices from a local JSON file")
     moneylines.add_argument("--file", type=Path, required=True)
     fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
@@ -316,6 +343,11 @@ def main(argv=None) -> int:
             print(json.dumps({"received": len(rows), "inserted": inserted,
                               "cache_hit": response.cache_hit,
                               "observed_at": response.observed_at.isoformat()}))
+        elif args.command == "import-games":
+            print(json.dumps(import_games(
+                args.file, db=args.db, observed_at=args.observed_at, season=args.season,
+                membership_path=args.membership, include_fixtures=args.fixtures,
+            )))
         elif args.command == "import-moneylines":
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         elif args.command == "fingerprint-decisions":

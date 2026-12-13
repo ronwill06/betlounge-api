@@ -119,6 +119,52 @@ def test_mocked_capture_and_replay(monkeypatch, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["games"] == 1
 
 
+def test_import_saved_games_uses_original_observation_time(monkeypatch, tmp_path, capsys):
+    manifest = tmp_path / "membership.json"
+    manifest.write_text(json.dumps({
+        "season": 2027, "source": "fixture", "reviewed_by": "tester",
+        "reviewed_at": TIP.isoformat(), "team_ids": [1, 2],
+    }))
+    path = tmp_path / "games.json"
+    row = dict(id=9, season=2027, homeTeamId=1, awayTeamId=2, startDate=TIP.isoformat(),
+               startTimeTbd=False, neutralSite=False, status="scheduled")
+    archive = tmp_path / "private" / "games.sqlite3"
+    observed = TIP - timedelta(hours=1)
+    args = ["--db", str(archive), "import-games", "--file", str(path), "--season", "2027",
+            "--membership", str(manifest), "--observed-at"]
+    monkeypatch.delenv("CBBD_API_KEY", raising=False)
+
+    path.write_text(json.dumps([row, {**row, "id": 10, "season": 2026}]))
+    with pytest.raises(SystemExit) as failure:
+        main([*args, observed.isoformat()])
+    assert failure.value.code == 1
+    assert not archive.exists()
+    capsys.readouterr()
+
+    path.write_text(json.dumps([row]))
+    assert main([*args, observed.isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report == {"received": 1, "inserted": 1, "observed_at": observed.isoformat(), "fixtures": False}
+    assert main([*args, observed.isoformat()]) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] == 0
+    assert main([*args, observed.isoformat(), "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out)["fixtures"] is True
+
+    reader = SnapshotStore(archive, read_only=True)
+    assert reader.before(as_of=observed) == ()
+    assert reader.before(as_of=TIP)[0].observed_at == observed
+    assert reader.before(as_of=TIP, include_fixtures=True)[0].game_id == "fixture:cbbd:9"
+
+    # A later final-only capture cannot establish a pregame schedule.
+    path.write_text(json.dumps([{**row, "id": 10, "status": "final", "homePoints": 70, "awayPoints": 60}]))
+    assert main([*args, (TIP + timedelta(hours=2)).isoformat()]) == 0
+    capsys.readouterr()
+    assert main(["--db", str(archive), "replay", "--as-of", (TIP + timedelta(hours=3)).isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["games"] == report["missing_pregame_schedule"] == 1
+    assert report["final_revisions"] == 0
+
+
 def make_quote_capture(schedule, *, source="test-book", version=1, minutes=15, price=2.2):
     available = schedule.start - timedelta(minutes=minutes)
     rows = [dict(

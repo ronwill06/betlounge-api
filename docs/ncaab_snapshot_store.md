@@ -88,3 +88,21 @@ reports the first and last availability times. A schedule-only archive has
 an empty source list. Add `--fixtures` to inventory fixture rows separately.
 The output contains counts and timestamps without game IDs, prices or scores.
 Use `audit-moneylines` to check which rows qualify at specific decisions.
+
+## Import a saved game capture
+
+Use `import-games` to archive a saved CBBD games response without an API
+request. Provide the original response JSON array, the reviewed membership
+manifest for its season, and its independently recorded observation time.
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  import-games --file ~/.betlounge-private/saved-games.json \
+  --season 2027 --membership ~/.betlounge-private/d1-2027.json \
+  --observed-at 2026-12-12T17:00:00Z
+```
+
+Use the actual capture time from your records. A download made after tipoff
+cannot supply pregame schedule evidence for that game. The importer validates
+the batch before writing and reports normalized and inserted row counts.
+An identical retry inserts zero rows. Add `--fixtures` for synthetic captures.
