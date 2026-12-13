@@ -1354,11 +1354,47 @@ def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_aud
         assert "Player-prop audit failed" in capsys.readouterr().err
 
 
+def test_quote_audit_reports_utc_months_with_and_without_matches(tmp_path, capsys):
+    capture = capture_data()
+    argv = arguments(tmp_path)
+    (tmp_path / "capture.json").write_text(json.dumps(capture))
+    assert main(argv) == 0
+    capsys.readouterr()
+
+    decision, = capture["decisions"]
+    original = {**decision, "line": 20.5}
+    before_midnight = {
+        **original, "game_id": "nba:nba_stats:game:before-midnight",
+        "as_of": "2026-10-31T16:59:59-07:00",
+        "schedule_available_at": "2026-10-31T20:00:00Z",
+    }
+    at_midnight = {
+        **before_midnight, "game_id": "nba:nba_stats:game:at-midnight",
+        "as_of": "2026-10-31T17:00:00-07:00",
+    }
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([at_midnight, original, before_midnight]))
+    args = [
+        *argv[:2], "audit", "--decisions", str(path), "--source", "fixture-book",
+        "--decision-lines", "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+    assert main(args) == 0
+    totals = json.loads(capsys.readouterr().out)
+    assert "by_month" not in totals
+    assert main([*args, "--by-month"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report.pop("by_month") == [
+        {"month": "2026-10", "decisions": 1, "matched_quotes": 0, "missing_quotes": 1},
+        {"month": "2026-11", "decisions": 2, "matched_quotes": 1, "missing_quotes": 1},
+    ]
+    assert report == totals
+
+
 def test_quote_audit_uses_selected_decisions_and_older_quotes(paired_game_audit, capsys, monkeypatch):
     readiness_args, path, _ = paired_game_audit
     args = [
         *readiness_args[:2], "audit", "--decisions", str(path), "--source", "fixture-book",
-        "--decision-lines", "--max-quote-age-minutes", "6000", "--fixtures", "--quote-gaps",
+        "--decision-lines", "--max-quote-age-minutes", "6000", "--fixtures", "--quote-gaps", "--by-month",
     ]
     first_decision = TIP - timedelta(minutes=5)
     start, end = first_decision + timedelta(days=1), first_decision + timedelta(days=2)
@@ -1381,6 +1417,9 @@ def test_quote_audit_uses_selected_decisions_and_older_quotes(paired_game_audit,
     assert selected["latest_decision_at"] == start.isoformat()
     assert selected["decisions"] == selected["matched_quotes"] == selected["stored_captures"] == 1
     assert selected["missing_quotes"] == 0
+    assert selected["by_month"] == [
+        {"month": "2026-11", "decisions": 1, "matched_quotes": 1, "missing_quotes": 0},
+    ]
     assert reads == [start]
 
     assert main([
@@ -1392,6 +1431,7 @@ def test_quote_audit_uses_selected_decisions_and_older_quotes(paired_game_audit,
     assert empty["latest_decision_at"] is None
     assert empty["decisions"] == empty["stored_captures"] == empty["stored_quotes"] == 0
     assert empty["matched_quotes"] == empty["missing_quotes"] == 0
+    assert empty["by_month"] == []
     assert all(count == 0 for count in empty["quote_gaps"].values())
     assert reads == [start]
 

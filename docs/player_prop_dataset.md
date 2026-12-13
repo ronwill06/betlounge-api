@@ -519,6 +519,11 @@ and age requirements. Stored capture and quote counts describe the source
 archive strictly before the latest selected decision. An empty window
 returns zero counts.
 
+Add `--by-month` to report decision, matched-quote, and missing-quote
+counts by UTC decision month. Months with decisions appear even when no
+quotes match. With holdout bounds, the monthly counts cover only the
+selected decisions and sum to the report totals.
+
 Both `audit` and `audit-readiness` open an existing private player archive
 read-only. Check `--db` if the archive cannot be opened. An archive created
 before quote storage can still supply player outcomes, with zero stored

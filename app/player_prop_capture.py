@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -20,7 +21,7 @@ from .player_prop_dataset import PlayerDecision, _validate_decisions
 from .player_prop_market_benchmark import audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
-    PlayerPropBacktestReadiness, audit_player_prop_backtest_readiness, audit_player_prop_history,
+    audit_player_prop_backtest_readiness, audit_player_prop_history,
     compare_ready_player_prop_empirical, score_ready_player_prop_market,
 )
 from .player_snapshot_store import PlayerSnapshotStore
@@ -292,6 +293,7 @@ def audit_quotes(
     max_quote_age: timedelta, include_fixtures: bool,
     quote_gaps: bool = False, expected_decisions_sha256: str | None = None,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
+    by_month: bool = False,
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
     decisions, lines = _audit_inputs(path, line)
@@ -321,6 +323,12 @@ def audit_quotes(
     }
     if window is not None:
         result["decision_window"] = window
+    if by_month:
+        matched = {match.decision for match in coverage.matched}
+        result["by_month"] = _decision_counts_by_month(
+            decisions=decisions, matched_quotes=matched,
+            missing_quotes=(decision for decision in decisions if decision not in matched),
+        )
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
     if expected_decisions_sha256 is not None:
@@ -328,17 +336,10 @@ def audit_quotes(
     return result
 
 
-def _readiness_by_month(
-    decisions: tuple[PlayerDecision, ...], readiness: PlayerPropBacktestReadiness,
+def _decision_counts_by_month(
+    **cohorts: Iterable[PlayerDecision],
 ) -> list[dict[str, int | str]]:
     counts: dict[str, Counter[str]] = defaultdict(Counter)
-    cohorts = {
-        "decisions": decisions,
-        "matched_outcomes": (match.decision for match in readiness.outcome_coverage.matched),
-        "matched_quotes": (match.decision for match in readiness.quote_coverage.matched),
-        "market_ready": readiness.market_ready,
-        "efficiency_ready": readiness.efficiency_ready,
-    }
     for field, cohort in cohorts.items():
         for decision in cohort:
             month = decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
@@ -454,7 +455,13 @@ def audit_readiness(
     if window is not None:
         result["decision_window"] = window
     if by_month:
-        result["by_month"] = _readiness_by_month(decisions, readiness)
+        result["by_month"] = _decision_counts_by_month(
+            decisions=decisions,
+            matched_outcomes=(match.decision for match in outcomes.matched),
+            matched_quotes=(match.decision for match in quote_coverage.matched),
+            market_ready=readiness.market_ready,
+            efficiency_ready=readiness.efficiency_ready,
+        )
     if quote_gaps:
         result["quote_gaps"] = asdict(quote_coverage.gaps)
     if expected_decisions_sha256 is not None:
@@ -555,7 +562,7 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--max-quote-age-minutes", type=int, required=True)
     readiness.add_argument("--fixtures", action="store_true")
-    for monthly_parser in (history, readiness):
+    for monthly_parser in (audit, history, readiness):
         monthly_parser.add_argument(
             "--by-month", action="store_true", help="Break down coverage by UTC decision month",
         )
@@ -615,6 +622,7 @@ def main(argv=None) -> int:
                 quote_gaps=args.quote_gaps,
                 expected_decisions_sha256=args.expected_decisions_sha256,
                 decision_start=args.decision_start, decision_end=args.decision_end,
+                by_month=args.by_month,
             )
         elif args.command == "audit-history":
             decisions, lines = _audit_inputs(args.decisions, args.line)
