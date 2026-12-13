@@ -190,6 +190,9 @@ def main(argv=None) -> int:
     moneylines.add_argument("--file", type=Path, required=True)
     fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
     fingerprint.add_argument("--decisions", type=Path, required=True)
+    inventory = sub.add_parser("inspect-archive", help="Summarize archive rows and quote sources")
+    inventory.add_argument("--as-of", type=instant, required=True)
+    inventory.add_argument("--fixtures", action="store_true")
     audit = sub.add_parser("audit-moneylines", help="Audit stored quote coverage for original decisions")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--source", required=True)
@@ -241,6 +244,9 @@ def main(argv=None) -> int:
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         elif args.command == "fingerprint-decisions":
             print(json.dumps(fingerprint_decisions(args.decisions)))
+        elif args.command == "inspect-archive":
+            store = SnapshotStore(args.db, read_only=True)
+            print(json.dumps(store.inventory_before(as_of=args.as_of, include_fixtures=args.fixtures)))
         elif args.command == "audit-moneylines":
             if args.paired_reliability and not args.compare_elo:
                 audit.error("--paired-reliability requires --compare-elo")
