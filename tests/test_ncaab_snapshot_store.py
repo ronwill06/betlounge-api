@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from math import log
 import sqlite3
+from stat import S_IMODE
 
 import pytest
 
@@ -686,3 +687,70 @@ def test_moneyline_audit_verifies_the_full_decision_file_before_selecting_holdou
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "NCAAB audit failed. The decision file does not match the expected digest.\n"
+
+
+def test_plan_decisions_freezes_schedule_before_the_window(tmp_path, capsys):
+    store = make_store(tmp_path)
+    cutoff = TIP - timedelta(hours=2)
+    observed = cutoff - timedelta(minutes=1)
+    start, end = TIP - timedelta(minutes=15), TIP + timedelta(minutes=15)
+    first = snap(observed)
+    second = snap(observed, id=10, startDate=(TIP + timedelta(minutes=20)).isoformat())
+    exclusive_end = snap(observed, id=11, startDate=(TIP + timedelta(minutes=30)).isoformat())
+    fixture = replace(first, game_id="fixture:cbbd:9", is_fixture=True)
+    assert store.append([
+        first, second, exclusive_end, fixture,
+        snap(cutoff, id=12),
+        snap(cutoff + timedelta(minutes=1), status="cancelled"),
+    ]) == 6
+
+    options = [
+        "--db", str(store.path), "plan-decisions", "--schedule-as-of", cutoff.isoformat(),
+        "--decision-start", start.isoformat(), "--decision-end", end.isoformat(),
+        "--decision-lead-minutes", "15",
+    ]
+    output = tmp_path / "planned.json"
+    command = [*options, "--output", str(output)]
+    assert main(command) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions"] == 2
+    assert report["schedule_as_of"] == cutoff.isoformat()
+    saved = output.read_bytes()
+    assert S_IMODE(output.stat().st_mode) == 0o600
+    assert json.loads(saved) == [
+        {"game_id": second.game_id, "as_of": (TIP + timedelta(minutes=5)).isoformat()},
+        {"game_id": first.game_id, "as_of": start.isoformat()},
+    ]
+    assert main(["fingerprint-decisions", "--decisions", str(output)]) == 0
+    assert json.loads(capsys.readouterr().out)["decisions_sha256"] == report["decisions_sha256"]
+
+    with pytest.raises(SystemExit) as failure:
+        main(command)
+    assert failure.value.code == 1
+    assert output.read_bytes() == saved
+    capsys.readouterr()
+
+    fixture_output = tmp_path / "fixtures.json"
+    assert main([*options, "--output", str(fixture_output), "--fixtures"]) == 0
+    assert json.loads(capsys.readouterr().out)["fixtures"] is True
+    assert json.loads(fixture_output.read_bytes()) == [{"game_id": fixture.game_id, "as_of": start.isoformat()}]
+
+
+def test_plan_decisions_rejects_a_late_cutoff_and_writes_nothing_for_empty_windows(tmp_path, capsys):
+    store = make_store(tmp_path)
+    output = tmp_path / "planned.json"
+    args = [
+        "--db", str(store.path), "plan-decisions", "--output", str(output),
+        "--decision-start", TIP.isoformat(), "--decision-end", (TIP + timedelta(hours=1)).isoformat(),
+    ]
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--decision-lead-minutes", "15", "--schedule-as-of", (TIP + timedelta(minutes=1)).isoformat()])
+    assert failure.value.code == 1
+    assert not output.exists()
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--decision-lead-minutes", "15", "--schedule-as-of", TIP.isoformat()])
+    assert failure.value.code == 1
+    assert "No eligible pregame schedules" in capsys.readouterr().err
+    assert not output.exists()
