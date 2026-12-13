@@ -280,3 +280,22 @@ selecting a window or reading archived data. It includes the verified digest
 in the report. Row order, JSON formatting and equivalent timezone offsets
 produce the same digest. Record the holdout bounds, label cutoff, quote
 source and quote age limit with the digest in the evaluation protocol.
+
+### Planning decisions from a frozen schedule
+
+Use `plan-decisions` to generate one decision per eligible game from
+schedules that were already captured before a fixed planning cutoff:
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  plan-decisions --schedule-as-of 2026-12-12T17:00:00Z \
+  --decision-start 2026-12-12T18:00:00Z --decision-end 2026-12-13T06:00:00Z \
+  --decision-lead-minutes 15 --output ~/.betlounge-private/decisions.json
+```
+
+Set the planning cutoff at or before the inclusive decision start. The
+command subtracts the fixed lead from the tipoff known at planning time and
+keeps decisions before the exclusive end. Games first observed at or after
+the planning cutoff are outside this plan. Later cancellations, revisions,
+quotes and outcomes do not change the saved list. The command writes a new
+owner-only file and prints the digest for `--expected-decisions-sha256`.

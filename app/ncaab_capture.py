@@ -15,6 +15,7 @@ from .ncaab_logistic import Decision
 from .ncaab_market_benchmark import audit_pregame_moneyline_coverage
 from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
 from .api_quota import QuotaCache, QuotaUnavailable, RequestInProgress
+from .private_files import write_new_private_file
 
 DEFAULT_ROOT = Path.home() / ".betlounge-private"
 DECISION_DIGEST_FORMAT = "betlounge-ncaab-decisions-v1"
@@ -22,6 +23,10 @@ DECISION_DIGEST_FORMAT = "betlounge-ncaab-decisions-v1"
 
 class DecisionDigestMismatchError(ValueError):
     """The original decisions differ from the registered evaluation inputs."""
+
+
+class EmptyDecisionPlanError(ValueError):
+    """The schedule archive contains no eligible decisions for the window."""
 
 
 def instant(value: str) -> datetime:
@@ -89,12 +94,15 @@ def _load_decisions(path: Path) -> list[Decision]:
     return decisions
 
 
-def _decision_digest(decisions: list[Decision]) -> str:
-    rows = [
+def _decision_rows(decisions: list[Decision]) -> list[dict[str, str]]:
+    return [
         {"game_id": decision.game_id, "as_of": decision.as_of.isoformat()}
         for decision in sorted(decisions, key=lambda item: item.game_id)
     ]
-    return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *rows])
+
+
+def _decision_digest(decisions: list[Decision]) -> str:
+    return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *_decision_rows(decisions)])
 
 
 def fingerprint_decisions(path: Path) -> dict:
@@ -104,6 +112,37 @@ def fingerprint_decisions(path: Path) -> dict:
         "format": DECISION_DIGEST_FORMAT,
         "decisions": len(decisions),
         "decisions_sha256": _decision_digest(decisions),
+    }
+
+
+def plan_decisions(
+    store: SnapshotStore, *, schedule_as_of: datetime, decision_start: datetime,
+    decision_end: datetime, lead_minutes: int, output: Path, include_fixtures: bool = False,
+) -> dict:
+    """Freeze a decision list from schedules visible before the enrollment cutoff."""
+    cutoff, start, end = map(_aware, (schedule_as_of, decision_start, decision_end))
+    if not cutoff <= start < end:
+        raise ValueError("the schedule cutoff must be at or before the start of a positive window")
+    if type(lead_minutes) is not int or lead_minutes <= 0:
+        raise ValueError("decision lead must be a positive number of minutes")
+    lead = timedelta(minutes=lead_minutes)
+    snapshots = store.before(as_of=cutoff, include_fixtures=include_fixtures)
+    schedules = materialize(snapshots, as_of=cutoff, include_fixtures=include_fixtures).games
+    decisions = []
+    for game in schedules:
+        decision_at = game.start - lead
+        if start <= decision_at < end:
+            decisions.append(Decision(game.game_id, decision_at))
+    if not decisions:
+        raise EmptyDecisionPlanError("No eligible pregame schedules were known at the cutoff for this window.")
+
+    payload = json.dumps(_decision_rows(decisions), indent=2) + "\n"
+    write_new_private_file(output, payload.encode("utf-8"))
+    return {
+        "schedule_as_of": cutoff.isoformat(),
+        "decision_start": start.isoformat(), "decision_end": end.isoformat(),
+        "lead_minutes": lead_minutes, "fixtures": include_fixtures,
+        "decisions": len(decisions), "decisions_sha256": _decision_digest(decisions),
     }
 
 
@@ -190,6 +229,13 @@ def main(argv=None) -> int:
     moneylines.add_argument("--file", type=Path, required=True)
     fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
     fingerprint.add_argument("--decisions", type=Path, required=True)
+    plan = sub.add_parser("plan-decisions", help="Save decisions from a frozen pregame schedule")
+    plan.add_argument("--schedule-as-of", type=instant, required=True)
+    plan.add_argument("--decision-start", type=instant, required=True)
+    plan.add_argument("--decision-end", type=instant, required=True)
+    plan.add_argument("--decision-lead-minutes", type=int, required=True)
+    plan.add_argument("--output", type=Path, required=True, help="New private decisions JSON file")
+    plan.add_argument("--fixtures", action="store_true")
     inventory = sub.add_parser("inspect-archive", help="Summarize archive rows and quote sources")
     inventory.add_argument("--as-of", type=instant, required=True)
     inventory.add_argument("--fixtures", action="store_true")
@@ -244,6 +290,13 @@ def main(argv=None) -> int:
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         elif args.command == "fingerprint-decisions":
             print(json.dumps(fingerprint_decisions(args.decisions)))
+        elif args.command == "plan-decisions":
+            store = SnapshotStore(args.db, read_only=True)
+            print(json.dumps(plan_decisions(
+                store, schedule_as_of=args.schedule_as_of, decision_start=args.decision_start,
+                decision_end=args.decision_end, lead_minutes=args.decision_lead_minutes,
+                output=args.output, include_fixtures=args.fixtures,
+            )))
         elif args.command == "inspect-archive":
             store = SnapshotStore(args.db, read_only=True)
             print(json.dumps(store.inventory_before(as_of=args.as_of, include_fixtures=args.fixtures)))
@@ -282,6 +335,8 @@ def main(argv=None) -> int:
         parser.exit(1, str(exc) + "\n")
     except DecisionDigestMismatchError as exc:
         parser.exit(1, f"NCAAB audit failed. {exc}\n")
+    except EmptyDecisionPlanError as exc:
+        parser.exit(1, f"NCAAB decision plan failed. {exc}\n")
     except HTTPError as exc:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
     except (URLError, OSError, ValueError, KeyError, TypeError, OverflowError,
