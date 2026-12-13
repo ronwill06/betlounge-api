@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, sha256_rows
 from .ncaab_quote_ingestion import normalize_moneyline_capture
-from .ncaab_ingestion import MAX_BYTES, _aware, fetch_games, materialize, normalize_games
+from .ncaab_ingestion import MAX_BYTES, Snapshot, _aware, fetch_games, materialize, normalize_games
 from .ncaab_logistic import Decision
 from .ncaab_market_benchmark import audit_pregame_moneyline_coverage
 from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
@@ -79,6 +79,18 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
     }
 
 
+def _load_game_capture(
+    path: Path, *, observed_at: datetime, teams: dict[int, set[int]], include_fixtures: bool,
+) -> tuple[Snapshot, ...]:
+    with path.open("rb") as capture:
+        raw = capture.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("saved capture exceeds the maximum response size")
+    return normalize_games(
+        json.loads(raw), observed_at=observed_at, d1_teams=teams, is_fixture=include_fixtures,
+    )
+
+
 def import_games(
     path: Path, *, db: Path, observed_at: datetime, season: int,
     membership_path: Path, include_fixtures: bool = False,
@@ -86,17 +98,37 @@ def import_games(
     """Import a saved response with a caller-verified original observation time."""
     observed_at = _aware(observed_at)
     teams = membership(membership_path, season)
-    with path.open("rb") as capture:
-        raw = capture.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
-        raise ValueError("saved capture exceeds the maximum response size")
-    snapshots = normalize_games(
-        json.loads(raw), observed_at=observed_at, d1_teams=teams, is_fixture=include_fixtures,
+    snapshots = _load_game_capture(
+        path, observed_at=observed_at, teams=teams, include_fixtures=include_fixtures,
     )
     inserted = SnapshotStore(db).append(snapshots)
     return {
         "received": len(snapshots), "inserted": inserted,
         "observed_at": observed_at.isoformat(), "fixtures": include_fixtures,
+    }
+
+
+def import_game_batch(
+    manifest: Path, *, db: Path, season: int, membership_path: Path, include_fixtures: bool = False,
+) -> dict:
+    """Validate all saved captures and append them in one archive transaction."""
+    teams = membership(membership_path, season)
+    entries = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("batch manifest requires a nonempty array of captures")
+    snapshots = []
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("file"), str)
+                or not entry["file"].strip() or not isinstance(entry.get("observed_at"), str)):
+            raise ValueError("each capture needs a file and its original observation timestamp")
+        snapshots.extend(_load_game_capture(
+            manifest.parent / entry["file"], observed_at=instant(entry["observed_at"]),
+            teams=teams, include_fixtures=include_fixtures,
+        ))
+    inserted = SnapshotStore(db).append(snapshots)
+    return {
+        "captures": len(entries), "received": len(snapshots),
+        "inserted": inserted, "fixtures": include_fixtures,
     }
 
 
@@ -275,10 +307,13 @@ def main(argv=None) -> int:
     capture.add_argument("--reserve", type=int, default=0)
     games = sub.add_parser("import-games", help="Import one saved CBBD games capture offline")
     games.add_argument("--file", type=Path, required=True)
-    games.add_argument("--season", type=int, required=True)
-    games.add_argument("--membership", type=Path, required=True)
     games.add_argument("--observed-at", type=instant, required=True, help="Original capture timestamp")
-    games.add_argument("--fixtures", action="store_true")
+    batch = sub.add_parser("import-game-batch", help="Import saved CBBD game captures atomically")
+    batch.add_argument("--manifest", type=Path, required=True)
+    for importer in (games, batch):
+        importer.add_argument("--season", type=int, required=True)
+        importer.add_argument("--membership", type=Path, required=True)
+        importer.add_argument("--fixtures", action="store_true")
     moneylines = sub.add_parser("import-moneylines", help="Import validated prices from a local JSON file")
     moneylines.add_argument("--file", type=Path, required=True)
     fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
@@ -347,6 +382,11 @@ def main(argv=None) -> int:
             print(json.dumps(import_games(
                 args.file, db=args.db, observed_at=args.observed_at, season=args.season,
                 membership_path=args.membership, include_fixtures=args.fixtures,
+            )))
+        elif args.command == "import-game-batch":
+            print(json.dumps(import_game_batch(
+                args.manifest, db=args.db, season=args.season, membership_path=args.membership,
+                include_fixtures=args.fixtures,
             )))
         elif args.command == "import-moneylines":
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))

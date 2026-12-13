@@ -106,3 +106,19 @@ Use the actual capture time from your records. A download made after tipoff
 cannot supply pregame schedule evidence for that game. The importer validates
 the batch before writing and reports normalized and inserted row counts.
 An identical retry inserts zero rows. Add `--fixtures` for synthetic captures.
+
+To restore several captures for the same season in one transaction, use
+`import-game-batch`. Its private manifest is a JSON array whose entries have
+`file` and `observed_at` fields. Relative paths resolve from the manifest's
+directory. Each timestamp is the original capture time for that file.
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  import-game-batch --manifest ~/.betlounge-private/saved-captures.json \
+  --season 2027 --membership ~/.betlounge-private/d1-2027.json
+```
+
+The importer validates every capture before writing. A conflicting archived
+snapshot rolls back the entire batch. Capture order in the manifest has no
+effect on replay, which uses the recorded observation times. The command
+reports file and snapshot counts. Exact retries add zero rows.
