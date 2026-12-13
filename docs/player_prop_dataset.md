@@ -510,6 +510,15 @@ fit a model, make network requests or print private identifiers. Missing quote
 coverage is not imputed; it remains an explicit blocker for representative
 market backtesting.
 
+Add `--decision-start` and `--decision-end` together to audit quotes for
+the same holdout as `audit-history` and `audit-readiness`. Use the full
+decision file. The start is inclusive, the end is exclusive, and a window
+that splits a game's decisions is rejected. Quotes captured before the
+window can still match if they meet the selected decision's availability
+and age requirements. Stored capture and quote counts describe the source
+archive strictly before the latest selected decision. An empty window
+returns zero counts.
+
 Both `audit` and `audit-readiness` open an existing private player archive
 read-only. Check `--db` if the archive cannot be opened. An archive created
 before quote storage can still supply player outcomes, with zero stored

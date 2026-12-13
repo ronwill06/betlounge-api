@@ -291,14 +291,19 @@ def audit_quotes(
     *, db: Path, path: Path, source: str, line: float | None,
     max_quote_age: timedelta, include_fixtures: bool,
     quote_gaps: bool = False, expected_decisions_sha256: str | None = None,
+    decision_start: datetime | None = None, decision_end: datetime | None = None,
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
     decisions, lines = _audit_inputs(path, line)
     _verify_decision_digest(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
     )
-    cutoff = max(decision.as_of for decision in decisions)
-    captures = _open_audit_archive(db).player_prop_captures_before(
+    decisions, lines, window = _select_decision_window(
+        decisions, lines, start=decision_start, end=decision_end,
+    )
+    cutoff = max((decision.as_of for decision in decisions), default=None)
+    store = _open_audit_archive(db)
+    captures = () if cutoff is None else store.player_prop_captures_before(
         source=source, as_of=cutoff, include_fixtures=include_fixtures,
     )
     quotes = tuple(quote for capture in captures for quote in capture.quotes)
@@ -307,13 +312,15 @@ def audit_quotes(
         max_quote_age=max_quote_age, include_fixtures=include_fixtures,
     )
     result = {
-        "latest_decision_at": cutoff.isoformat(),
+        "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
         "decisions": coverage.decision_count,
         "stored_captures": len(captures),
         "stored_quotes": len(quotes),
         "missing_quotes": len(coverage.missing_quote_keys),
         "matched_quotes": len(coverage.matched),
     }
+    if window is not None:
+        result["decision_window"] = window
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
     if expected_decisions_sha256 is not None:
@@ -533,7 +540,7 @@ def main(argv=None) -> int:
         audit_parser.add_argument(
             "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
         )
-    for window_parser in (history, readiness):
+    for window_parser in (audit, history, readiness):
         window_parser.add_argument(
             "--decision-start", type=instant, help="Inclusive decision cutoff; requires --decision-end",
         )
@@ -607,6 +614,7 @@ def main(argv=None) -> int:
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
                 expected_decisions_sha256=args.expected_decisions_sha256,
+                decision_start=args.decision_start, decision_end=args.decision_end,
             )
         elif args.command == "audit-history":
             decisions, lines = _audit_inputs(args.decisions, args.line)

@@ -1354,8 +1354,50 @@ def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_aud
         assert "Player-prop audit failed" in capsys.readouterr().err
 
 
+def test_quote_audit_uses_selected_decisions_and_older_quotes(paired_game_audit, capsys, monkeypatch):
+    readiness_args, path, _ = paired_game_audit
+    args = [
+        *readiness_args[:2], "audit", "--decisions", str(path), "--source", "fixture-book",
+        "--decision-lines", "--max-quote-age-minutes", "6000", "--fixtures", "--quote-gaps",
+    ]
+    first_decision = TIP - timedelta(minutes=5)
+    start, end = first_decision + timedelta(days=1), first_decision + timedelta(days=2)
+    reads = []
+    load_captures = PlayerSnapshotStore.player_prop_captures_before
+
+    def record_cutoff(store, *, as_of, **options):
+        reads.append(as_of)
+        return load_captures(store, as_of=as_of, **options)
+
+    monkeypatch.setattr(PlayerSnapshotStore, "player_prop_captures_before", record_cutoff)
+    start_with_offset = start.astimezone(timezone(timedelta(hours=-8)))
+    assert main([
+        *args, "--decision-start", start_with_offset.isoformat(), "--decision-end", end.isoformat(),
+    ]) == 0
+    selected = json.loads(capsys.readouterr().out)
+    assert selected["decision_window"] == {
+        "start_inclusive": start.isoformat(), "end_exclusive": end.isoformat(), "outside_count": 5,
+    }
+    assert selected["latest_decision_at"] == start.isoformat()
+    assert selected["decisions"] == selected["matched_quotes"] == selected["stored_captures"] == 1
+    assert selected["missing_quotes"] == 0
+    assert reads == [start]
+
+    assert main([
+        *args, "--decision-start", (first_decision - timedelta(days=1)).isoformat(),
+        "--decision-end", first_decision.isoformat(),
+    ]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["decision_window"]["outside_count"] == 6
+    assert empty["latest_decision_at"] is None
+    assert empty["decisions"] == empty["stored_captures"] == empty["stored_quotes"] == 0
+    assert empty["matched_quotes"] == empty["missing_quotes"] == 0
+    assert all(count == 0 for count in empty["quote_gaps"].values())
+    assert reads == [start]
+
+
 @pytest.mark.parametrize("boundary", ["start", "end"])
-@pytest.mark.parametrize("command", ["audit-readiness", "audit-history"])
+@pytest.mark.parametrize("command", ["audit-readiness", "audit-history", "audit"])
 def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundary, command):
     decision, = capture_data()["decisions"]
     early_at = TIP - timedelta(minutes=10)
@@ -1371,9 +1413,10 @@ def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundar
     args = [
         "--db", str(db), command, "--decisions", str(path), "--decision-lines", "--fixtures",
     ]
+    if command in ("audit", "audit-readiness"):
+        args += ["--source", "fixture-book", "--max-quote-age-minutes", "30"]
     if command == "audit-readiness":
-        args += ["--labels-as-of", (TIP + timedelta(hours=1)).isoformat(),
-                 "--source", "fixture-book", "--max-quote-age-minutes", "30"]
+        args += ["--labels-as-of", (TIP + timedelta(hours=1)).isoformat()]
     start = late_at if boundary == "start" else early_at
     end = TIP if boundary == "start" else late_at
     with pytest.raises(SystemExit) as failure:
@@ -1395,7 +1438,7 @@ def test_cli_rejects_holdout_windows_that_split_a_game(tmp_path, capsys, boundar
     assert report["decision_window"]["outside_count"] == 0
 
 
-@pytest.mark.parametrize("command", ["audit-readiness", "audit-history"])
+@pytest.mark.parametrize("command", ["audit-readiness", "audit-history", "audit"])
 def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp_path, capsys, command):
     original, = capture_data()["decisions"]
     later = {**original, "game_id": "nba:nba_stats:game:g2"}
@@ -1429,9 +1472,10 @@ def test_decision_fingerprint_verifies_the_full_file_before_window_selection(tmp
         "--fixtures", "--expected-decisions-sha256", digest,
         "--decision-start", original["as_of"], "--decision-end", TIP.isoformat(),
     ]
+    if command in ("audit", "audit-readiness"):
+        audit += ["--source", "fixture-book", "--max-quote-age-minutes", "30"]
     if command == "audit-readiness":
-        audit += ["--labels-as-of", (TIP + timedelta(hours=1)).isoformat(),
-                  "--source", "fixture-book", "--max-quote-age-minutes", "30"]
+        audit += ["--labels-as-of", (TIP + timedelta(hours=1)).isoformat()]
     decisions[0]["line"] = 19.5
     path.write_text(json.dumps(decisions))
     with pytest.raises(SystemExit) as failure:
