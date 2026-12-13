@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import sqlite3
 
 import pytest
 
@@ -102,10 +103,7 @@ def test_cli_rejects_duplicate_schedule_game_and_invalid_digest(tmp_path, capsys
     assert "failed" in capsys.readouterr().err
 
 
-def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path, capsys):
-    arguments = argv(tmp_path)
-    assert main(arguments) == 0
-    capsys.readouterr()
+def outcome_decisions(tmp_path):
     decision = {
         "sport": "NFL", "provider": "nflverse", "dataset": "player_stats",
         "player_id": "nfl:nflverse:player:p1",
@@ -119,8 +117,21 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     missing["game_id"] = "nfl:nflverse:game:g2"
     path = tmp_path / "decisions.json"
     path.write_text(json.dumps([decision, missing]))
+    return path
+
+
+def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path, capsys):
+    arguments = argv(tmp_path)
+    assert main(arguments) == 0
+    capsys.readouterr()
+    archive = tmp_path / "private" / "players.sqlite3"
+    with sqlite3.connect(archive) as db:
+        db.execute("DROP TABLE player_prop_captures")
+    original = archive.read_bytes()
+    archive.chmod(0o400)
+    path = outcome_decisions(tmp_path)
     args = [
-        "--db", str(tmp_path / "private" / "players.sqlite3"),
+        "--db", str(archive),
         "audit-outcomes", "--decisions", str(path), "--labels-as-of",
     ]
 
@@ -140,3 +151,30 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     error = capsys.readouterr().err
     assert error == "Player-data audit failed. Check the private files and input schema.\n"
     assert "nfl:nflverse:player:p1" not in error
+    assert archive.read_bytes() == original
+
+
+@pytest.mark.parametrize("contents", [None, b"", b"not a SQLite database"])
+def test_outcome_audit_rejects_missing_or_invalid_archive_without_writing(tmp_path, capsys, contents):
+    decisions = outcome_decisions(tmp_path)
+    archive = tmp_path / "private" / "players.sqlite3"
+    if contents is not None:
+        archive.parent.mkdir(mode=0o700)
+        archive.write_bytes(contents)
+        archive.chmod(0o600)
+    with pytest.raises(SystemExit) as failure:
+        main([
+            "--db", str(archive), "audit-outcomes", "--decisions", str(decisions),
+            "--labels-as-of", OBSERVED.isoformat(), "--fixtures",
+        ])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "Player-data audit failed. Cannot read the existing private player archive. "
+        "Check the --db path and permissions.\n"
+    )
+    if contents is None:
+        assert not archive.parent.exists()
+    else:
+        assert archive.read_bytes() == contents
