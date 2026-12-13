@@ -547,7 +547,7 @@ python -m app.player_prop_capture \
   audit-history --decisions ~/.betlounge-private/player-decisions.json --decision-lines
 ```
 
-This read-only audit counts every supplied decision. It reports sufficient
+By default, this read-only audit counts every supplied decision. It reports sufficient
 history, insufficient history, and sufficient history with every result
 equal to the line. It applies the same 30-game lookback, 10-game minimum,
 optional overrides, and strict pre-decision cutoff as the paired empirical
@@ -556,6 +556,13 @@ quotes. A ready history count measures only the history side of coverage.
 
 Add `--by-month` to break down all three history counts by UTC decision
 month. Months with decisions and no ready history are included.
+
+Use `--decision-start` and `--decision-end` together to check history for a
+holdout before collecting prices or freezing outcomes. Pass the same bounds
+and full decision file to `audit-readiness` later. Both commands include
+decisions at the start, exclude those at the end, and reject windows that
+split a game's decisions. The history audit can still use player results
+from before the window that were visible at each selected decision time.
 
 After importing outcomes and paired prices, measure their overlap on the same
 explicit decision universe:
