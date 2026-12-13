@@ -159,6 +159,17 @@ def test_import_saved_games_uses_original_observation_time(monkeypatch, tmp_path
     assert not archive.parent.exists()
     assert "64 hexadecimal characters" in capsys.readouterr().err
 
+    preview = [*verified_args, checksum.upper(), "--dry-run"]
+    assert main(preview) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "received": 1, "inserted": 0, "dry_run": True, "unique_snapshots": 1,
+        "pregame_schedule_snapshots": 1, "final_snapshots": 0,
+        "observed_at": observed.isoformat(), "fixtures": False,
+    }
+    assert main([*args, TIP.isoformat(), "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["pregame_schedule_snapshots"] == 0
+    assert not archive.parent.exists()
+
     assert main([*verified_args, checksum.upper()]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report == {"received": 1, "inserted": 1, "observed_at": observed.isoformat(), "fixtures": False}
@@ -228,7 +239,30 @@ def test_import_game_batch_restores_distinct_cutoffs_and_rolls_back_conflicts(tm
     assert not archive.parent.exists()
     assert "does not match" in capsys.readouterr().err
 
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--dry-run"])
+    assert failure.value.code == 1
+    assert "does not match" in capsys.readouterr().err
+
     schedule_file.write_bytes(original)
+    verified = [captures[0], {**captures[1], "sha256": checksum}]
+    manifest.write_text(json.dumps([*verified, verified[1]]))
+    assert main([*args, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "captures": 3, "received": 3, "inserted": 0, "dry_run": True,
+        "unique_snapshots": 2, "pregame_schedule_snapshots": 1,
+        "final_snapshots": 1, "fixtures": True,
+    }
+    conflict_file = tmp_path / "conflict.json"
+    conflict_file.write_text(json.dumps([{**schedule, "neutralSite": True}]))
+    manifest.write_text(json.dumps([*verified, {**captures[1], "file": conflict_file.name}]))
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--dry-run"])
+    assert failure.value.code == 1
+    assert "conflicting snapshots" in capsys.readouterr().err
+    assert not archive.parent.exists()
+
+    manifest.write_text(json.dumps(verified))
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out) == {"captures": 2, "received": 2, "inserted": 2, "fixtures": True}
 
@@ -246,6 +280,9 @@ def test_import_game_batch_restores_distinct_cutoffs_and_rolls_back_conflicts(tm
     schedule_file.write_text(json.dumps([{**schedule, "id": 10}]))
     final_file.write_text(json.dumps([{**final, "homePoints": 71}]))
     manifest.write_text(json.dumps(captures[::-1]))
+    assert main([*args, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] == 0
+    assert store.before(as_of=cutoff, include_fixtures=True) == imported
     with pytest.raises(SystemExit) as failure:
         main(args)
     assert failure.value.code == 1

@@ -130,3 +130,11 @@ The importer validates every capture before writing. A conflicting archived
 snapshot rolls back the entire batch. Capture order in the manifest has no
 effect on replay, which uses the recorded observation times. The command
 reports file and snapshot counts. Exact retries add zero rows.
+
+Add `--dry-run` to either offline import command to validate the inputs
+without opening or creating the archive. The report counts unique snapshots,
+scheduled snapshots observed strictly before tipoff, and final snapshots.
+These are counts of incoming snapshots, so a game can contribute several
+revisions. Exact repeats count once in those totals. Conflicting revisions
+with the same game and observation time within the input fail validation.
+The actual import also checks for conflicts with previously archived rows.

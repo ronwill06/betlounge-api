@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -33,6 +34,10 @@ class EmptyDecisionPlanError(ValueError):
 
 class CaptureChecksumError(ValueError):
     """A saved game capture failed checksum validation."""
+
+
+class CaptureConflictError(ValueError):
+    """Saved captures contain different snapshots for the same observation."""
 
 
 def instant(value: str) -> datetime:
@@ -103,9 +108,29 @@ def _load_game_capture(
     )
 
 
+def _game_import_report(snapshots: Sequence[Snapshot], *, db: Path, dry_run: bool) -> dict:
+    if not dry_run:
+        return {"received": len(snapshots), "inserted": SnapshotStore(db).append(snapshots)}
+
+    unique = {}
+    for row in snapshots:
+        key = (row.game_id, row.observed_at, row.is_fixture)
+        if unique.setdefault(key, row) != row:
+            raise CaptureConflictError("Saved files contain conflicting snapshots for the same observation.")
+    return {
+        "received": len(snapshots), "inserted": 0, "dry_run": True,
+        "unique_snapshots": len(unique),
+        "pregame_schedule_snapshots": sum(
+            row.status == "scheduled" and row.observed_at < row.start for row in unique.values()
+        ),
+        "final_snapshots": sum(row.status == "final" for row in unique.values()),
+    }
+
+
 def import_games(
     path: Path, *, db: Path, observed_at: datetime, season: int,
     membership_path: Path, include_fixtures: bool = False, expected_sha256: str | None = None,
+    dry_run: bool = False,
 ) -> dict:
     """Import a saved response with a caller-verified original observation time."""
     observed_at = _aware(observed_at)
@@ -114,15 +139,15 @@ def import_games(
         path, observed_at=observed_at, teams=teams, include_fixtures=include_fixtures,
         expected_sha256=expected_sha256,
     )
-    inserted = SnapshotStore(db).append(snapshots)
     return {
-        "received": len(snapshots), "inserted": inserted,
+        **_game_import_report(snapshots, db=db, dry_run=dry_run),
         "observed_at": observed_at.isoformat(), "fixtures": include_fixtures,
     }
 
 
 def import_game_batch(
     manifest: Path, *, db: Path, season: int, membership_path: Path, include_fixtures: bool = False,
+    dry_run: bool = False,
 ) -> dict:
     """Validate all saved captures and append them in one archive transaction."""
     teams = membership(membership_path, season)
@@ -141,10 +166,9 @@ def import_game_batch(
             manifest.parent / entry["file"], observed_at=instant(entry["observed_at"]),
             teams=teams, include_fixtures=include_fixtures, expected_sha256=expected_sha256,
         ))
-    inserted = SnapshotStore(db).append(snapshots)
     return {
-        "captures": len(entries), "received": len(snapshots),
-        "inserted": inserted, "fixtures": include_fixtures,
+        "captures": len(entries), **_game_import_report(snapshots, db=db, dry_run=dry_run),
+        "fixtures": include_fixtures,
     }
 
 
@@ -331,6 +355,7 @@ def main(argv=None) -> int:
         importer.add_argument("--season", type=int, required=True)
         importer.add_argument("--membership", type=Path, required=True)
         importer.add_argument("--fixtures", action="store_true")
+        importer.add_argument("--dry-run", action="store_true", help="Validate saved inputs without opening the archive")
     moneylines = sub.add_parser("import-moneylines", help="Import validated prices from a local JSON file")
     moneylines.add_argument("--file", type=Path, required=True)
     fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
@@ -399,12 +424,12 @@ def main(argv=None) -> int:
             print(json.dumps(import_games(
                 args.file, db=args.db, observed_at=args.observed_at, season=args.season,
                 membership_path=args.membership, include_fixtures=args.fixtures,
-                expected_sha256=args.expected_sha256,
+                expected_sha256=args.expected_sha256, dry_run=args.dry_run,
             )))
         elif args.command == "import-game-batch":
             print(json.dumps(import_game_batch(
                 args.manifest, db=args.db, season=args.season, membership_path=args.membership,
-                include_fixtures=args.fixtures,
+                include_fixtures=args.fixtures, dry_run=args.dry_run,
             )))
         elif args.command == "import-moneylines":
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
@@ -459,7 +484,7 @@ def main(argv=None) -> int:
         parser.exit(1, f"NCAAB audit failed. {exc}\n")
     except EmptyDecisionPlanError as exc:
         parser.exit(1, f"NCAAB decision plan failed. {exc}\n")
-    except CaptureChecksumError as exc:
+    except (CaptureChecksumError, CaptureConflictError) as exc:
         parser.exit(1, f"NCAAB game import failed. {exc}\n")
     except HTTPError as exc:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
