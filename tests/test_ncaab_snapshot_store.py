@@ -165,6 +165,57 @@ def test_import_saved_games_uses_original_observation_time(monkeypatch, tmp_path
     assert report["final_revisions"] == 0
 
 
+def test_import_game_batch_restores_distinct_cutoffs_and_rolls_back_conflicts(tmp_path, capsys):
+    membership_file = tmp_path / "membership.json"
+    membership_file.write_text(json.dumps({
+        "season": 2027, "source": "fixture", "reviewed_by": "tester",
+        "reviewed_at": TIP.isoformat(), "team_ids": [1, 2],
+    }))
+    schedule = dict(id=9, season=2027, homeTeamId=1, awayTeamId=2, startDate=TIP.isoformat(),
+                    startTimeTbd=False, neutralSite=False, status="scheduled")
+    final = {**schedule, "status": "final", "homePoints": 70, "awayPoints": 65}
+    early, late = TIP - timedelta(hours=1), TIP + timedelta(hours=2)
+    schedule_file, final_file = tmp_path / "schedule.json", tmp_path / "final.json"
+    schedule_file.write_text(json.dumps([schedule]))
+    final_file.write_text(json.dumps([final]))
+    manifest = tmp_path / "captures.json"
+    captures = [
+        {"file": final_file.name, "observed_at": late.isoformat()},
+        {"file": schedule_file.name, "observed_at": early.isoformat()},
+    ]
+    archive = tmp_path / "private" / "games.sqlite3"
+    args = ["--db", str(archive), "import-game-batch", "--manifest", str(manifest),
+            "--season", "2027", "--membership", str(membership_file), "--fixtures"]
+
+    manifest.write_text(json.dumps([captures[0], {**captures[1], "observed_at": "2026-12-12T18:00:00"}]))
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert not archive.exists()
+    capsys.readouterr()
+
+    manifest.write_text(json.dumps(captures))
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"captures": 2, "received": 2, "inserted": 2, "fixtures": True}
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] == 0
+    store = SnapshotStore(archive, read_only=True)
+    assert store.before(as_of=late) == ()
+    before_final = store.before(as_of=late, include_fixtures=True)
+    assert [(row.status, row.observed_at) for row in before_final] == [("scheduled", early)]
+    cutoff = late + timedelta(seconds=1)
+    imported = store.before(as_of=cutoff, include_fixtures=True)
+    assert [(row.status, row.observed_at) for row in imported] == [("scheduled", early), ("final", late)]
+
+    schedule_file.write_text(json.dumps([{**schedule, "id": 10}]))
+    final_file.write_text(json.dumps([{**final, "homePoints": 71}]))
+    manifest.write_text(json.dumps(captures[::-1]))
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert store.before(as_of=cutoff, include_fixtures=True) == imported
+
+
 def make_quote_capture(schedule, *, source="test-book", version=1, minutes=15, price=2.2):
     available = schedule.start - timedelta(minutes=minutes)
     rows = [dict(
