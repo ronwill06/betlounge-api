@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 from math import log
 import sqlite3
@@ -141,8 +142,24 @@ def test_import_saved_games_uses_original_observation_time(monkeypatch, tmp_path
     assert not archive.exists()
     capsys.readouterr()
 
-    path.write_text(json.dumps([row]))
-    assert main([*args, observed.isoformat()]) == 0
+    original = json.dumps([row]).encode()
+    checksum = sha256(original).hexdigest()
+    verified_args = [*args, observed.isoformat(), "--expected-sha256"]
+    path.write_bytes(original + b"\n")
+    with pytest.raises(SystemExit) as failure:
+        main([*verified_args, checksum])
+    assert failure.value.code == 1
+    assert not archive.parent.exists()
+    assert "does not match" in capsys.readouterr().err
+
+    path.write_bytes(original)
+    with pytest.raises(SystemExit) as failure:
+        main([*verified_args, "g" * 64])
+    assert failure.value.code == 1
+    assert not archive.parent.exists()
+    assert "64 hexadecimal characters" in capsys.readouterr().err
+
+    assert main([*verified_args, checksum.upper()]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report == {"received": 1, "inserted": 1, "observed_at": observed.isoformat(), "fixtures": False}
     assert main([*args, observed.isoformat()]) == 0
@@ -194,9 +211,28 @@ def test_import_game_batch_restores_distinct_cutoffs_and_rolls_back_conflicts(tm
     assert not archive.exists()
     capsys.readouterr()
 
-    manifest.write_text(json.dumps(captures))
+    original = schedule_file.read_bytes()
+    checksum = sha256(original).hexdigest()
+    manifest.write_text(json.dumps([captures[0], {**captures[1], "sha256": None}]))
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert not archive.parent.exists()
+    assert "sha256 field must be a checksum string" in capsys.readouterr().err
+
+    manifest.write_text(json.dumps([captures[0], {**captures[1], "sha256": checksum}]))
+    schedule_file.write_bytes(original + b"\n")
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert not archive.parent.exists()
+    assert "does not match" in capsys.readouterr().err
+
+    schedule_file.write_bytes(original)
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out) == {"captures": 2, "received": 2, "inserted": 2, "fixtures": True}
+
+    manifest.write_text(json.dumps(captures))
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["inserted"] == 0
     store = SnapshotStore(archive, read_only=True)

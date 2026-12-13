@@ -107,10 +107,18 @@ cannot supply pregame schedule evidence for that game. The importer validates
 the batch before writing and reports normalized and inserted row counts.
 An identical retry inserts zero rows. Add `--fixtures` for synthetic captures.
 
+If you recorded a SHA-256 checksum when preserving the original response, pass
+it as `--expected-sha256` to verify the saved file before import. The checksum
+covers the exact file bytes, including whitespace and line endings. Use separate
+capture records to substantiate the observation timestamp.
+
 To restore several captures for the same season in one transaction, use
 `import-game-batch`. Its private manifest is a JSON array whose entries have
 `file` and `observed_at` fields. Relative paths resolve from the manifest's
 directory. Each timestamp is the original capture time for that file.
+Add an optional `sha256` field to any entry that has a recorded checksum.
+Supply 64 hexadecimal characters for each checksum. An invalid or mismatched
+checksum stops the entire import before the archive is opened.
 
 ```sh
 python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \

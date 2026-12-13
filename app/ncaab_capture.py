@@ -1,8 +1,10 @@
 """Capture, import and replay NCAAB data in the private archive."""
 import argparse
 from dataclasses import asdict
+from hashlib import sha256
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +29,10 @@ class DecisionDigestMismatchError(ValueError):
 
 class EmptyDecisionPlanError(ValueError):
     """The schedule archive contains no eligible decisions for the window."""
+
+
+class CaptureChecksumError(ValueError):
+    """A saved game capture failed checksum validation."""
 
 
 def instant(value: str) -> datetime:
@@ -81,11 +87,17 @@ def import_moneylines(path: Path, store: SnapshotStore) -> dict:
 
 def _load_game_capture(
     path: Path, *, observed_at: datetime, teams: dict[int, set[int]], include_fixtures: bool,
+    expected_sha256: str | None = None,
 ) -> tuple[Snapshot, ...]:
     with path.open("rb") as capture:
         raw = capture.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("saved capture exceeds the maximum response size")
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+            raise CaptureChecksumError("Supply a SHA-256 checksum with 64 hexadecimal characters.")
+        if sha256(raw).hexdigest() != expected_sha256.lower():
+            raise CaptureChecksumError("A saved capture does not match its expected SHA-256 checksum.")
     return normalize_games(
         json.loads(raw), observed_at=observed_at, d1_teams=teams, is_fixture=include_fixtures,
     )
@@ -93,13 +105,14 @@ def _load_game_capture(
 
 def import_games(
     path: Path, *, db: Path, observed_at: datetime, season: int,
-    membership_path: Path, include_fixtures: bool = False,
+    membership_path: Path, include_fixtures: bool = False, expected_sha256: str | None = None,
 ) -> dict:
     """Import a saved response with a caller-verified original observation time."""
     observed_at = _aware(observed_at)
     teams = membership(membership_path, season)
     snapshots = _load_game_capture(
         path, observed_at=observed_at, teams=teams, include_fixtures=include_fixtures,
+        expected_sha256=expected_sha256,
     )
     inserted = SnapshotStore(db).append(snapshots)
     return {
@@ -121,9 +134,12 @@ def import_game_batch(
         if (not isinstance(entry, dict) or not isinstance(entry.get("file"), str)
                 or not entry["file"].strip() or not isinstance(entry.get("observed_at"), str)):
             raise ValueError("each capture needs a file and its original observation timestamp")
+        expected_sha256 = entry.get("sha256")
+        if "sha256" in entry and not isinstance(expected_sha256, str):
+            raise CaptureChecksumError("The manifest's sha256 field must be a checksum string.")
         snapshots.extend(_load_game_capture(
             manifest.parent / entry["file"], observed_at=instant(entry["observed_at"]),
-            teams=teams, include_fixtures=include_fixtures,
+            teams=teams, include_fixtures=include_fixtures, expected_sha256=expected_sha256,
         ))
     inserted = SnapshotStore(db).append(snapshots)
     return {
@@ -308,6 +324,7 @@ def main(argv=None) -> int:
     games = sub.add_parser("import-games", help="Import one saved CBBD games capture offline")
     games.add_argument("--file", type=Path, required=True)
     games.add_argument("--observed-at", type=instant, required=True, help="Original capture timestamp")
+    games.add_argument("--expected-sha256", help="Verify the saved response against a recorded SHA-256 checksum")
     batch = sub.add_parser("import-game-batch", help="Import saved CBBD game captures atomically")
     batch.add_argument("--manifest", type=Path, required=True)
     for importer in (games, batch):
@@ -382,6 +399,7 @@ def main(argv=None) -> int:
             print(json.dumps(import_games(
                 args.file, db=args.db, observed_at=args.observed_at, season=args.season,
                 membership_path=args.membership, include_fixtures=args.fixtures,
+                expected_sha256=args.expected_sha256,
             )))
         elif args.command == "import-game-batch":
             print(json.dumps(import_game_batch(
@@ -441,6 +459,8 @@ def main(argv=None) -> int:
         parser.exit(1, f"NCAAB audit failed. {exc}\n")
     except EmptyDecisionPlanError as exc:
         parser.exit(1, f"NCAAB decision plan failed. {exc}\n")
+    except CaptureChecksumError as exc:
+        parser.exit(1, f"NCAAB game import failed. {exc}\n")
     except HTTPError as exc:
         parser.exit(1, f"CBBD request failed (HTTP {exc.code}); check access and parameters.\n")
     except (URLError, OSError, ValueError, KeyError, TypeError, OverflowError,
