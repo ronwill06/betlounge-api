@@ -1,4 +1,5 @@
 """Men's Division I moneyline research baseline; no provider fetching or trades."""
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby
@@ -128,15 +129,59 @@ def _probability(home: float, away: float, neutral: bool, config: EloConfig) -> 
 
 def forecast(history: Iterable[FinalResult], game: Game, *, as_of: datetime,
              config: EloConfig = EloConfig(), include_fixtures: bool = False) -> WinForecast:
+    prediction, = forecast_many(
+        history, (game,), as_of=as_of, config=config, include_fixtures=include_fixtures,
+    )
+    return prediction
+
+
+def forecast_many(
+    history: Iterable[FinalResult], games: Iterable[Game], *, as_of: datetime,
+    config: EloConfig = EloConfig(), include_fixtures: bool = False,
+) -> tuple[WinForecast, ...]:
+    """Forecast games at one cutoff, sharing the visible Elo replay within each season."""
     _aware(as_of)
-    if not game.schedule_available_at <= as_of <= game.start:
-        raise ValueError("forecast must be after schedule availability and no later than tipoff")
-    if game.is_fixture != include_fixtures:
-        raise ValueError("fixture and real-data modes must remain separate")
-    # Deliberately reset ratings each season until offseason priors are validated.
-    rows = [r for r in visible_results(history, as_of=as_of, include_fixtures=include_fixtures)
-            if r.game.season == game.season and r.game.game_id != game.game_id
-            and r.game.start < as_of]
+    games = tuple(games)
+    if not games:
+        return ()
+    for game in games:
+        if not game.schedule_available_at <= as_of <= game.start:
+            raise ValueError("forecast must be after schedule availability and no later than tipoff")
+        if game.is_fixture != include_fixtures:
+            raise ValueError("fixture and real-data modes must remain separate")
+
+    history_by_season: dict[int, list[FinalResult]] = defaultdict(list)
+    historical_seasons: dict[str, int] = {}
+    seasons = {game.season for game in games}
+    for result in visible_results(history, as_of=as_of, include_fixtures=include_fixtures):
+        if result.game.season in seasons and result.game.start < as_of:
+            history_by_season[result.game.season].append(result)
+            historical_seasons[result.game.game_id] = result.game.season
+
+    replays = {}
+    predictions = []
+    for game in games:
+        # Preserve target exclusion even when the caller supplies an older result with the same ID.
+        excluded = game.game_id if historical_seasons.get(game.game_id) == game.season else None
+        key = (game.season, excluded)
+        if key not in replays:
+            rows = history_by_season[game.season]
+            if excluded is not None:
+                rows = [row for row in rows if row.game.game_id != excluded]
+            ratings, counts = _replay_ratings(rows, config)
+            replays[key] = ratings, counts, len(rows)
+        ratings, counts, historical_count = replays[key]
+        home = ratings.get(game.home_id, config.initial_rating)
+        away = ratings.get(game.away_id, config.initial_rating)
+        probability = _probability(home, away, game.neutral_site, config)
+        predictions.append(WinForecast(
+            game.game_id, as_of, home, away, probability, 1 - probability, historical_count,
+            counts.get(game.home_id, 0), counts.get(game.away_id, 0),
+        ))
+    return tuple(predictions)
+
+
+def _replay_ratings(rows: list[FinalResult], config: EloConfig) -> tuple[dict[str, float], dict[str, int]]:
     ratings: dict[str, float] = {}
     counts: dict[str, int] = {}
     for _, batch in groupby(rows, key=lambda r: r.game.start):
@@ -151,11 +196,7 @@ def forecast(history: Iterable[FinalResult], game: Game, *, as_of: datetime,
                 counts[team] = counts.get(team, 0) + 1
         for team, change in changes.items():
             ratings[team] = ratings.get(team, config.initial_rating) + change
-    h = ratings.get(game.home_id, config.initial_rating)
-    a = ratings.get(game.away_id, config.initial_rating)
-    p = _probability(h, a, game.neutral_site, config)
-    return WinForecast(game.game_id, as_of, h, a, p, 1 - p, len(rows),
-                       counts.get(game.home_id, 0), counts.get(game.away_id, 0))
+    return ratings, counts
 
 
 @dataclass(frozen=True)
