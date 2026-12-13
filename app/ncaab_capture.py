@@ -418,8 +418,9 @@ def main(argv=None) -> int:
     audit.add_argument("--expected-decisions-sha256", help="Verify the full original decision list")
     audit.add_argument("--fingerprint-archive", action="store_true", help="Report the digest of the archived inputs")
     audit.add_argument("--expected-archive-sha256", help="Verify the archived inputs before scoring")
-    replay = sub.add_parser("replay")
+    replay = sub.add_parser("replay", help="Summarize an existing game archive")
     replay.add_argument("--as-of", type=instant)
+    replay.add_argument("--fixtures", action="store_true", help="Replay fixture snapshots only")
     args = parser.parse_args(argv)
     try:
         if args.command == "capture":
@@ -502,11 +503,14 @@ def main(argv=None) -> int:
                 fingerprint_archive=args.fingerprint_archive, expected_archive_sha256=args.expected_archive_sha256,
                 by_month=args.by_month,
             )))
-        else:
-            store = SnapshotStore(args.db)
+        elif args.command == "replay":
             cutoff = args.as_of or datetime.now(timezone.utc)
-            rows = store.before(as_of=cutoff)
-            history = materialize(rows, as_of=cutoff)
+            try:
+                store = SnapshotStore(args.db, read_only=True)
+                rows = store.before(as_of=cutoff, include_fixtures=args.fixtures)
+            except (OSError, ValueError, sqlite3.Error):
+                parser.exit(1, "NCAAB replay failed. Check the existing private archive path and permissions.\n")
+            history = materialize(rows, as_of=cutoff, include_fixtures=args.fixtures)
             print(json.dumps({"as_of": cutoff.isoformat(), "snapshots": len(rows),
                               "games": len(history.games), "final_revisions": len(history.finals),
                               "missing_pregame_schedule": history.missing_pregame_schedule,

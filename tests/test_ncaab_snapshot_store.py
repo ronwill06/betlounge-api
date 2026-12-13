@@ -448,6 +448,57 @@ def moneyline_audit_args(tmp_path, archive, schedule):
     ]
 
 
+@pytest.mark.parametrize("contents", [None, b"", b"not a SQLite archive"])
+def test_replay_refuses_to_create_or_modify_an_invalid_archive(tmp_path, capsys, contents):
+    archive = tmp_path / "private" / "db.sqlite3"
+    if contents is not None:
+        archive.parent.mkdir(mode=0o700)
+        archive.write_bytes(contents)
+        archive.chmod(0o600)
+    with pytest.raises(SystemExit) as failure:
+        main(["--db", str(archive), "replay", "--as-of", TIP.isoformat()])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "NCAAB replay failed. Check the existing private archive path and permissions.\n"
+    if contents is None:
+        assert not archive.parent.exists()
+    else:
+        assert archive.read_bytes() == contents
+
+
+def test_replay_reads_legacy_archive_and_isolates_fixtures(tmp_path, capsys):
+    store = SnapshotStore(tmp_path / "private" / "archive #1?.sqlite3")
+    real = snap(TIP - timedelta(days=1))
+    fixture = replace(real, game_id="fixture:cbbd:9", is_fixture=True)
+    final_at = TIP + timedelta(hours=2)
+    fixture_final = replace(
+        fixture, status="final", home_points=75, away_points=70, observed_at=final_at,
+    )
+    assert store.append([real, fixture, fixture_final]) == 3
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP TABLE moneyline_captures")
+    original = store.path.read_bytes()
+    store.path.chmod(0o400)
+    args = ["--db", str(store.path), "replay", "--as-of"]
+    later = (final_at + timedelta(seconds=1)).isoformat()
+
+    assert main([*args, later]) == 0
+    real_report = json.loads(capsys.readouterr().out)
+    assert real_report["snapshots"] == real_report["games"] == 1
+    assert real_report["final_revisions"] == 0
+
+    assert main([*args, final_at.isoformat(), "--fixtures"]) == 0
+    at_cutoff = json.loads(capsys.readouterr().out)
+    assert at_cutoff["snapshots"] == at_cutoff["games"] == 1
+    assert at_cutoff["final_revisions"] == 0
+    assert main([*args, later, "--fixtures"]) == 0
+    after_cutoff = json.loads(capsys.readouterr().out)
+    assert after_cutoff["snapshots"] == 2
+    assert after_cutoff["games"] == after_cutoff["final_revisions"] == 1
+    assert store.path.read_bytes() == original
+
+
 def test_moneyline_audit_refuses_to_create_missing_archive(tmp_path, capsys):
     archive = tmp_path / "missing-private" / "db.sqlite3"
     schedule = snap(TIP - timedelta(days=1))

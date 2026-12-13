@@ -63,6 +63,8 @@ python -m app.ncaab_capture replay
 
 Use date windows of at most 31 days and respect API limits. Replay prints
 counts only, including games without pregame evidence and quarantined games.
+It opens an existing archive read-only and supports schedule-only archives.
+Use `replay --fixtures` to replay synthetic snapshots separately.
 Capture stamps when the response was actually observed; downloading old
 final scores today cannot recreate historical pregame schedules or original
 availability. Keep replay cutoffs point-in-time; materialize separately for
