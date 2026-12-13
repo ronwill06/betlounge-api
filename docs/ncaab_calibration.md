@@ -281,6 +281,18 @@ in the report. Row order, JSON formatting and equivalent timezone offsets
 produce the same digest. Record the holdout bounds, label cutoff, quote
 source and quote age limit with the digest in the evaluation protocol.
 
+Add `--fingerprint-archive` to record `archive_sha256` for the archived
+inputs read together by `audit-moneylines`. It covers game snapshots
+before the label cutoff (or latest decision when no label cutoff is set)
+and captures from the selected quote source before the latest decision,
+using the selected data mode. A backfill within these bounds can change
+the digest even if the final scores are identical.
+
+Rerun the same audit with `--expected-archive-sha256` to check the digest
+before scoring. Keep the input settings and decision digest alongside it.
+The archive digest records the contents read by the audit. Original capture
+times still require independent evidence.
+
 ### Planning decisions from a frozen schedule
 
 Use `plan-decisions` to generate one decision per eligible game from

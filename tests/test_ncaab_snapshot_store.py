@@ -543,15 +543,19 @@ def test_moneyline_audit_reads_one_archive_state_during_concurrent_import(tmp_pa
         return rows
 
     args = moneyline_audit_args(tmp_path, store.path, schedule)
+    assert main([*args, "--fingerprint-archive"]) == 0
+    digest = json.loads(capsys.readouterr().out)["archive_sha256"]
     with monkeypatch.context() as patch:
         patch.setattr(SnapshotStore, "_snapshot_rows_before", staticmethod(read_then_import))
-        assert main(args) == 0
+        assert main([*args, "--expected-archive-sha256", digest]) == 0
     report = json.loads(capsys.readouterr().out)
+    assert report["archive_sha256"] == digest
     assert report["eligible_schedules"] == report["missing_quotes"] == 1
     assert report["matched_quotes"] == 0
 
-    assert main(args) == 0
+    assert main([*args, "--fingerprint-archive"]) == 0
     report = json.loads(capsys.readouterr().out)
+    assert report["archive_sha256"] != digest
     assert report["eligible_schedules"] == report["matched_quotes"] == 1
     assert report["missing_quotes"] == 0
 
@@ -857,6 +861,52 @@ def test_moneyline_audit_verifies_the_full_decision_file_before_selecting_holdou
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "NCAAB audit failed. The decision file does not match the expected digest.\n"
+
+
+@pytest.mark.parametrize("backfill", ["final", "quote"])
+def test_moneyline_archive_digest_checks_only_bounded_inputs(
+    tmp_path, capsys, monkeypatch, backfill,
+):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    assert store.append([schedule]) == 1
+    assert store.append_moneyline_capture(make_quote_capture(schedule))
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    decision_at = TIP - timedelta(minutes=5)
+    (tmp_path / "decisions.json").write_text(json.dumps([
+        {"game_id": schedule.game_id, "as_of": decision_at.isoformat()},
+    ]))
+    labels_as_of = TIP + timedelta(hours=3)
+    score = {"status": "final", "homePoints": 75, "awayPoints": 70}
+    args += ["--labels-as-of", labels_as_of.isoformat(), "--score-market"]
+    assert main([*args, "--fingerprint-archive"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    digest = report["archive_sha256"]
+    assert len(digest) == 64
+    assert report["archive_digest_format"] == "betlounge-ncaab-audit-archive-v1"
+
+    assert store.append([snap(labels_as_of, **score)]) == 1
+    assert store.append_moneyline_capture(make_quote_capture(schedule, version=3, minutes=5))
+    assert store.append_moneyline_capture(make_quote_capture(schedule, source="other-book"))
+    verify = [*args, "--expected-archive-sha256", digest]
+    assert main(verify) == 0
+    assert json.loads(capsys.readouterr().out) == report
+
+    if backfill == "final":
+        assert store.append([snap(labels_as_of - timedelta(seconds=1), **score)]) == 1
+    else:
+        assert store.append_moneyline_capture(make_quote_capture(schedule, version=2, minutes=10))
+
+    def unexpected_scoring(*args, **kwargs):
+        pytest.fail("Archive verification must finish before the audit scores any inputs")
+
+    monkeypatch.setattr("app.ncaab_capture.audit_pregame_moneyline_coverage", unexpected_scoring)
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "NCAAB audit failed. The archived inputs do not match the expected digest.\n"
 
 
 def test_plan_decisions_freezes_schedule_before_the_window(tmp_path, capsys):
