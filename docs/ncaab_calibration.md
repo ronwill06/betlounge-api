@@ -299,3 +299,18 @@ keeps decisions before the exclusive end. Games first observed at or after
 the planning cutoff are outside this plan. Later cancellations, revisions,
 quotes and outcomes do not change the saved list. The command writes a new
 owner-only file and prints the digest for `--expected-decisions-sha256`.
+
+To combine separately planned slates, use `assemble-decisions` before
+running the holdout:
+
+```sh
+python -m app.ncaab_capture assemble-decisions \
+  --decisions ~/.betlounge-private/slate-a.json ~/.betlounge-private/slate-b.json \
+  --output ~/.betlounge-private/combined-decisions.json
+```
+
+The command keeps all original decisions, including games with missing quotes
+or outcomes. It keeps one copy of identical decisions, including equivalent
+timezone offsets, and stops if the same game has conflicting decision times.
+The new private file uses the same format as `plan-decisions`. Use the reported
+digest to verify the combined file in `audit-moneylines`.
