@@ -228,6 +228,12 @@ final or a schedule quarantined by that cutoff counts under
 cannot change the pregame quote matches. These counts measure data coverage
 before scoring a model.
 
+Add `--by-month` to group the selected decisions by UTC decision month
+and count eligible schedules, matching quotes, and coverage gaps. Months
+with decisions appear even when nothing matches. With `--labels-as-of`,
+each month also reports how many quote matches have usable outcomes.
+Without a label cutoff, the monthly outcome counts are null.
+
 Use `--score-market` with `--labels-as-of` to report a market baseline on
 exactly the `outcomes.market_ready` games. The audit normalizes the two
 inverse decimal prices to a home-win probability and reports sample count,

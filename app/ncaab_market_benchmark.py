@@ -1,6 +1,6 @@
 """Compare frozen holdout probabilities with one source's pregame quotes."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import groupby
@@ -242,6 +242,18 @@ class MoneylineAuditUncertainty:
 
 
 @dataclass(frozen=True)
+class MoneylineMonthCoverage:
+    month: str
+    decisions: int
+    unavailable_schedules: int
+    eligible_schedules: int
+    missing_quotes: int
+    matched_quotes: int
+    market_ready: int | None
+    missing_or_incompatible_outcomes: int | None
+
+
+@dataclass(frozen=True)
 class PregameMoneylineCoverage:
     decision_count: int
     unavailable_schedule_ids: tuple[str, ...]
@@ -253,6 +265,7 @@ class PregameMoneylineCoverage:
     elo_score: Metrics | None = None
     reliability: MoneylineAuditReliability | None = None
     uncertainty: MoneylineAuditUncertainty | None = None
+    by_month: tuple[MoneylineMonthCoverage, ...] = ()
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -292,12 +305,37 @@ def _audit_uncertainty(cohort, market, elo, labels) -> MoneylineAuditUncertainty
     return MoneylineAuditUncertainty(len(cohort), week_count, minimum_weeks, resamples, seed, intervals)
 
 
+def _monthly_coverage(
+    decisions: tuple[Decision, ...], unavailable: Iterable[str], missing: Iterable[str],
+    matched: Iterable[str], ready: Iterable[str] | None,
+) -> tuple[MoneylineMonthCoverage, ...]:
+    months = {decision.game_id: _aware(decision.as_of).strftime("%Y-%m") for decision in decisions}
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    cohorts = {
+        "decisions": months, "unavailable": unavailable, "missing": missing,
+        "matched": matched, "ready": () if ready is None else ready,
+    }
+    for name, game_ids in cohorts.items():
+        for game_id in game_ids:
+            counts[months[game_id]][name] += 1
+    return tuple(
+        MoneylineMonthCoverage(
+            month=month, decisions=count["decisions"], unavailable_schedules=count["unavailable"],
+            eligible_schedules=count["decisions"] - count["unavailable"],
+            missing_quotes=count["missing"], matched_quotes=count["matched"],
+            market_ready=None if ready is None else count["ready"],
+            missing_or_incompatible_outcomes=None if ready is None else count["matched"] - count["ready"],
+        )
+        for month, count in sorted(counts.items())
+    )
+
+
 def audit_pregame_moneyline_coverage(
     snapshots: Iterable[Snapshot], decisions: Iterable[Decision],
     quotes: Iterable[MoneylineQuote], *, source: str, max_quote_age: timedelta,
     include_fixtures: bool = False, labels_as_of: datetime | None = None,
     score_market: bool = False, compare_elo: bool = False,
-    with_reliability: bool = False, with_uncertainty: bool = False,
+    with_reliability: bool = False, with_uncertainty: bool = False, by_month: bool = False,
 ) -> PregameMoneylineCoverage:
     """Audit pregame quotes and optionally score them against compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
@@ -367,6 +405,7 @@ def audit_pregame_moneyline_coverage(
     elo_score = None
     reliability = None
     uncertainty = None
+    ready = None
     if labels_as_of is not None:
         result_history = materialize(
             (row for game_id in matched_games for row in schedules[game_id]),
@@ -399,8 +438,12 @@ def audit_pregame_moneyline_coverage(
     if with_uncertainty and uncertainty is None:
         uncertainty = _audit_uncertainty((), (), (), ())
 
+    monthly = ()
+    if by_month:
+        ready_ids = None if ready is None else (result.game.game_id for result in ready)
+        monthly = _monthly_coverage(decisions, unavailable, missing, matched_games, ready_ids)
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
         MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score,
-        reliability, uncertainty,
+        reliability, uncertainty, monthly,
     )
