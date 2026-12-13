@@ -12,20 +12,25 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 from .historical_ingestion import AvailabilityBasis, SourceSnapshot, sha256_rows
-from .ncaab_quote_ingestion import normalize_moneyline_capture
+from .ncaab_quote_ingestion import IngestedMoneylineSnapshot, normalize_moneyline_capture
 from .ncaab_ingestion import MAX_BYTES, Snapshot, _aware, fetch_games, materialize, normalize_games
 from .ncaab_logistic import Decision
 from .ncaab_market_benchmark import audit_pregame_moneyline_coverage
-from .ncaab_snapshot_store import SnapshotStore, _encode, _decode
+from .ncaab_snapshot_store import SnapshotStore, _encode, _decode, _encode_moneyline_capture
 from .api_quota import QuotaCache, QuotaUnavailable, RequestInProgress
 from .private_files import write_new_private_file
 
 DEFAULT_ROOT = Path.home() / ".betlounge-private"
 DECISION_DIGEST_FORMAT = "betlounge-ncaab-decisions-v1"
+ARCHIVE_DIGEST_FORMAT = "betlounge-ncaab-audit-archive-v1"
 
 
 class DecisionDigestMismatchError(ValueError):
     """The original decisions differ from the registered evaluation inputs."""
+
+
+class ArchiveDigestMismatchError(ValueError):
+    """The archived audit inputs differ from the registered inputs."""
 
 
 class EmptyDecisionPlanError(ValueError):
@@ -266,6 +271,18 @@ def plan_decisions(
     }
 
 
+def _archive_digest(
+    snapshots: tuple[Snapshot, ...], captures: tuple[IngestedMoneylineSnapshot, ...],
+) -> str:
+    """Hash the canonical records in the archive's stable replay order."""
+    digest = sha256(f"{ARCHIVE_DIGEST_FORMAT}\n".encode("utf-8"))
+    for snapshot in snapshots:
+        digest.update(f"game {_encode(snapshot)}\n".encode("utf-8"))
+    for capture in captures:
+        digest.update(f"moneyline {_encode_moneyline_capture(capture)}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 def audit_moneylines(
     path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
     include_fixtures: bool, quote_gaps: bool = False,
@@ -273,7 +290,8 @@ def audit_moneylines(
     compare_elo: bool = False, paired_reliability: bool = False,
     paired_uncertainty: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
-    expected_decisions_sha256: str | None = None,
+    expected_decisions_sha256: str | None = None, fingerprint_archive: bool = False,
+    expected_archive_sha256: str | None = None,
 ) -> dict:
     """Report coverage on explicit historical decisions in an optional holdout window."""
     if (decision_start is None) != (decision_end is None):
@@ -298,6 +316,11 @@ def audit_moneylines(
         schedules, captures = store.moneyline_audit_inputs_before(
             source=source, as_of=cutoff, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
         )
+    archive_sha256 = None
+    if fingerprint_archive or expected_archive_sha256 is not None:
+        archive_sha256 = _archive_digest(schedules, captures)
+        if expected_archive_sha256 is not None and archive_sha256 != expected_archive_sha256:
+            raise ArchiveDigestMismatchError("The archived inputs do not match the expected digest.")
     coverage = audit_pregame_moneyline_coverage(
         schedules, decisions, (quote for capture in captures for quote in capture.quotes),
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
@@ -316,6 +339,9 @@ def audit_moneylines(
         result["decision_window"] = decision_window
     if expected_decisions_sha256 is not None:
         result["decisions_sha256"] = expected_decisions_sha256
+    if archive_sha256 is not None:
+        result["archive_sha256"] = archive_sha256
+        result["archive_digest_format"] = ARCHIVE_DIGEST_FORMAT
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
     if coverage.outcomes is not None:
@@ -387,6 +413,8 @@ def main(argv=None) -> int:
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
     audit.add_argument("--decision-end", type=instant, help="Exclusive end of the decision window")
     audit.add_argument("--expected-decisions-sha256", help="Verify the full original decision list")
+    audit.add_argument("--fingerprint-archive", action="store_true", help="Report the digest of the archived inputs")
+    audit.add_argument("--expected-archive-sha256", help="Verify the archived inputs before scoring")
     replay = sub.add_parser("replay")
     replay.add_argument("--as-of", type=instant)
     args = parser.parse_args(argv)
@@ -468,6 +496,7 @@ def main(argv=None) -> int:
                 paired_uncertainty=args.paired_uncertainty,
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,
+                fingerprint_archive=args.fingerprint_archive, expected_archive_sha256=args.expected_archive_sha256,
             )))
         else:
             store = SnapshotStore(args.db)
@@ -480,7 +509,7 @@ def main(argv=None) -> int:
                               "quarantined_games": history.quarantined_games}))
     except (QuotaUnavailable, RequestInProgress) as exc:
         parser.exit(1, str(exc) + "\n")
-    except DecisionDigestMismatchError as exc:
+    except (DecisionDigestMismatchError, ArchiveDigestMismatchError) as exc:
         parser.exit(1, f"NCAAB audit failed. {exc}\n")
     except EmptyDecisionPlanError as exc:
         parser.exit(1, f"NCAAB decision plan failed. {exc}\n")
