@@ -291,7 +291,7 @@ def audit_player_prop_backtest_readiness(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision],
     quotes: Iterable[PlayerPropQuote], *, labels_as_of: datetime,
     source: str, line: float | Mapping[PlayerDecision, float], max_quote_age: timedelta,
-    include_fixtures: bool = False,
+    include_fixtures: bool = False, quote_gaps_by_month: bool = False,
 ) -> PlayerPropBacktestReadiness:
     """Find the exact decision cohort with both frozen outcomes and prices."""
     decisions = tuple(decisions)
@@ -301,7 +301,7 @@ def audit_player_prop_backtest_readiness(
     )
     quote_coverage = audit_pregame_player_prop_coverage(
         decisions, quotes, source=source, line=line, max_quote_age=max_quote_age,
-        include_fixtures=include_fixtures,
+        include_fixtures=include_fixtures, quote_gaps_by_month=quote_gaps_by_month,
     )
     if outcomes.decision_count != quote_coverage.decision_count:
         raise ValueError("coverage audits disagree on decision count")
