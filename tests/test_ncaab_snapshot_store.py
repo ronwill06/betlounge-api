@@ -754,3 +754,49 @@ def test_plan_decisions_rejects_a_late_cutoff_and_writes_nothing_for_empty_windo
     assert failure.value.code == 1
     assert "No eligible pregame schedules" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_assemble_ncaab_decisions_keeps_the_original_times_and_fingerprint(tmp_path, capsys):
+    schedule = snap(TIP - timedelta(days=1))
+    first = {"game_id": schedule.game_id, "as_of": TIP.isoformat()}
+    retry = {**first, "as_of": TIP.astimezone(timezone(timedelta(hours=-8))).isoformat()}
+    second = {"game_id": "cbbd:8", "as_of": (TIP + timedelta(days=1)).isoformat()}
+    a, b, output = (tmp_path / name for name in ("a.json", "b.json", "combined.json"))
+    a.write_text(json.dumps([first]))
+    b.write_text(json.dumps([second, retry]))
+    unused = tmp_path / "unused.sqlite3"
+    args = ["--db", str(unused), "assemble-decisions", "--decisions", str(b), str(a)]
+    assert main([*args, "--output", str(output)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report.pop("input_files") == 2
+    assert report.pop("repeated_decisions") == 1
+    saved = output.read_bytes()
+    assert S_IMODE(output.stat().st_mode) == 0o600
+    assert json.loads(saved) == [second, first]
+    assert not unused.exists()
+    assert main(["fingerprint-decisions", "--decisions", str(output)]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+
+    # The combined list still counts games without schedules or prices in the archive.
+    store = make_store(tmp_path)
+    assert store.append([schedule]) == 1
+    assert main([
+        "--db", str(store.path), "audit-moneylines", "--decisions", str(output),
+        "--source", "test-book", "--max-quote-age-minutes", "30",
+        "--expected-decisions-sha256", report["decisions_sha256"],
+    ]) == 0
+    audited = json.loads(capsys.readouterr().out)
+    assert audited["decisions"] == 2
+    assert audited["missing_quotes"] == audited["unavailable_schedules"] == 1
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--output", str(output)])
+    assert failure.value.code == 1
+    assert output.read_bytes() == saved
+
+    b.write_text(json.dumps([second, {**first, "as_of": (TIP + timedelta(minutes=1)).isoformat()}]))
+    conflict_output = tmp_path / "conflict.json"
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--output", str(conflict_output)])
+    assert failure.value.code == 1
+    assert not conflict_output.exists()

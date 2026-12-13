@@ -105,14 +105,42 @@ def _decision_digest(decisions: list[Decision]) -> str:
     return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *_decision_rows(decisions)])
 
 
-def fingerprint_decisions(path: Path) -> dict:
-    """Fingerprint the game identities and decision times without using the archive."""
-    decisions = _load_decisions(path)
+def _decision_file_report(decisions: list[Decision]) -> dict:
     return {
         "format": DECISION_DIGEST_FORMAT,
         "decisions": len(decisions),
         "decisions_sha256": _decision_digest(decisions),
     }
+
+
+def fingerprint_decisions(path: Path) -> dict:
+    """Fingerprint the game identities and decision times without using the archive."""
+    return _decision_file_report(_load_decisions(path))
+
+
+def _write_decisions(path: Path, decisions: list[Decision]) -> None:
+    payload = json.dumps(_decision_rows(decisions), indent=2) + "\n"
+    write_new_private_file(path, payload.encode("utf-8"))
+
+
+def assemble_decisions(*, paths: list[Path], output: Path) -> dict:
+    """Combine predeclared slates with one original decision time per game."""
+    if not paths:
+        raise ValueError("provide at least one decision file")
+    by_game: dict[str, Decision] = {}
+    repeated = 0
+    for path in paths:
+        for decision in _load_decisions(path):
+            previous = by_game.get(decision.game_id)
+            if previous is None:
+                by_game[decision.game_id] = decision
+            elif previous == decision:
+                repeated += 1
+            else:
+                raise ValueError("conflicting decision times for the same game")
+    decisions = list(by_game.values())
+    _write_decisions(output, decisions)
+    return {**_decision_file_report(decisions), "input_files": len(paths), "repeated_decisions": repeated}
 
 
 def plan_decisions(
@@ -136,8 +164,7 @@ def plan_decisions(
     if not decisions:
         raise EmptyDecisionPlanError("No eligible pregame schedules were known at the cutoff for this window.")
 
-    payload = json.dumps(_decision_rows(decisions), indent=2) + "\n"
-    write_new_private_file(output, payload.encode("utf-8"))
+    _write_decisions(output, decisions)
     return {
         "schedule_as_of": cutoff.isoformat(),
         "decision_start": start.isoformat(), "decision_end": end.isoformat(),
@@ -229,6 +256,9 @@ def main(argv=None) -> int:
     moneylines.add_argument("--file", type=Path, required=True)
     fingerprint = sub.add_parser("fingerprint-decisions", help="Fingerprint the original decisions")
     fingerprint.add_argument("--decisions", type=Path, required=True)
+    assemble = sub.add_parser("assemble-decisions", help="Combine original decisions from several files")
+    assemble.add_argument("--decisions", type=Path, nargs="+", required=True)
+    assemble.add_argument("--output", type=Path, required=True, help="New private decisions JSON file")
     plan = sub.add_parser("plan-decisions", help="Save decisions from a frozen pregame schedule")
     plan.add_argument("--schedule-as-of", type=instant, required=True)
     plan.add_argument("--decision-start", type=instant, required=True)
@@ -290,6 +320,8 @@ def main(argv=None) -> int:
             print(json.dumps(import_moneylines(args.file, SnapshotStore(args.db))))
         elif args.command == "fingerprint-decisions":
             print(json.dumps(fingerprint_decisions(args.decisions)))
+        elif args.command == "assemble-decisions":
+            print(json.dumps(assemble_decisions(paths=args.decisions, output=args.output)))
         elif args.command == "plan-decisions":
             store = SnapshotStore(args.db, read_only=True)
             print(json.dumps(plan_decisions(
