@@ -1,6 +1,7 @@
 """Import verified player-stat release files into the private research ledger."""
 
 import argparse
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -87,7 +88,7 @@ def _decision(data: dict) -> PlayerDecision:
 
 def audit_outcomes(
     *, db: Path, path: Path, labels_as_of: datetime,
-    include_fixtures: bool,
+    include_fixtures: bool, by_month: bool = False,
 ) -> dict:
     """Report frozen outcome coverage for an explicit decision universe."""
     rows = json.loads(path.read_text(encoding="utf-8"))
@@ -104,7 +105,7 @@ def audit_outcomes(
     coverage = audit_player_outcome_coverage(
         store, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
     )
-    return {
+    report = {
         "labels_as_of": coverage.labels_as_of.isoformat(),
         "decisions": coverage.decision_count,
         "missing_outcomes": len(coverage.missing_outcome_keys),
@@ -113,6 +114,26 @@ def audit_outcomes(
         "missing_opportunities": len(coverage.missing_opportunity_keys),
         "zero_opportunities": len(coverage.zero_opportunity_keys),
     }
+    if by_month:
+        months = {decision.key: decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
+                  for decision in decisions}
+        cohorts = {
+            "decisions": months,
+            "matched_outcomes": (match.decision.key for match in coverage.matched),
+            "missing_outcomes": coverage.missing_outcome_keys,
+            "identity_conflicts": coverage.identity_conflict_keys,
+            "missing_opportunities": coverage.missing_opportunity_keys,
+            "zero_opportunities": coverage.zero_opportunity_keys,
+        }
+        counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for field, keys in cohorts.items():
+            for key in keys:
+                counts[months[key]][field] += 1
+        report["by_month"] = [
+            {"month": month, **{field: counts[month][field] for field in cohorts}}
+            for month in sorted(counts)
+        ]
+    return report
 
 
 def main(argv=None) -> int:
@@ -131,6 +152,7 @@ def main(argv=None) -> int:
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--labels-as-of", type=instant, required=True)
     audit.add_argument("--fixtures", action="store_true")
+    audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     args = parser.parse_args(argv)
     try:
         if args.command == "import-nflverse-weekly":
@@ -144,7 +166,7 @@ def main(argv=None) -> int:
         else:
             result = audit_outcomes(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
-                include_fixtures=args.fixtures,
+                include_fixtures=args.fixtures, by_month=args.by_month,
             )
         print(json.dumps(result, sort_keys=True))
     except OutcomeArchiveError as exc:
