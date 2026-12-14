@@ -439,6 +439,43 @@ def test_offline_moneyline_audit_applies_each_decision_cutoff(monkeypatch, tmp_p
     assert failure.value.code == 1
 
 
+def test_moneyline_schedule_gaps_use_only_snapshots_visible_at_the_decision(tmp_path, capsys):
+    store = make_store(tmp_path)
+    later = TIP + timedelta(hours=3)
+    scheduled = TIP - timedelta(days=1)
+    eligible = snap(scheduled, id=13)
+    assert store.append([
+        snap(TIP, id=9),
+        snap(TIP + timedelta(hours=2), id=10, status="final", homePoints=75, awayPoints=70),
+        snap(scheduled, id=11),
+        snap(TIP - timedelta(hours=1), id=11, status="cancelled"),
+        snap(scheduled, id=12),
+        eligible,
+        snap(TIP + timedelta(minutes=1), id=13, status="postponed"),
+    ]) == 7
+    assert store.append_moneyline_capture(make_quote_capture(eligible))
+    args = moneyline_audit_args(tmp_path, store.path, eligible)
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([
+        {"game_id": f"cbbd:{game_id}", "as_of": at.isoformat()}
+        for game_id, at in [(9, TIP), (10, later), (11, TIP), (12, later), (13, TIP)]
+    ]))
+    assert main([*args, "--schedule-gaps", "--labels-as-of",
+                 (later + timedelta(hours=1)).isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["schedule_gaps"] == {
+        "no_visible_snapshot": 1, "missing_pregame_schedule": 1,
+        "quarantined_schedule": 1, "decision_after_tipoff": 1,
+    }
+    assert sum(report["schedule_gaps"].values()) == report["unavailable_schedules"] == 4
+    assert report["eligible_schedules"] == report["matched_quotes"] == 1
+
+    assert main([*args, "--schedule-gaps", "--fixtures"]) == 0
+    fixture_report = json.loads(capsys.readouterr().out)
+    assert fixture_report["schedule_gaps"]["no_visible_snapshot"] == fixture_report["decisions"] == 5
+    assert fixture_report["eligible_schedules"] == 0
+
+
 def moneyline_audit_args(tmp_path, archive, schedule):
     path = tmp_path / "decisions.json"
     path.write_text(json.dumps([{"game_id": schedule.game_id, "as_of": TIP.isoformat()}]))
