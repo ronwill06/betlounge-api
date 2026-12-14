@@ -24,6 +24,10 @@ DEFAULT_ROOT = Path.home() / ".betlounge-private"
 DECISION_DIGEST_FORMAT = "betlounge-ncaab-decisions-v1"
 ARCHIVE_DIGEST_FORMAT = "betlounge-ncaab-audit-archive-v1"
 AUDIT_REPORT_FORMAT = "betlounge-ncaab-moneyline-audit-v1"
+AUDIT_REPORT_OPTIONS = frozenset({
+    "score_market", "compare_elo", "paired_reliability", "paired_uncertainty",
+    "quote_gaps", "schedule_gaps", "by_month", "schedule_outcomes",
+})
 
 
 class DecisionDigestMismatchError(ValueError):
@@ -32,6 +36,10 @@ class DecisionDigestMismatchError(ValueError):
 
 class ArchiveDigestMismatchError(ValueError):
     """The archived audit inputs differ from the registered inputs."""
+
+
+class AuditReportMismatchError(ValueError):
+    """A verified replay produced a different report."""
 
 
 class EmptyDecisionPlanError(ValueError):
@@ -386,6 +394,47 @@ def audit_moneylines(
     return result
 
 
+def verify_moneyline_report(path: Path, decisions: Path, store: SnapshotStore) -> dict:
+    """Replay an exported report with its original settings and fingerprints."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    provenance = saved.get("provenance") if isinstance(saved, dict) else None
+    if (not isinstance(provenance, dict) or provenance.get("format") != AUDIT_REPORT_FORMAT
+            or provenance.get("decision_digest_format") != DECISION_DIGEST_FORMAT
+            or saved.get("archive_digest_format") != ARCHIVE_DIGEST_FORMAT):
+        raise ValueError("unsupported moneyline audit report format")
+    options = provenance.get("options")
+    if (not isinstance(options, dict) or options.keys() != AUDIT_REPORT_OPTIONS
+            or any(type(value) is not bool for value in options.values())):
+        raise ValueError("invalid moneyline audit options")
+
+    decisions_sha256 = saved.get("decisions_sha256")
+    archive_sha256 = saved.get("archive_sha256")
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+           for value in (decisions_sha256, archive_sha256)):
+        raise ValueError("report requires both input fingerprints")
+
+    window = saved.get("decision_window")
+    start = end = None
+    if window is not None:
+        if (not isinstance(window, dict) or not isinstance(window.get("start_inclusive"), str)
+                or not isinstance(window.get("end_exclusive"), str)):
+            raise ValueError("invalid saved decision window")
+        start, end = instant(window["start_inclusive"]), instant(window["end_exclusive"])
+    labels = provenance["labels_as_of"]
+    age = provenance["max_quote_age_seconds"]
+    if (labels is not None and not isinstance(labels, str)) or type(age) not in (int, float):
+        raise ValueError("invalid moneyline audit timing settings")
+    report = audit_moneylines(
+        decisions, store, source=provenance["quote_source"], max_quote_age=timedelta(seconds=age),
+        include_fixtures=provenance["fixtures"], labels_as_of=instant(labels) if labels is not None else None,
+        decision_start=start, decision_end=end, expected_decisions_sha256=decisions_sha256,
+        expected_archive_sha256=archive_sha256, include_provenance=True, **options,
+    )
+    if json.dumps(report, sort_keys=True, allow_nan=False) != json.dumps(saved, sort_keys=True, allow_nan=False):
+        raise AuditReportMismatchError("The replay differs from the saved report.")
+    return {"verified": True, "decisions_sha256": decisions_sha256, "archive_sha256": archive_sha256}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_ROOT / "ncaab.sqlite3")
@@ -446,6 +495,9 @@ def main(argv=None) -> int:
     audit.add_argument("--fingerprint-archive", action="store_true", help="Report the digest of the archived inputs")
     audit.add_argument("--expected-archive-sha256", help="Verify the archived inputs before scoring")
     audit.add_argument("--save-report", type=Path, help="Save an audit report to a new private JSON file")
+    verify = sub.add_parser("verify-moneyline-report", help="Replay and verify a saved moneyline audit")
+    verify.add_argument("--report", type=Path, required=True)
+    verify.add_argument("--decisions", type=Path, required=True)
     replay = sub.add_parser("replay", help="Summarize an existing game archive")
     replay.add_argument("--as-of", type=instant)
     replay.add_argument("--fixtures", action="store_true", help="Replay fixture snapshots only")
@@ -542,6 +594,10 @@ def main(argv=None) -> int:
             else:
                 payload = json.dumps(report)
             print(payload)
+        elif args.command == "verify-moneyline-report":
+            print(json.dumps(verify_moneyline_report(
+                args.report, args.decisions, SnapshotStore(args.db, read_only=True),
+            )))
         elif args.command == "replay":
             cutoff = args.as_of or datetime.now(timezone.utc)
             try:
@@ -556,7 +612,7 @@ def main(argv=None) -> int:
                               "quarantined_games": history.quarantined_games}))
     except (QuotaUnavailable, RequestInProgress) as exc:
         parser.exit(1, str(exc) + "\n")
-    except (DecisionDigestMismatchError, ArchiveDigestMismatchError) as exc:
+    except (DecisionDigestMismatchError, ArchiveDigestMismatchError, AuditReportMismatchError) as exc:
         parser.exit(1, f"NCAAB audit failed. {exc}\n")
     except EmptyDecisionPlanError as exc:
         parser.exit(1, f"NCAAB decision plan failed. {exc}\n")
