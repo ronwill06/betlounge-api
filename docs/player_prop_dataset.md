@@ -30,6 +30,10 @@ decisions and a separate, later label cutoff. Both partitions replay historical
 features at each original decision. No game may straddle the split across
 different players. No hyperparameters or model preprocessing are fitted here.
 
+Schedule checks, label cutoffs and partition boundaries compare UTC
+instants. The repeated local hour when daylight saving time ends can
+contain two different decisions with the same clock time.
+
 Each row keeps the original decision, versioned pregame feature vector, full
 normalized outcome and optional opportunity observations (including manifest
 identifiers and availability evidence), and the partition label cutoff.

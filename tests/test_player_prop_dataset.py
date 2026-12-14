@@ -3,6 +3,7 @@ from math import log
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import sqlite3
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -152,6 +153,46 @@ def test_dataset_batches_pregame_reads_at_eligible_original_cutoffs(store, monke
     assert middle.features.outcome_mean == pytest.approx(70 / 3)
     assert middle.outcome.value == 90
     assert last.features.outcome_mean == 32.5
+
+
+def test_dataset_splits_repeated_local_hour_by_instant(store):
+    pacific = ZoneInfo("America/Los_Angeles")
+    early_decision = datetime(2026, 11, 1, 1, 40, tzinfo=pacific, fold=0)
+    early_tip = datetime(2026, 11, 1, 1, 5, tzinfo=pacific, fold=1)
+    boundary = datetime(2026, 11, 1, 1, 30, tzinfo=pacific, fold=1)
+    late_tip = datetime(2026, 11, 1, 1, 45, tzinfo=pacific, fold=1)
+    labels_as_of = datetime(2026, 11, 1, 3, tzinfo=pacific)
+    first = decision(1, early_tip, as_of=early_decision)
+    second = decision(2, late_tip, as_of=boundary)
+    append_nba(
+        store, 1, early_tip, 20, version=1,
+        available=datetime(2026, 11, 1, 9, 20, tzinfo=timezone.utc),
+    )
+    append_nba(
+        store, 2, late_tip, 40, version=2,
+        available=datetime(2026, 11, 1, 10, 30, tzinfo=timezone.utc),
+    )
+
+    result = split(store, (second, first), train_cutoff=boundary, labels_as_of=labels_as_of)
+    training, = result.train.rows
+    heldout, = result.test.rows
+    assert training.decision == first
+    assert training.outcome.value == 20
+    assert training.features.outcome_mean is None
+    assert heldout.decision == second
+    assert heldout.features.outcome_mean == 20
+    assert heldout.outcome.value == 40
+    assert result.train.labels_as_of is boundary and result.test.labels_as_of is labels_as_of
+
+
+def test_schedule_evidence_compares_instants_during_repeated_local_hour():
+    pacific = ZoneInfo("America/Los_Angeles")
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=pacific, fold=0)
+    second = first.replace(fold=1)
+    valid = replace(decision(1, second), schedule_available_at=first)
+    assert valid.schedule_available_at is first
+    with pytest.raises(ValueError, match="schedule"):
+        replace(valid, as_of=second, target_start=first)
 
 
 def test_outcome_audit_freezes_labels_and_quarantines_schedule_conflicts(store):

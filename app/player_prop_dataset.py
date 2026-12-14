@@ -14,9 +14,10 @@ class SplitDecisionWindowError(ValueError):
     """A game has decisions on both sides of the holdout selection."""
 
 
-def _aware(t):
+def _utc(t: datetime) -> datetime:
     if not isinstance(t, datetime) or t.tzinfo is None or t.utcoffset() is None:
         raise ValueError("timezone-aware timestamps required")
+    return t.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -39,9 +40,7 @@ class PlayerDecision:
     is_fixture: bool = False
 
     def __post_init__(self):
-        for t in (self.target_start, self.as_of, self.schedule_available_at):
-            _aware(t)
-        if not self.schedule_available_at < self.as_of <= self.target_start:
+        if not _utc(self.schedule_available_at) < _utc(self.as_of) <= _utc(self.target_start):
             raise ValueError("schedule must be known strictly before pregame decision")
         if self.sport not in OPPORTUNITY or self.market not in OPPORTUNITY[self.sport]:
             raise ValueError("unsupported sport/market")
@@ -73,21 +72,17 @@ def select_decision_window(
         raise ValueError("provide both decision window bounds")
     if start is None or end is None:
         return decisions, None
-    _aware(start)
-    _aware(end)
-    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    start, end = _utc(start), _utc(end)
     if start >= end:
         raise ValueError("the decision window must have positive duration")
-    if labels_as_of is not None:
-        _aware(labels_as_of)
-        if end > labels_as_of.astimezone(timezone.utc):
-            raise ValueError("the decision window must end by the label cutoff")
+    if labels_as_of is not None and end > _utc(labels_as_of):
+        raise ValueError("the decision window must end by the label cutoff")
 
     selected = []
     inside_games, outside_games = set(), set()
     for decision in decisions:
         game = (decision.sport, decision.game_id)
-        if start <= decision.as_of < end:
+        if start <= _utc(decision.as_of) < end:
             selected.append(decision)
             inside_games.add(game)
         else:
@@ -163,6 +158,7 @@ def _validate_decisions(decisions, *, include_fixtures, labels_as_of=None):
         raise ValueError("invalid fixture mode")
     seen, starts = set(), {}
     stream = None
+    label_cutoff = _utc(labels_as_of) if labels_as_of is not None else None
     for d in decisions:
         if d.is_fixture != include_fixtures or (stream is not None and d.stream != stream):
             raise ValueError("one sport/provider/dataset/market and fixture mode per dataset")
@@ -170,9 +166,10 @@ def _validate_decisions(decisions, *, include_fixtures, labels_as_of=None):
         if d.key in seen:
             raise ValueError("one decision per player/game")
         seen.add(d.key)
-        if labels_as_of is not None and d.as_of >= labels_as_of:
+        if label_cutoff is not None and _utc(d.as_of) >= label_cutoff:
             raise ValueError("decision must precede label cutoff")
-        if starts.setdefault(d.game_id, d.target_start) != d.target_start:
+        target_start = _utc(d.target_start)
+        if starts.setdefault(d.game_id, target_start) != target_start:
             raise ValueError("conflicting target schedules")
 
 
@@ -181,7 +178,7 @@ def audit_player_outcome_coverage(
     labels_as_of: datetime, include_fixtures: bool = False,
 ) -> PlayerOutcomeCoverage:
     """Audit frozen outcome coverage without building features or fitting a model."""
-    _aware(labels_as_of)
+    label_cutoff = _utc(labels_as_of)
     decisions = tuple(decisions)
     _validate_decisions(
         decisions, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
@@ -191,7 +188,7 @@ def audit_player_outcome_coverage(
 
     first = decisions[0]
     label_rows = store.point_in_time(
-        provider=first.provider, dataset=first.dataset, as_of=labels_as_of,
+        provider=first.provider, dataset=first.dataset, as_of=label_cutoff,
         include_fixtures=include_fixtures,
     )
     labels = {
@@ -201,7 +198,7 @@ def audit_player_outcome_coverage(
     missing, conflicts = [], []
     missing_opportunities, zero_opportunities, matched = [], [], []
     ordered = sorted(
-        decisions, key=lambda item: (item.as_of, item.game_id, item.player_id),
+        decisions, key=lambda item: (_utc(item.as_of), item.game_id, item.player_id),
     )
     for decision in ordered:
         outcome = labels.get((*decision.key, decision.market))
@@ -215,8 +212,9 @@ def audit_player_outcome_coverage(
         )
         # Quarantine schedule mismatches and labels visible at decision time;
         # either condition would make a retrospective audit misleading.
+        target_start, as_of = _utc(decision.target_start), _utc(decision.as_of)
         if any(
-            row.game_start != decision.target_start or row.available_at <= decision.as_of
+            _utc(row.game_start) != target_start or _utc(row.available_at) <= as_of
             for row in (outcome, opportunity) if row is not None
         ):
             conflicts.append(decision.key)
@@ -245,7 +243,7 @@ def _build(store, decisions, *, labels_as_of, include_fixtures, lookback, recent
     )
     by_cutoff: dict[datetime, list[PlayerOutcomeMatch]] = defaultdict(list)
     for match in coverage.matched:
-        by_cutoff[match.decision.as_of.astimezone(timezone.utc)].append(match)
+        by_cutoff[_utc(match.decision.as_of)].append(match)
 
     first = decisions[0]
     cutoffs = sorted(by_cutoff)
@@ -282,9 +280,8 @@ def build_chronological_datasets(
     counted, not imputed. A game cannot appear on both sides of the boundary,
     including forecasts for different players.
     """
-    _aware(train_cutoff)
-    _aware(labels_as_of)
-    if train_cutoff >= labels_as_of:
+    training_boundary = _utc(train_cutoff)
+    if training_boundary >= _utc(labels_as_of):
         raise ValueError("training cutoff must precede label cutoff")
     if (type(lookback) is not int or type(recent) is not int
             or not 1 <= recent <= lookback):
@@ -292,8 +289,10 @@ def build_chronological_datasets(
     decisions = tuple(decisions)
     _validate_decisions(decisions, include_fixtures=include_fixtures,
                         labels_as_of=labels_as_of)
-    train = tuple(d for d in decisions if d.as_of < train_cutoff)
-    test = tuple(d for d in decisions if d.as_of >= train_cutoff)
+    train, test = [], []
+    for decision in decisions:
+        partition = train if _utc(decision.as_of) < training_boundary else test
+        partition.append(decision)
     if {d.game_id for d in train} & {d.game_id for d in test}:
         raise ValueError("game decisions straddle training cutoff")
     # A training label must be visible strictly before model fit time;
