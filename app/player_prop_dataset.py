@@ -253,10 +253,18 @@ def _build(store, decisions, *, labels_as_of, include_fixtures, lookback, recent
     )
     rows = []
     for cutoff, history in zip(cutoffs, views, strict=True):
-        for match in by_cutoff[cutoff]:
+        matches = by_cutoff[cutoff]
+        by_player: dict[str, list[NormalizedObservation]] = {
+            match.decision.player_id: [] for match in matches
+        }
+        for observation in history:
+            player_history = by_player.get(observation.player_id)
+            if player_history is not None:
+                player_history.append(observation)
+        for match in matches:
             d = match.decision
             features = build_player_features(
-                history, sport=d.sport, provider=d.provider, dataset=d.dataset,
+                by_player[d.player_id], sport=d.sport, provider=d.provider, dataset=d.dataset,
                 player_id=d.player_id, target_game_id=d.game_id,
                 target_start=d.target_start, as_of=d.as_of, market=d.market,
                 lookback=lookback, recent=recent, include_fixtures=include_fixtures,

@@ -57,6 +57,7 @@ on a later build if it meets that partition's original cutoff. Callers
 building several datasets can wrap them in one `store.read_snapshot()`
 context to use the same archive view across builds. Each partition batches
 its pregame history reads while applying each original decision cutoff.
+At a shared cutoff, each feature build scans the history for its player.
 Use verified complete final stats and an explicit pregame decision universe.
 This is not a
 market settlement or injury/DNP model.
