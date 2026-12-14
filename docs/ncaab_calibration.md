@@ -235,6 +235,12 @@ final or a schedule quarantined by that cutoff counts under
 cannot change the pregame quote matches. These counts measure data coverage
 before scoring a model.
 
+Add `--schedule-outcomes` with `--labels-as-of` to count usable finals
+across all games with eligible pregame schedules, including games without
+matching quotes. The `schedule_outcomes` report uses the same strict final
+cutoff and schedule compatibility checks as the quote-matched report.
+Market and Elo scoring still use the games with both a quote and a usable final.
+
 Add `--by-month` to group the selected decisions by UTC decision month
 and count eligible schedules, matching quotes, and coverage gaps. Months
 with decisions appear even when nothing matches. With `--labels-as-of`,
