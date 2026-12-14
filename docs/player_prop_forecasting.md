@@ -9,6 +9,9 @@ edge calculator and legacy projection/score API.
 sport, game ID, player ID and statistic. `game_start` and `available_at` must be
 timezone-aware timestamps. Revisions are retained by ingestion; a forecast
 can see only the latest revision available strictly before its decision time.
+The baseline compares availability and game order as UTC instants, including
+across the repeated local hour at the end of daylight saving time. Conflicting
+values for the same visible game revision are rejected regardless of input order.
 Do not reconstruct availability from final results or game start timestamps.
 Use stable provider IDs, normalized units and explicit source metadata in the
 future persistent ingestion layer. Exclude cancelled games and nonparticipants

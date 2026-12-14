@@ -4,15 +4,16 @@ Observed outcomes must have a trustworthy availability timestamp. Never infer
 availability from a game's start time. This empirical baseline is uncalibrated.
 """
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 from statistics import mean
 from typing import Iterable
 
 
-def _utc_aware(value: datetime) -> None:
+def _utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamps must be timezone-aware")
+    return value.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -26,14 +27,14 @@ class Observation:
     value: float
 
     def __post_init__(self) -> None:
-        _utc_aware(self.game_start)
-        _utc_aware(self.available_at)
+        game_start = _utc(self.game_start)
+        available_at = _utc(self.available_at)
         if self.sport not in {"NBA", "NFL", "MLB"}:
             raise ValueError("unsupported sport")
         if not all(isinstance(x, str) and x.strip() for x in
                    (self.game_id, self.player_id, self.market)):
             raise ValueError("stable game, player and market identifiers required")
-        if self.available_at < self.game_start or not isfinite(self.value):
+        if available_at < game_start or not isfinite(self.value):
             raise ValueError("invalid observation")
 
 
@@ -53,24 +54,29 @@ def prior_observations(
     market: str, as_of: datetime, target_game_id: str, lookback: int = 30,
 ) -> list[Observation]:
     """Select distinct historical games available strictly before a forecast."""
-    _utc_aware(as_of)
+    cutoff = _utc(as_of)
     if lookback < 1:
         raise ValueError("lookback must be positive")
+    starts = {}
+    revision_values = {}
     selected = {}
     for row in history:
         if (row.sport, row.player_id, row.market) != (sport, player_id, market):
             continue
-        if (row.game_id == target_game_id or row.game_start >= as_of
-                or row.available_at >= as_of):
+        game_start = _utc(row.game_start)
+        available_at = _utc(row.available_at)
+        if row.game_id == target_game_id or game_start >= cutoff or available_at >= cutoff:
             continue
-        old = selected.get(row.game_id)
-        if old is not None and old.game_start != row.game_start:
+        if starts.setdefault(row.game_id, game_start) != game_start:
             raise ValueError("conflicting game start timestamps")
-        if old is not None and old.available_at == row.available_at and old.value != row.value:
+        revision = (row.game_id, available_at)
+        if revision_values.setdefault(revision, row.value) != row.value:
             raise ValueError("conflicting outcome revisions")
-        if old is None or row.available_at > old.available_at:
-            selected[row.game_id] = row
-    return sorted(selected.values(), key=lambda r: (r.game_start, r.game_id))[-lookback:]
+        previous = selected.get(row.game_id)
+        if previous is None or available_at > previous[0]:
+            selected[row.game_id] = (available_at, row)
+    ordered = sorted(selected, key=lambda game_id: (starts[game_id], game_id))
+    return [selected[game_id][1] for game_id in ordered[-lookback:]]
 
 
 def empirical_forecast(
