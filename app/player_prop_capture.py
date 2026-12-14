@@ -14,10 +14,12 @@ from .endzone_player_props import (
     inspect_endzone_timing, map_endzone_yardage,
 )
 from .historical_ingestion import (
-    AvailabilityBasis, SourceSnapshot, _aware, _nonempty, _number, sha256_rows,
+    AvailabilityBasis, SourceSnapshot, _nonempty, _number, sha256_rows,
 )
 from .odds_api_player_props import map_player_prop_snapshot
-from .player_prop_dataset import PlayerDecision, _validate_decisions
+from .player_prop_dataset import (
+    PlayerDecision, SplitDecisionWindowError, _validate_decisions, select_decision_window,
+)
 from .player_prop_market_benchmark import PlayerPropQuoteGaps, audit_pregame_player_prop_coverage
 from .player_prop_quote_ingestion import DATASET, normalize_player_prop_capture
 from .player_prop_readiness import (
@@ -30,10 +32,6 @@ from .private_files import write_new_private_file
 
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
 DECISION_DIGEST_FORMAT = "betlounge-player-decisions-v1"
-
-
-class SplitDecisionWindowError(ValueError):
-    """A game has decisions on both sides of the holdout selection."""
 
 
 class DecisionDigestMismatchError(ValueError):
@@ -360,36 +358,12 @@ def _decision_counts_by_month(
 
 def _select_decision_window(
     decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
-    *, start: datetime | None, end: datetime | None,
+    *, start: datetime | None, end: datetime | None, labels_as_of: datetime | None = None,
 ) -> tuple[tuple[PlayerDecision, ...], float | dict[PlayerDecision, float], dict | None]:
-    if (start is None) != (end is None):
-        raise ValueError("provide both decision window bounds")
-    if start is None or end is None:
-        return decisions, lines, None
-    _aware(start, "decision_start")
-    _aware(end, "decision_end")
-    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
-    if start >= end:
-        raise ValueError("the decision window must have positive duration")
-
-    selected = []
-    inside_games, outside_games = set(), set()
-    for decision in decisions:
-        game = (decision.sport, decision.game_id)
-        if start <= decision.as_of < end:
-            selected.append(decision)
-            inside_games.add(game)
-        else:
-            outside_games.add(game)
-    if inside_games & outside_games:
-        raise SplitDecisionWindowError("The decision window splits decisions for the same game.")
-    if isinstance(lines, dict):
+    selected, window = select_decision_window(decisions, start=start, end=end, labels_as_of=labels_as_of)
+    if window is not None and isinstance(lines, dict):
         lines = {decision: lines[decision] for decision in selected}
-    return tuple(selected), lines, {
-        "start_inclusive": start.isoformat(),
-        "end_exclusive": end.isoformat(),
-        "outside_count": len(decisions) - len(selected),
-    }
+    return selected, lines, window
 
 
 def audit_readiness(
@@ -415,12 +389,8 @@ def audit_readiness(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
     )
     decisions, lines, window = _select_decision_window(
-        decisions, lines, start=decision_start, end=decision_end,
+        decisions, lines, start=decision_start, end=decision_end, labels_as_of=labels_as_of,
     )
-    if decision_end is not None:
-        _aware(labels_as_of, "labels_as_of")
-        if decision_end.astimezone(timezone.utc) > labels_as_of.astimezone(timezone.utc):
-            raise ValueError("the decision window must end by the label cutoff")
     cutoff = max((decision.as_of for decision in decisions), default=None)
     comparison = None
     with _open_audit_archive(db).read_snapshot() as store:
