@@ -1,6 +1,6 @@
 """Offline point-in-time player opportunity and efficiency features."""
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 from statistics import mean, stdev
 from typing import Iterable
@@ -88,7 +88,7 @@ def build_player_features(
     """
     _aware(target_start)
     _aware(as_of)
-    if as_of > target_start:
+    if as_of.astimezone(timezone.utc) > target_start.astimezone(timezone.utc):
         raise ValueError("prediction cutoff must not follow target tipoff")
     if sport not in OPPORTUNITY or market not in OPPORTUNITY[sport]:
         raise ValueError("unsupported sport/market")
