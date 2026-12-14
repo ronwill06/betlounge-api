@@ -797,6 +797,39 @@ def test_player_prop_quote_audit_uses_each_original_decision_cutoff():
         )
 
 
+def test_player_prop_quote_audit_compares_instants_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    decisions = (decision(3, first), decision(1, second), decision(2, second))
+    entries = (
+        prop_quote(3, quoted_at=second.replace(minute=10), available_at=second.replace(minute=20)),
+        prop_quote(1, quoted_at=first.replace(minute=20), available_at=first.replace(minute=25)),
+        prop_quote(2, quoted_at=first.replace(minute=25), available_at=first.replace(minute=26)),
+        prop_quote(2, quoted_at=second.replace(minute=10), available_at=second.replace(minute=20)),
+        prop_quote(2, quoted_at=second.replace(minute=25), available_at=second),
+    )
+    selected = entries[3]
+    equivalent = replace(
+        selected, quoted_at=selected.quoted_at.astimezone(timezone.utc),
+        available_at=selected.available_at.astimezone(timezone.utc),
+    )
+    options = dict(source="fixture-book", line=20, max_quote_age=timedelta(minutes=65),
+                   include_fixtures=True)
+    result = audit_pregame_player_prop_coverage(decisions, (*entries, equivalent), **options)
+    assert result.missing_quote_keys == tuple(
+        (*item.key, item.market) for item in decisions[:2]
+    )
+    assert result.gaps == PlayerPropQuoteGaps(no_visible_quote=1, stale_exact_line=1)
+    match, = result.matched
+    assert match.decision == decisions[2] and match.quote is selected
+    with pytest.raises(ValueError, match="conflicting quotes"):
+        audit_pregame_player_prop_coverage(
+            decisions, (*entries, replace(equivalent, over_decimal=2.0)), **options,
+        )
+    with pytest.raises(ValueError, match="before its quoted timestamp"):
+        replace(selected, available_at=first.replace(minute=20))
+
+
 def test_backtest_readiness_requires_the_same_decision_to_have_outcome_and_quote(store):
     append_nba(store, 5, day(5), 25, version=1, available=day(5.2))
     append_nba(store, 6, day(6), 30, version=2, available=day(6.2))

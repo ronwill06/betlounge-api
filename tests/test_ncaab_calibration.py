@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -689,6 +690,30 @@ def test_moneyline_coverage_is_based_on_pregame_schedules_without_final_labels()
 
     with pytest.raises(ValueError, match="one decision per game"):
         audit_pregame_moneyline_coverage(snapshots, decisions + decisions[:1], quotes, **settings)
+
+
+def test_moneyline_coverage_compares_instants_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    schedules = capture(1, 2) + capture(1, 1)
+    decisions = [Decision(schedules[0].game_id, first), Decision(schedules[1].game_id, second)]
+    late = moneyline(
+        2, game_id=decisions[0].game_id,
+        quoted_at=second.replace(minute=10), available_at=second.replace(minute=20),
+    )
+    stale = moneyline(
+        1, game_id=decisions[1].game_id,
+        quoted_at=first.replace(minute=20), available_at=first.replace(minute=25),
+    )
+    audit = audit_pregame_moneyline_coverage(
+        schedules, reversed(decisions), [late, stale], source="fixture-book",
+        max_quote_age=timedelta(minutes=30), include_fixtures=True,
+    )
+    assert audit.missing_quote_ids == tuple(d.game_id for d in decisions)
+    assert audit.gaps.no_visible_quote == audit.gaps.stale_quote == 1
+    assert audit.matched == ()
+    with pytest.raises(ValueError, match="before its quoted timestamp"):
+        replace(late, available_at=first.replace(minute=20))
 
 
 def test_moneyline_capture_retains_evidence_and_enters_pregame_audit():

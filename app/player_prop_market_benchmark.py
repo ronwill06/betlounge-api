@@ -2,12 +2,12 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from math import isfinite
 from typing import Iterable, Mapping
 
 from .market_quotes import latest_visible_quote, normalized_two_way_probability
-from .player_prop_dataset import PlayerDecision
+from .player_prop_dataset import PlayerDecision, _utc
 from .player_prop_thresholds import ThresholdEvaluation, ThresholdPrediction
 from .player_prop_threshold_walk_forward import WalkForwardThresholdComparison
 from .probability_metrics import Metrics, metrics
@@ -35,7 +35,7 @@ class PlayerPropQuote:
         for value in (self.quoted_at, self.available_at):
             if not isinstance(value, datetime) or value.utcoffset() is None:
                 raise ValueError("timezone-aware quote timestamps required")
-        if self.quoted_at > self.available_at:
+        if _utc(self.quoted_at) > _utc(self.available_at):
             raise ValueError("quote cannot be available before its quoted timestamp")
         if any(not isfinite(odds) or odds <= 1 for odds in (self.over_decimal, self.under_decimal)):
             raise ValueError("both decimal prices must be finite and greater than one")
@@ -120,20 +120,21 @@ def audit_pregame_player_prop_coverage(
     gap_counts: Counter[str] = Counter()
     monthly_gaps: dict[str, Counter[str]] = defaultdict(Counter)
     for decision in sorted(
-        decisions, key=lambda item: (item.as_of, item.game_id, item.player_id, item.market),
+        decisions, key=lambda item: (_utc(item.as_of), item.game_id, item.player_id, item.market),
     ):
+        cutoff = _utc(decision.as_of)
         key = (*decision.key, decision.market)
         requested_line = lines_by_key[key]
         candidates = by_market.get(key, ())
         quote = latest_visible_quote(
             (candidate for candidate in candidates if candidate.line == requested_line),
-            as_of=decision.as_of, max_quote_age=max_quote_age,
+            as_of=cutoff, max_quote_age=max_quote_age,
             is_fixture=include_fixtures, market_id=key,
         )
         if quote is None:
             missing.append(key)
             visible_lines = {
-                candidate.line for candidate in candidates if candidate.available_at < decision.as_of
+                candidate.line for candidate in candidates if _utc(candidate.available_at) < cutoff
             }
             if requested_line in visible_lines:
                 reason = "stale_exact_line"
@@ -143,7 +144,7 @@ def audit_pregame_player_prop_coverage(
                 reason = "no_visible_quote"
             gap_counts[reason] += 1
             if quote_gaps_by_month:
-                month = decision.as_of.astimezone(timezone.utc).strftime("%Y-%m")
+                month = cutoff.strftime("%Y-%m")
                 monthly_gaps[month][reason] += 1
         else:
             matched.append(PregamePlayerPropMatch(decision, quote))

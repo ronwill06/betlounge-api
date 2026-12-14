@@ -32,7 +32,7 @@ class MoneylineQuote:
         for time in (self.quoted_at, self.available_at):
             if not isinstance(time, datetime) or time.utcoffset() is None:
                 raise ValueError("timezone-aware quote timestamps required")
-        if self.quoted_at > self.available_at:
+        if _aware(self.quoted_at) > _aware(self.available_at):
             raise ValueError("quote cannot be available before its quoted timestamp")
         if not self.game_id.strip() or not self.source.strip() or type(self.is_fixture) is not bool:
             raise ValueError("game identity, quote source, and fixture mode required")
@@ -398,10 +398,11 @@ def audit_pregame_moneyline_coverage(
     eligible_games: dict[str, Game] = {}
     matched_games: dict[str, Game] = {}
     no_visible_quote = stale_quote = 0
-    for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
+    for decision in sorted(decisions, key=lambda d: (_aware(d.as_of), d.game_id)):
+        cutoff = _aware(decision.as_of)
         game_id = decision.game_id
         history = materialize(
-            schedules[game_id], as_of=decision.as_of, include_fixtures=include_fixtures,
+            schedules[game_id], as_of=cutoff, include_fixtures=include_fixtures,
         )
         if not history.games:
             if history.quarantined_games:
@@ -412,7 +413,7 @@ def audit_pregame_moneyline_coverage(
                 schedule_gaps["no_visible_snapshot"] += 1
             unavailable.append(game_id)
             continue
-        if history.games[0].start < decision.as_of:
+        if _aware(history.games[0].start) < cutoff:
             schedule_gaps["decision_after_tipoff"] += 1
             unavailable.append(game_id)
             continue
@@ -420,13 +421,13 @@ def audit_pregame_moneyline_coverage(
             eligible_games[game_id] = history.games[0]
         candidates = by_game[game_id]
         quote = latest_visible_quote(
-            candidates, as_of=decision.as_of, max_quote_age=max_quote_age,
+            candidates, as_of=cutoff, max_quote_age=max_quote_age,
             is_fixture=include_fixtures, market_id=game_id,
         )
         if quote is None:
             missing.append(game_id)
             # The selector found no fresh quote among these same-source, same-mode candidates.
-            if any(candidate.available_at < decision.as_of for candidate in candidates):
+            if any(_aware(candidate.available_at) < cutoff for candidate in candidates):
                 stale_quote += 1
             else:
                 no_visible_quote += 1
