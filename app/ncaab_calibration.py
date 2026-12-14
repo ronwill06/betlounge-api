@@ -6,7 +6,7 @@ from typing import Iterable
 
 from .ncaab_features import BoxSnapshot
 from .ncaab_forecasting import EloConfig
-from .ncaab_ingestion import Snapshot
+from .ncaab_ingestion import Snapshot, _aware as _utc
 from .ncaab_logistic import (
     Dataset,
     Decision,
@@ -19,11 +19,6 @@ from .ncaab_logistic import (
 from .ncaab_xgboost import compare_xgboost
 
 CALIBRATION_VERSION = "ncaab_platt_logit_v1"
-
-
-def _aware(value):
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("timezone-aware cutoff required")
 
 
 @dataclass(frozen=True)
@@ -45,8 +40,8 @@ def chronological_calibration_split(
     label must be visible before the final test begins. Rows with delayed
     labels are counted and excluded rather than leaking across a cutoff.
     """
-    _aware(calibration_cutoff)
-    _aware(test_cutoff)
+    calibration_cutoff = _utc(calibration_cutoff)
+    test_cutoff = _utc(test_cutoff)
     if calibration_cutoff >= test_cutoff:
         raise ValueError("calibration cutoff must precede test cutoff")
     first = chronological_split(
@@ -71,9 +66,9 @@ def build_calibration_datasets(
     config: EloConfig = EloConfig(), include_fixtures: bool = False,
 ) -> tuple[Dataset, Dataset, Dataset]:
     """Build each temporal partition from its independently frozen label view."""
-    _aware(calibration_cutoff)
-    _aware(test_cutoff)
-    _aware(labels_as_of)
+    calibration_cutoff = _utc(calibration_cutoff)
+    test_cutoff = _utc(test_cutoff)
+    labels_as_of = _utc(labels_as_of)
     if not calibration_cutoff < test_cutoff < labels_as_of:
         raise ValueError("cutoffs must satisfy calibration < test < labels")
     snapshots, boxes, decisions = tuple(snapshots), tuple(boxes), tuple(decisions)
@@ -81,19 +76,19 @@ def build_calibration_datasets(
         raise ValueError("one decision per game")
     fit = build_dataset(
         snapshots, boxes,
-        (d for d in decisions if d.as_of < calibration_cutoff),
+        (d for d in decisions if _utc(d.as_of) < calibration_cutoff),
         labels_as_of=calibration_cutoff, lookback=lookback, config=config,
         include_fixtures=include_fixtures,
     )
     calibration = build_dataset(
         snapshots, boxes,
-        (d for d in decisions if calibration_cutoff <= d.as_of < test_cutoff),
+        (d for d in decisions if calibration_cutoff <= _utc(d.as_of) < test_cutoff),
         labels_as_of=test_cutoff, lookback=lookback, config=config,
         include_fixtures=include_fixtures,
     )
     test = build_dataset(
         snapshots, boxes,
-        (d for d in decisions if d.as_of >= test_cutoff),
+        (d for d in decisions if _utc(d.as_of) >= test_cutoff),
         labels_as_of=labels_as_of, lookback=lookback, config=config,
         include_fixtures=include_fixtures,
     )
@@ -241,10 +236,10 @@ class CalibrationWindow:
     labels_as_of: datetime
 
     def __post_init__(self):
-        for cutoff in (self.calibration_cutoff, self.test_cutoff,
-                       self.test_end, self.labels_as_of):
-            _aware(cutoff)
-        if not self.calibration_cutoff < self.test_cutoff < self.test_end <= self.labels_as_of:
+        calibration, test, end, labels = map(_utc, (
+            self.calibration_cutoff, self.test_cutoff, self.test_end, self.labels_as_of,
+        ))
+        if not calibration < test < end <= labels:
             raise ValueError("cutoffs must satisfy calibration < test < test end <= labels")
 
 
@@ -294,8 +289,8 @@ def evaluate_walk_forward_calibration(
     if not windows:
         raise ValueError("at least one calibration window is required")
     for earlier, later in zip(windows, windows[1:]):
-        if (earlier.test_end > later.test_cutoff or
-                earlier.calibration_cutoff >= later.calibration_cutoff):
+        if (_utc(earlier.test_end) > _utc(later.test_cutoff) or
+                _utc(earlier.calibration_cutoff) >= _utc(later.calibration_cutoff)):
             raise ValueError("windows must advance with disjoint test periods")
 
     snapshots, boxes, decisions = tuple(snapshots), tuple(boxes), tuple(decisions)
@@ -304,7 +299,8 @@ def evaluate_walk_forward_calibration(
 
     folds = []
     for window in windows:
-        fold_decisions = tuple(d for d in decisions if d.as_of < window.test_end)
+        test_end = _utc(window.test_end)
+        fold_decisions = tuple(d for d in decisions if _utc(d.as_of) < test_end)
         fit, calibration, test = build_calibration_datasets(
             snapshots, boxes, fold_decisions,
             calibration_cutoff=window.calibration_cutoff,
@@ -321,8 +317,9 @@ def evaluate_walk_forward_calibration(
         except ValueError as exc:
             raise ValueError(f"fold starting {window.test_cutoff.isoformat()}: {exc}") from exc
 
-        fit_decisions = sum(d.as_of < window.calibration_cutoff for d in fold_decisions)
-        test_decisions = sum(d.as_of >= window.test_cutoff for d in fold_decisions)
+        calibration_cutoff, test_cutoff = _utc(window.calibration_cutoff), _utc(window.test_cutoff)
+        fit_decisions = sum(_utc(d.as_of) < calibration_cutoff for d in fold_decisions)
+        test_decisions = sum(_utc(d.as_of) >= test_cutoff for d in fold_decisions)
         calibration_decisions = len(fold_decisions) - fit_decisions - test_decisions
         folds.append(CalibrationFold(
             window, fit_decisions, calibration_decisions, test_decisions, report,
