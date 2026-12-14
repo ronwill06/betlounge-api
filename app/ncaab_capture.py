@@ -285,7 +285,7 @@ def _archive_digest(
 
 def audit_moneylines(
     path: Path, store: SnapshotStore, *, source: str, max_quote_age: timedelta,
-    include_fixtures: bool, quote_gaps: bool = False,
+    include_fixtures: bool, quote_gaps: bool = False, schedule_gaps: bool = False,
     labels_as_of: datetime | None = None, score_market: bool = False,
     compare_elo: bool = False, paired_reliability: bool = False,
     paired_uncertainty: bool = False,
@@ -344,6 +344,8 @@ def audit_moneylines(
         result["archive_digest_format"] = ARCHIVE_DIGEST_FORMAT
     if quote_gaps:
         result["quote_gaps"] = asdict(coverage.gaps)
+    if schedule_gaps:
+        result["schedule_gaps"] = asdict(coverage.schedule_gaps)
     if by_month:
         result["by_month"] = [asdict(month) for month in coverage.by_month]
     if coverage.outcomes is not None:
@@ -407,6 +409,7 @@ def main(argv=None) -> int:
     audit.add_argument("--max-quote-age-minutes", type=int, required=True)
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--quote-gaps", action="store_true", help="Count why pregame quotes did not match")
+    audit.add_argument("--schedule-gaps", action="store_true", help="Count why schedules were unavailable")
     audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
     audit.add_argument("--score-market", action="store_true", help="Score matched quotes with --labels-as-of")
@@ -493,6 +496,7 @@ def main(argv=None) -> int:
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
                 quote_gaps=args.quote_gaps,
+                schedule_gaps=args.schedule_gaps,
                 labels_as_of=args.labels_as_of,
                 score_market=args.score_market,
                 compare_elo=args.compare_elo,

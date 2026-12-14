@@ -220,6 +220,13 @@ data mode was available strictly before the decision. `stale_quote` means
 one or more quotes were visible, and all exceeded the configured maximum
 age. The two counts sum to `missing_quotes`.
 
+Add `--schedule-gaps` to explain `unavailable_schedules`. It distinguishes
+games with no snapshot visible at the decision, games with visible snapshots
+but no pregame schedule, schedules quarantined for cancellation, postponement,
+or identity changes, and decisions after the known tipoff. The counts sum to
+`unavailable_schedules`. Snapshots first observed at or after the decision
+cannot affect its classification.
+
 Add `--labels-as-of` with an ISO-8601 timestamp after the last decision
 to count quote-matched games with usable outcomes. `outcomes.market_ready`
 requires a compatible final observed strictly before that cutoff. A missing

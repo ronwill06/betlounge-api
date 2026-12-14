@@ -219,6 +219,14 @@ class MoneylineQuoteGaps:
 
 
 @dataclass(frozen=True)
+class MoneylineScheduleGaps:
+    no_visible_snapshot: int = 0
+    missing_pregame_schedule: int = 0
+    quarantined_schedule: int = 0
+    decision_after_tipoff: int = 0
+
+
+@dataclass(frozen=True)
 class MoneylineOutcomeCoverage:
     labels_as_of: datetime
     market_ready: int
@@ -266,6 +274,7 @@ class PregameMoneylineCoverage:
     reliability: MoneylineAuditReliability | None = None
     uncertainty: MoneylineAuditUncertainty | None = None
     by_month: tuple[MoneylineMonthCoverage, ...] = ()
+    schedule_gaps: MoneylineScheduleGaps = MoneylineScheduleGaps()
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -374,6 +383,7 @@ def audit_pregame_moneyline_coverage(
             by_game[quote.game_id].append(quote)
 
     unavailable, missing, matched = [], [], []
+    schedule_gaps: Counter[str] = Counter()
     matched_games: dict[str, Game] = {}
     no_visible_quote = stale_quote = 0
     for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
@@ -381,7 +391,17 @@ def audit_pregame_moneyline_coverage(
         history = materialize(
             schedules[game_id], as_of=decision.as_of, include_fixtures=include_fixtures,
         )
-        if not history.games or history.games[0].start < decision.as_of:
+        if not history.games:
+            if history.quarantined_games:
+                schedule_gaps["quarantined_schedule"] += 1
+            elif history.missing_pregame_schedule:
+                schedule_gaps["missing_pregame_schedule"] += 1
+            else:
+                schedule_gaps["no_visible_snapshot"] += 1
+            unavailable.append(game_id)
+            continue
+        if history.games[0].start < decision.as_of:
+            schedule_gaps["decision_after_tipoff"] += 1
             unavailable.append(game_id)
             continue
         candidates = by_game[game_id]
@@ -445,5 +465,5 @@ def audit_pregame_moneyline_coverage(
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
         MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score,
-        reliability, uncertainty, monthly,
+        reliability, uncertainty, monthly, MoneylineScheduleGaps(**schedule_gaps),
     )
