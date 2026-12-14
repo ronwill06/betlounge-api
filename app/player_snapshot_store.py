@@ -194,13 +194,15 @@ class PlayerSnapshotStore:
         return has_quote_captures
 
     @contextmanager
-    def read_snapshot(self):
-        """Use one committed archive state for reads inside this context."""
-        if not self._read_only or self._snapshot_connection is not None:
-            raise ValueError("read snapshots require a read-only store outside a snapshot")
-        with self._db() as db:
+    def read_snapshot(self) -> Iterator[PlayerSnapshotStore]:
+        """Read one committed archive state without changing the caller's store."""
+        if self._snapshot_connection is not None:
+            yield self
+            return
+        reader = copy(self)
+        reader._read_only = True
+        with reader._db() as db:
             db.execute("BEGIN")
-            reader = copy(self)
             reader._snapshot_connection = db
             reader._has_quote_captures = self._read_schema(db)
             yield reader

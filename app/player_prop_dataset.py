@@ -1,4 +1,5 @@
 """Chronological player training rows from the private snapshot ledger."""
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Iterable
@@ -292,8 +293,9 @@ def build_chronological_datasets(
 ) -> PlayerChronologicalDatasets:
     """Replay pregame features and freeze training labels independently.
 
-    Missing labels are counted, not imputed. A game cannot appear on both
-    sides of the boundary, including forecasts for different players.
+    Both partitions read one committed archive state. Missing labels are
+    counted, not imputed. A game cannot appear on both sides of the boundary,
+    including forecasts for different players.
     """
     _aware(train_cutoff)
     _aware(labels_as_of)
@@ -312,8 +314,9 @@ def build_chronological_datasets(
     # A training label must be visible strictly before model fit time;
     # test outcomes cannot retrospectively modify the training dataset.
     kwargs = dict(include_fixtures=include_fixtures, lookback=lookback, recent=recent)
-    return PlayerChronologicalDatasets(
-        _build(store, train, labels_as_of=train_cutoff, **kwargs),
-        _build(store, test, labels_as_of=labels_as_of, **kwargs),
-        train_cutoff,
-    )
+    with (store.read_snapshot() if decisions else nullcontext(store)) as reader:
+        return PlayerChronologicalDatasets(
+            _build(reader, train, labels_as_of=train_cutoff, **kwargs),
+            _build(reader, test, labels_as_of=labels_as_of, **kwargs),
+            train_cutoff,
+        )

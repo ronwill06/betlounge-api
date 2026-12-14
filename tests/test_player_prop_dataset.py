@@ -2,6 +2,7 @@ from dataclasses import replace
 from math import log
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import sqlite3
 
 import pytest
 
@@ -93,6 +94,39 @@ def test_training_label_revisions_frozen_and_future_features_excluded(store):
     assert test.features.outcome_games == 2
     assert test.outcome.value == 60
     assert report.test.labels_as_of == day(9)
+
+
+@pytest.mark.parametrize("inside_existing_snapshot", [False, True])
+def test_chronological_dataset_uses_one_archive_view_during_a_correction(
+    store, monkeypatch, inside_existing_snapshot,
+):
+    append_nba(store, 0, day(0), 10, version=1, available=day(0.2))
+    append_nba(store, 1, day(1), 20, version=2, available=day(1.2))
+    append_nba(store, 6, day(6), 60, version=3, available=day(6.2))
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    decisions = [decision(1, day(1)), decision(6, day(6))]
+    original = split(store, decisions)
+    read = PlayerSnapshotStore.point_in_time
+
+    def read_during_correction(reader, **options):
+        result = read(reader, **options)
+        if options["as_of"] == day(3):
+            append_nba(store, 6, day(6), 70, version=4, available=day(7))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PlayerSnapshotStore, "point_in_time", read_during_correction)
+        if inside_existing_snapshot:
+            with store.read_snapshot() as reader:
+                during = split(reader, decisions)
+        else:
+            during = split(store, decisions)
+    assert during == original
+    later = split(store, decisions)
+    assert later.train == original.train
+    assert later.test.rows[0].outcome.value == 70
+    assert later.test.rows[0].features == original.test.rows[0].features
 
 
 def test_outcome_audit_freezes_labels_and_quarantines_schedule_conflicts(store):
