@@ -85,6 +85,8 @@ class SnapshotStore:
         finally:
             os.close(fd)
         if read_only:
+            with self._connect() as db:
+                db.execute("SELECT game_id, observed_at, fixture, payload FROM snapshots LIMIT 0")
             return
         with self._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS snapshots (
