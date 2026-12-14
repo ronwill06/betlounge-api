@@ -615,6 +615,38 @@ def test_threshold_backtest_replays_distinct_utc_cutoffs_in_one_batch(store, mon
     assert result.brier == result.log_loss == 0
 
 
+def test_threshold_backtest_indexes_visible_history_per_player(store, monkeypatch):
+    append_nba(store, 0, day(0), 10, version=1, available=day(1))
+    append_nba(store, 0, day(0), 30, version=2, available=day(1), player="2")
+    append_nba(store, 0, day(0), 40, version=3, available=day(1), player="4")
+    append_nba(store, 0, day(0), 50, version=4, available=day(5))
+    for version, (player, points) in enumerate((("1", 12), ("2", 28), ("3", 35)), start=5):
+        append_nba(store, 5, day(5), points, version=version, available=day(6), player=player)
+    decisions = [replace(decision(5, day(5)), player_id=f"nba:nba_stats:player:{player}")
+                 for player in ("3", "2", "1")]
+    forecast = player_prop_thresholds.empirical_forecast
+    histories = {}
+
+    def record_history(history, **options):
+        history = tuple(history)
+        histories[options["player_id"]] = [(row.player_id, row.value) for row in history]
+        return forecast(history, **options)
+
+    monkeypatch.setattr(player_prop_thresholds, "empirical_forecast", record_history)
+    result = evaluate_empirical_threshold(
+        store, decisions, line=20, test_cutoff=day(4), labels_as_of=day(9),
+        include_fixtures=True, min_samples=1,
+    )
+    without_history, prior_over, prior_under = (d.player_id for d in decisions)
+    assert histories == {
+        without_history: [], prior_over: [(prior_over, 30)], prior_under: [(prior_under, 10)],
+    }
+    assert result.holdout_decisions == result.holdout_labeled == 3
+    assert [p.decision for p in result.predictions] == [decisions[2], decisions[1]]
+    assert [p.forecast.probability_over for p in result.predictions] == [0, 1]
+    assert result.brier == result.log_loss == 0
+
+
 def test_probability_shrinkage_uses_only_visible_prior_labels(store):
     observations = [(0, 10, 0.2), (1, 30, 1.2), (3, 15, 3.2), (2, 40, 4.5), (5, 40, 5.2)]
     for version, (game, points, available) in enumerate(observations, 1):
