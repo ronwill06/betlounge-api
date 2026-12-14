@@ -505,6 +505,26 @@ def test_interval_walk_forward_reads_one_archive_view_during_a_correction(store,
     assert revised.observed_coverage > original.observed_coverage
 
 
+def test_interval_walk_forward_handles_the_repeated_local_hour(store):
+    pacific = ZoneInfo("America/Los_Angeles")
+    start = datetime(2026, 11, 1, 1, 30, tzinfo=pacific, fold=0)
+    end = start.replace(fold=1)
+    inside = start.replace(minute=45)
+    for game, tip in enumerate((day(-2), day(-1), day(0), inside, end)):
+        available = tip.astimezone(timezone.utc) + timedelta(minutes=5)
+        append_nba(store, game, tip, 10 + game, version=game + 1, available=available)
+    decisions = [decision(game, tip) for game, tip in enumerate((day(-2), day(-1), day(0), inside, end))]
+    window = PlayerIntervalWindow(start, end, day(1))
+    report = evaluate_walk_forward_intervals(
+        store, decisions, windows=[window], nominal_coverage=0.5, include_fixtures=True,
+    )
+    assert report.holdout_decisions == report.scored_intervals == 1
+    assert report.folds[0].report.intervals[0].game_id == decisions[3].game_id
+    overlapping = PlayerIntervalWindow(inside, day(1), day(1))
+    with pytest.raises(ValueError, match="disjoint"):
+        evaluate_walk_forward_intervals(store, decisions, windows=[window, overlapping])
+
+
 def test_interval_walk_forward_rejects_overlap_and_reports_sparse_window(store):
     windows = [
         PlayerIntervalWindow(day(2), day(5), day(6)),
@@ -1024,6 +1044,31 @@ def test_walk_forward_threshold_calibration_reuses_archive_during_a_correction(s
     corrected = next(p for p in revised.adjusted.predictions if p.decision.key == target)
     assert previous.actual == 10
     assert corrected == replace(previous, actual=30, outcome="over")
+
+
+def test_walk_forward_threshold_calibration_uses_repeated_hour_instants(store):
+    pacific = ZoneInfo("America/Los_Angeles")
+    calibration = datetime(2026, 11, 1, 1, 40, tzinfo=pacific, fold=0)
+    boundary = calibration.replace(minute=20, fold=1)
+    heldout = boundary.replace(minute=25)
+    test_end = boundary.replace(minute=30)
+    times = [day(i) for i in range(-8, 0)] + [calibration, heldout, test_end]
+    decisions = []
+    for game, tip in enumerate(times):
+        append_nba(
+            store, game, tip, (10, 20, 30)[game % 3], version=game + 1,
+            available=tip.astimezone(timezone.utc) + timedelta(minutes=5),
+        )
+        decisions.append(decision(game, tip))
+    window = ThresholdCalibrationWindow(day(-4), boundary, test_end, day(1))
+    report = compare_walk_forward_threshold_calibration(
+        store, decisions, windows=[window], line=20, include_fixtures=True,
+        min_samples=1, min_train=3, min_calibration=3,
+    )
+    fold, = report.folds
+    assert fold.comparison.calibration_count == 5
+    prediction, = report.adjusted.predictions
+    assert prediction.decision == decisions[-2]
 
 
 def test_walk_forward_threshold_calibration_rejects_overlap_and_identifies_sparse_window(store):

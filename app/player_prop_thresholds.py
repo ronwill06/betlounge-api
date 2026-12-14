@@ -8,7 +8,7 @@ from math import isfinite, log
 from statistics import mean
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDataset, PlayerDecision, build_chronological_datasets
+from .player_prop_dataset import PlayerDataset, PlayerDecision, _utc, build_chronological_datasets
 from .player_snapshot_store import PlayerSnapshotStore
 from .prop_forecasting import BaselineForecast, Observation, empirical_forecast
 
@@ -288,8 +288,9 @@ def compare_calibrated_threshold_probabilities(
     test = build_chronological_datasets(
         store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **dataset_options,
     ).test
+    boundary = _utc(test_cutoff)
     earlier = build_chronological_datasets(
-        store, (d for d in decisions if d.as_of < test_cutoff),
+        store, (d for d in decisions if _utc(d.as_of) < boundary),
         train_cutoff=train_cutoff, labels_as_of=test_cutoff, **dataset_options,
     )
     calibration = earlier.test

@@ -5,7 +5,7 @@ from datetime import datetime
 from math import ceil
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, build_chronological_datasets
+from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets
 from .player_snapshot_store import PlayerSnapshotStore
 
 
@@ -97,10 +97,8 @@ class PlayerIntervalWindow:
     labels_as_of: datetime
 
     def __post_init__(self):
-        for cutoff in (self.train_cutoff, self.test_end, self.labels_as_of):
-            if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
-                raise ValueError("timezone-aware cutoffs required")
-        if not self.train_cutoff < self.test_end <= self.labels_as_of:
+        train, end, labels = map(_utc, (self.train_cutoff, self.test_end, self.labels_as_of))
+        if not train < end <= labels:
             raise ValueError("cutoffs must satisfy train < test end <= labels")
 
 
@@ -129,16 +127,17 @@ def evaluate_walk_forward_intervals(
     windows = tuple(windows)
     if not windows:
         raise ValueError("at least one interval window is required")
-    if any(a.test_end > b.train_cutoff for a, b in zip(windows, windows[1:])):
+    if any(_utc(a.test_end) > _utc(b.train_cutoff) for a, b in zip(windows, windows[1:])):
         raise ValueError("interval test windows must be ordered and disjoint")
 
     decisions = tuple(decisions)
     folds = []
     with store.read_snapshot() as reader:
         for window in windows:
+            end = _utc(window.test_end)
             try:
                 report = evaluate_rolling_intervals(
-                    reader, (d for d in decisions if d.as_of < window.test_end),
+                    reader, (d for d in decisions if _utc(d.as_of) < end),
                     train_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
                     nominal_coverage=nominal_coverage, include_fixtures=include_fixtures,
                     lookback=lookback,

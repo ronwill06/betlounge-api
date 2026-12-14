@@ -115,6 +115,7 @@ Pass chronologically ordered `PlayerIntervalWindow(train_cutoff, test_end,
 labels_as_of)` records to `evaluate_walk_forward_intervals`. Each window
 refits the residual radius on the expanding history before its training
 cutoff and evaluates the half-open interval `[train_cutoff, test_end)`.
+Window boundaries compare UTC instants, including during a repeated local hour.
 Test windows must be disjoint. Results from an earlier window can enter a
 later window's residual history once those results are visible. Every fold
 retains its own training and scoring label cutoffs. The folds share one
@@ -262,6 +263,7 @@ Use `compare_walk_forward_threshold_calibration` with prespecified
 cutoff, refits its classifier and temperature, and scores decisions in
 `[test_cutoff, test_end)`. Test periods are disjoint. A result may enter
 a later training or calibration period only after it becomes available.
+Fold boundaries and calibration membership compare UTC instants.
 Every fold reads the same committed archive snapshot for a given run.
 A correction imported during evaluation can first affect a later run,
 subject to the fold's original feature and label cutoffs.

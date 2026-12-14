@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision
+from .player_prop_dataset import PlayerDecision, _utc
 from .player_prop_thresholds import (
     ThresholdCalibrationComparison, ThresholdEvaluation,
     compare_calibrated_threshold_probabilities,
@@ -20,10 +20,10 @@ class ThresholdCalibrationWindow:
     labels_as_of: datetime
 
     def __post_init__(self):
-        for cutoff in (self.train_cutoff, self.test_cutoff, self.test_end, self.labels_as_of):
-            if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
-                raise ValueError("timezone-aware calibration window cutoffs required")
-        if not self.train_cutoff < self.test_cutoff < self.test_end <= self.labels_as_of:
+        train, test, end, labels = map(
+            _utc, (self.train_cutoff, self.test_cutoff, self.test_end, self.labels_as_of),
+        )
+        if not train < test < end <= labels:
             raise ValueError("cutoffs must satisfy train < test < test end <= labels")
 
 
@@ -69,15 +69,17 @@ def compare_walk_forward_threshold_calibration(
     if not windows:
         raise ValueError("at least one threshold calibration window is required")
     for earlier, later in zip(windows, windows[1:]):
-        if earlier.test_end > later.test_cutoff or earlier.train_cutoff >= later.train_cutoff:
+        if (_utc(earlier.test_end) > _utc(later.test_cutoff)
+                or _utc(earlier.train_cutoff) >= _utc(later.train_cutoff)):
             raise ValueError("training cutoffs must advance and test windows must be disjoint")
     decisions = tuple(decisions)
     folds = []
     with store.read_snapshot() as reader:
         for window in windows:
+            end = _utc(window.test_end)
             try:
                 comparison = compare_calibrated_threshold_probabilities(
-                    reader, (d for d in decisions if d.as_of < window.test_end),
+                    reader, (d for d in decisions if _utc(d.as_of) < end),
                     line=line, train_cutoff=window.train_cutoff, test_cutoff=window.test_cutoff,
                     labels_as_of=window.labels_as_of, include_fixtures=include_fixtures,
                     lookback=lookback, min_samples=min_samples, min_train=min_train,
