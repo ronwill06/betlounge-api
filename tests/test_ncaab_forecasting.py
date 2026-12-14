@@ -1,4 +1,6 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -80,6 +82,54 @@ def test_simultaneous_historical_games_use_same_pre_batch_rating():
     r = pred([a, b], game(3))
     assert r.home_rating == 1520
     assert r.away_rating == 1490
+
+
+def test_elo_excludes_later_results_and_revisions_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    past = replace(game(1, id="past"), start=first.replace(hour=0))
+    original = replace(result(past), available_at=first.replace(minute=10))
+    boundary = replace(original, home_score=60, available_at=first)
+    late_game = replace(game(2, id="late"), start=second.replace(minute=5))
+    late = replace(result(late_game), available_at=second.replace(minute=15))
+    target = replace(game(3), start=second)
+    history = [late, boundary, original]
+
+    early = forecast(history, target, as_of=first, include_fixtures=True)
+    assert early.as_of is first and early.historical_games == 1
+    assert early.home_rating == 1510
+    assert visible_results(history, as_of=second, include_fixtures=True) == [boundary, late]
+
+
+def test_elo_replays_repeated_local_tipoffs_sequentially():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    early_game = replace(game(1, id="z-early"), start=first)
+    late_game = replace(game(2, id="a-late"), start=second)
+    early = result(early_game)
+    late = result(late_game, home=60, away=70)
+    target = replace(game(3), start=second.replace(hour=6))
+
+    forecasted = pred([late, early], target)
+    assert forecasted.historical_games == 2
+    # With one home win followed by one home loss, the second update is larger.
+    assert forecasted.home_rating < 1500
+    assert visible_results([late, early], as_of=target.start, include_fixtures=True) == [early, late]
+
+
+def test_elo_validates_schedule_and_final_instants_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    target = replace(game(1), start=second, schedule_available_at=first)
+    assert forecast([], target, as_of=first, include_fixtures=True).historical_games == 0
+    with pytest.raises(ValueError, match="after tipoff"):
+        replace(result(target), available_at=first.replace(minute=45))
+    equivalent = replace(target, start=second.astimezone(timezone.utc))
+    settings = dict(labels_as_of=second.replace(hour=6), include_fixtures=True)
+    assert evaluate([result(target)], [equivalent], **settings).count == 1
+    other_tipoff = replace(target, start=first, schedule_available_at=first.replace(hour=0))
+    with pytest.raises(ValueError, match="schedule does not match"):
+        evaluate([result(target)], [other_tipoff], **settings)
 
 
 def test_fixture_and_real_data_are_separate():

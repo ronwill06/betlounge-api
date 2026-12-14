@@ -1,7 +1,7 @@
 """Men's Division I moneyline research baseline; no provider fetching or trades."""
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import groupby
 from math import isfinite, log
 from typing import Iterable
@@ -11,9 +11,10 @@ from .probability_metrics import CalibrationBin, calibration_bins
 METHOD = "ncaab_elo_v1"
 
 
-def _aware(value: datetime) -> None:
+def _utc(value: datetime) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timezone-aware timestamp required")
+    return value.astimezone(timezone.utc)
 
 
 def _nonempty(*values: str) -> None:
@@ -35,9 +36,8 @@ class Game:
 
     def __post_init__(self) -> None:
         _nonempty(self.game_id, self.home_id, self.away_id)
-        _aware(self.start)
-        _aware(self.schedule_available_at)
-        if self.home_id == self.away_id or self.schedule_available_at >= self.start:
+        start, schedule_available = _utc(self.start), _utc(self.schedule_available_at)
+        if self.home_id == self.away_id or schedule_available >= start:
             raise ValueError("invalid game identity or pregame schedule availability")
         if type(self.season) is not int or not 1900 <= self.season <= 2200:
             raise ValueError("invalid season ending year")
@@ -56,9 +56,9 @@ class FinalResult:
     availability_evidence: str
 
     def __post_init__(self) -> None:
-        _aware(self.available_at)
+        available_at = _utc(self.available_at)
         _nonempty(self.source, self.availability_evidence)
-        if self.available_at <= self.game.start:
+        if available_at <= _utc(self.game.start):
             raise ValueError("final result must be available after tipoff")
         if (type(self.home_score) is not int or type(self.away_score) is not int
                 or min(self.home_score, self.away_score) < 0
@@ -98,27 +98,33 @@ class WinForecast:
     calibrated: bool = False
 
 
+def _matchup_identity(game: Game) -> tuple:
+    return game.season, game.home_id, game.away_id, _utc(game.start), game.neutral_site
+
+
 def visible_results(history: Iterable[FinalResult], *, as_of: datetime,
                     include_fixtures: bool = False) -> list[FinalResult]:
     """Select latest visible revisions; reject contradictory visible snapshots."""
-    _aware(as_of)
+    cutoff = _utc(as_of)
     revisions: dict[tuple[str, datetime], FinalResult] = {}
     identities: dict[str, tuple] = {}
-    latest: dict[str, FinalResult] = {}
+    latest: dict[str, tuple[datetime, FinalResult]] = {}
     for row in history:
         g = row.game
-        if g.is_fixture != include_fixtures or row.available_at >= as_of:
+        available_at = _utc(row.available_at)
+        if g.is_fixture != include_fixtures or available_at >= cutoff:
             continue
-        identity = (g.season, g.home_id, g.away_id, g.start, g.neutral_site)
+        identity = _matchup_identity(g)
         if identities.setdefault(g.game_id, identity) != identity:
             raise ValueError("conflicting game identity")
-        key = (g.game_id, row.available_at)
+        key = (g.game_id, available_at)
         old = revisions.setdefault(key, row)
         if (old.home_score, old.away_score) != (row.home_score, row.away_score):
             raise ValueError("conflicting result revision")
-        if g.game_id not in latest or row.available_at > latest[g.game_id].available_at:
-            latest[g.game_id] = row
-    return sorted(latest.values(), key=lambda r: (r.game.start, r.game.game_id))
+        previous = latest.get(g.game_id)
+        if previous is None or available_at > previous[0]:
+            latest[g.game_id] = (available_at, row)
+    return sorted((row for _, row in latest.values()), key=lambda r: (_utc(r.game.start), r.game.game_id))
 
 
 def _probability(home: float, away: float, neutral: bool, config: EloConfig) -> float:
@@ -140,12 +146,12 @@ def forecast_many(
     config: EloConfig = EloConfig(), include_fixtures: bool = False,
 ) -> tuple[WinForecast, ...]:
     """Forecast games at one cutoff, sharing the visible Elo replay within each season."""
-    _aware(as_of)
+    cutoff = _utc(as_of)
     games = tuple(games)
     if not games:
         return ()
     for game in games:
-        if not game.schedule_available_at <= as_of <= game.start:
+        if not _utc(game.schedule_available_at) <= cutoff <= _utc(game.start):
             raise ValueError("forecast must be after schedule availability and no later than tipoff")
         if game.is_fixture != include_fixtures:
             raise ValueError("fixture and real-data modes must remain separate")
@@ -153,8 +159,8 @@ def forecast_many(
     history_by_season: dict[int, list[FinalResult]] = defaultdict(list)
     historical_seasons: dict[str, int] = {}
     seasons = {game.season for game in games}
-    for result in visible_results(history, as_of=as_of, include_fixtures=include_fixtures):
-        if result.game.season in seasons and result.game.start < as_of:
+    for result in visible_results(history, as_of=cutoff, include_fixtures=include_fixtures):
+        if result.game.season in seasons and _utc(result.game.start) < cutoff:
             history_by_season[result.game.season].append(result)
             historical_seasons[result.game.game_id] = result.game.season
 
@@ -184,7 +190,7 @@ def forecast_many(
 def _replay_ratings(rows: list[FinalResult], config: EloConfig) -> tuple[dict[str, float], dict[str, int]]:
     ratings: dict[str, float] = {}
     counts: dict[str, int] = {}
-    for _, batch in groupby(rows, key=lambda r: r.game.start):
+    for _, batch in groupby(rows, key=lambda r: _utc(r.game.start)):
         changes: dict[str, float] = {}
         for result in batch:
             g = result.game
@@ -212,23 +218,25 @@ def evaluate(history: Iterable[FinalResult], games: Iterable[Game], *,
              labels_as_of: datetime, config: EloConfig = EloConfig(),
              include_fixtures: bool = False) -> Evaluation:
     """Walk-forward research evaluation; score only outcomes known before label cutoff."""
+    cutoff = _utc(labels_as_of)
     rows = tuple(history)
     finals = {r.game.game_id: r for r in visible_results(
-        rows, as_of=labels_as_of, include_fixtures=include_fixtures)}
+        rows, as_of=cutoff, include_fixtures=include_fixtures)}
     forecasts = []
     missing = 0
     seen = set()
-    for game in sorted(games, key=lambda g: (g.start, g.game_id)):
+    for game in sorted(games, key=lambda g: (_utc(g.start), g.game_id)):
         if game.game_id in seen:
             raise ValueError("duplicate evaluation game")
         seen.add(game.game_id)
-        if game.start >= labels_as_of or game.is_fixture != include_fixtures:
+        if _utc(game.start) >= cutoff or game.is_fixture != include_fixtures:
             raise ValueError("invalid evaluation game or mode")
         result = finals.get(game.game_id)
         if result is None:
             missing += 1
             continue
-        if result.game != game:
+        if (_matchup_identity(result.game) != _matchup_identity(game)
+                or _utc(result.game.schedule_available_at) != _utc(game.schedule_available_at)):
             raise ValueError("evaluation schedule does not match result")
         pred = forecast(rows, game, as_of=game.start, config=config,
                         include_fixtures=include_fixtures)

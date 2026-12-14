@@ -6,7 +6,7 @@ This workstream is separate from the player-prop forecast pipeline and shared ma
 
 - `Game`: stable provider-normalized game and team IDs, season ending year, scheduled tipoff and timestamp of the known pregame schedule, neutral-site status and fixture marker.
 - `FinalResult`: completed non-tied scores, explicit result availability time and source/evidence. Keep all result revisions; never infer availability from game dates or a final score's presence in a historical download.
-- At each forecast cutoff use only results available strictly before that cutoff. Select the latest visible revision per game; reject contradictory revisions and identities. Identical retries do not increase counts.
+- At each forecast cutoff use only results available strictly before that cutoff. Select the latest visible revision per game and reject contradictory revisions and identities. Compare tipoffs and availability as UTC instants so the repeated local hour does not merge distinct tipoffs. Identical retries do not increase counts.
 - Use real and fixture data in separate modes. Fixture IDs and timestamps are synthetic. Adapters must validate both teams' Division I eligibility, final status, provider identity and timestamp evidence before constructing objects.
 - Schedule revisions and team-ID reconciliation are not implemented yet. Do not silently map inconsistent identities.
 
