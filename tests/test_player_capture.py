@@ -7,6 +7,7 @@ import pytest
 
 from app.nflverse_release import RELEASE_API
 from app.player_capture import main
+from app.player_prop_capture import main as props_main
 from app.player_snapshot_store import PlayerSnapshotStore
 
 
@@ -210,6 +211,65 @@ def test_outcome_holdout_rejects_split_games_and_invalid_cutoffs(tmp_path, capsy
         assert failure.value.code == 1
         err = capsys.readouterr().err
         assert "Check the private files and input schema" in err
+    assert not archive.parent.exists()
+
+
+def test_outcome_holdout_verifies_the_full_line_bearing_decision_file(tmp_path, capsys):
+    assert main(argv(tmp_path)) == 0
+    capsys.readouterr()
+    path = outcome_decisions(tmp_path)
+    first, second = json.loads(path.read_text())
+    rows = [{**first, "line": 249.5}, {**second, "line": 275.5}]
+    path.write_text(json.dumps(rows))
+    assert props_main(["fingerprint-decisions", "--decisions", str(path), "--decision-lines"]) == 0
+    digest = json.loads(capsys.readouterr().out)["decisions_sha256"]
+
+    path.write_text(json.dumps(rows[::-1], indent=2))
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = [
+        "audit-outcomes", "--decisions", str(path),
+        "--labels-as-of", OBSERVED.isoformat(), "--fixtures",
+        "--decision-start", first["as_of"], "--decision-end", START.isoformat(),
+    ]
+    with_archive = ["--db", str(archive), *args]
+    assert main(with_archive) == 0
+    unverified = json.loads(capsys.readouterr().out)
+    assert unverified["decisions"] == unverified["matched_outcomes"] == 1
+    assert unverified["decision_window"]["outside_count"] == 1
+    assert main([*with_archive, "--expected-decisions-sha256", digest]) == 0
+    assert json.loads(capsys.readouterr().out) == {**unverified, "decisions_sha256": digest}
+
+    rows[1]["line"] = 276.5
+    path.write_text(json.dumps(rows))
+    missing_archive = tmp_path / "missing" / "players.sqlite3"
+    with pytest.raises(SystemExit) as failure:
+        main(["--db", str(missing_archive), *args, "--expected-decisions-sha256", digest])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "do not match the expected digest" in captured.err
+    assert not missing_archive.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("line_fields", "verify"),
+    [({"line": True}, False), ({"line": "NaN"}, False), ({"line": None}, False), ({}, True)],
+)
+def test_outcome_audit_rejects_invalid_or_unverifiable_lines(tmp_path, capsys, line_fields, verify):
+    path = outcome_decisions(tmp_path)
+    decisions = json.loads(path.read_text())
+    path.write_text(json.dumps([decisions[0] | line_fields, decisions[1]]))
+    archive = tmp_path / "missing" / "players.sqlite3"
+    args = [
+        "--db", str(archive), "audit-outcomes", "--decisions", str(path),
+        "--labels-as-of", OBSERVED.isoformat(), "--fixtures",
+    ]
+    if verify:
+        args.extend(["--expected-decisions-sha256", "0" * 64])
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert capsys.readouterr().err == "Player-data audit failed. Check the private files and input schema.\n"
     assert not archive.parent.exists()
 
 
