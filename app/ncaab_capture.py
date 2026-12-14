@@ -23,6 +23,7 @@ from .private_files import write_new_private_file
 DEFAULT_ROOT = Path.home() / ".betlounge-private"
 DECISION_DIGEST_FORMAT = "betlounge-ncaab-decisions-v1"
 ARCHIVE_DIGEST_FORMAT = "betlounge-ncaab-audit-archive-v1"
+AUDIT_REPORT_FORMAT = "betlounge-ncaab-moneyline-audit-v1"
 
 
 class DecisionDigestMismatchError(ValueError):
@@ -292,13 +293,16 @@ def audit_moneylines(
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None, fingerprint_archive: bool = False,
     expected_archive_sha256: str | None = None, by_month: bool = False,
-    schedule_outcomes: bool = False,
+    schedule_outcomes: bool = False, include_provenance: bool = False,
 ) -> dict:
     """Report coverage on explicit historical decisions in an optional holdout window."""
     if (decision_start is None) != (decision_end is None):
         raise ValueError("provide both decision window bounds")
     decisions = _load_decisions(path)
-    if expected_decisions_sha256 is not None and _decision_digest(decisions) != expected_decisions_sha256:
+    decisions_sha256 = None
+    if include_provenance or expected_decisions_sha256 is not None:
+        decisions_sha256 = _decision_digest(decisions)
+    if expected_decisions_sha256 is not None and decisions_sha256 != expected_decisions_sha256:
         raise DecisionDigestMismatchError("The decision file does not match the expected digest.")
     decision_window = None
     if decision_start is not None and decision_end is not None:
@@ -318,7 +322,7 @@ def audit_moneylines(
             source=source, as_of=cutoff, include_fixtures=include_fixtures, labels_as_of=labels_as_of,
         )
     archive_sha256 = None
-    if fingerprint_archive or expected_archive_sha256 is not None:
+    if include_provenance or fingerprint_archive or expected_archive_sha256 is not None:
         archive_sha256 = _archive_digest(schedules, captures)
         if expected_archive_sha256 is not None and archive_sha256 != expected_archive_sha256:
             raise ArchiveDigestMismatchError("The archived inputs do not match the expected digest.")
@@ -339,8 +343,8 @@ def audit_moneylines(
     }
     if decision_window is not None:
         result["decision_window"] = decision_window
-    if expected_decisions_sha256 is not None:
-        result["decisions_sha256"] = expected_decisions_sha256
+    if decisions_sha256 is not None:
+        result["decisions_sha256"] = decisions_sha256
     if archive_sha256 is not None:
         result["archive_sha256"] = archive_sha256
         result["archive_digest_format"] = ARCHIVE_DIGEST_FORMAT
@@ -364,6 +368,21 @@ def audit_moneylines(
         result["reliability"] = asdict(coverage.reliability) if coverage.reliability is not None else None
     if coverage.uncertainty is not None:
         result["uncertainty"] = asdict(coverage.uncertainty)
+    if include_provenance:
+        result["provenance"] = {
+            "format": AUDIT_REPORT_FORMAT,
+            "decision_digest_format": DECISION_DIGEST_FORMAT,
+            "quote_source": source,
+            "max_quote_age_seconds": max_quote_age.total_seconds(),
+            "fixtures": include_fixtures,
+            "labels_as_of": _aware(labels_as_of).isoformat() if labels_as_of is not None else None,
+            "options": {
+                "score_market": score_market, "compare_elo": compare_elo,
+                "paired_reliability": paired_reliability, "paired_uncertainty": paired_uncertainty,
+                "quote_gaps": quote_gaps, "schedule_gaps": schedule_gaps,
+                "by_month": by_month, "schedule_outcomes": schedule_outcomes,
+            },
+        }
     return result
 
 
@@ -426,6 +445,7 @@ def main(argv=None) -> int:
     audit.add_argument("--expected-decisions-sha256", help="Verify the full original decision list")
     audit.add_argument("--fingerprint-archive", action="store_true", help="Report the digest of the archived inputs")
     audit.add_argument("--expected-archive-sha256", help="Verify the archived inputs before scoring")
+    audit.add_argument("--save-report", type=Path, help="Save an audit report to a new private JSON file")
     replay = sub.add_parser("replay", help="Summarize an existing game archive")
     replay.add_argument("--as-of", type=instant)
     replay.add_argument("--fixtures", action="store_true", help="Replay fixture snapshots only")
@@ -498,7 +518,7 @@ def main(argv=None) -> int:
                 audit.error("--score-market requires --labels-as-of")
             if args.schedule_outcomes and args.labels_as_of is None:
                 audit.error("--schedule-outcomes requires --labels-as-of")
-            print(json.dumps(audit_moneylines(
+            report = audit_moneylines(
                 args.decisions, SnapshotStore(args.db, read_only=True), source=args.source,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
                 include_fixtures=args.fixtures,
@@ -514,7 +534,14 @@ def main(argv=None) -> int:
                 fingerprint_archive=args.fingerprint_archive, expected_archive_sha256=args.expected_archive_sha256,
                 by_month=args.by_month,
                 schedule_outcomes=args.schedule_outcomes,
-            )))
+                include_provenance=args.save_report is not None,
+            )
+            if args.save_report is not None:
+                payload = json.dumps(report, allow_nan=False)
+                write_new_private_file(args.save_report, (payload + "\n").encode("utf-8"))
+            else:
+                payload = json.dumps(report)
+            print(payload)
         elif args.command == "replay":
             cutoff = args.as_of or datetime.now(timezone.utc)
             try:

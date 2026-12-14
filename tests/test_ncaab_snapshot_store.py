@@ -1072,6 +1072,61 @@ def test_moneyline_archive_digest_checks_only_bounded_inputs(
     assert captured.err == "NCAAB audit failed. The archived inputs do not match the expected digest.\n"
 
 
+def test_moneyline_audit_saves_a_private_report_with_input_fingerprints(tmp_path, capsys):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    assert store.append([schedule]) == 1
+    assert store.append_moneyline_capture(make_quote_capture(schedule))
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    decisions = tmp_path / "decisions.json"
+    output = store.path.parent / "audit.json"
+    end = TIP + timedelta(hours=1)
+    label_cutoff = TIP + timedelta(hours=3)
+    options = [
+        "--decision-start", TIP.isoformat(), "--decision-end", end.isoformat(),
+        "--labels-as-of", label_cutoff.isoformat(), "--by-month", "--score-market",
+    ]
+    assert main([*args, *options]) == 0
+    baseline = json.loads(capsys.readouterr().out)
+    assert "provenance" not in baseline and "decisions_sha256" not in baseline
+
+    assert main([*args, *options, "--save-report", str(output)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    original = output.read_bytes()
+    assert json.loads(original) == report
+    assert S_IMODE(output.stat().st_mode) == 0o600
+    assert str(tmp_path) not in original.decode()
+    assert schedule.game_id not in original.decode()
+    provenance = report.pop("provenance")
+    assert provenance["format"] == "betlounge-ncaab-moneyline-audit-v1"
+    assert provenance["quote_source"] == "test-book"
+    assert provenance["max_quote_age_seconds"] == 1800
+    assert provenance["fixtures"] is False
+    assert provenance["labels_as_of"] == label_cutoff.isoformat()
+    assert provenance["options"]["by_month"] and provenance["options"]["score_market"]
+    assert provenance["options"]["compare_elo"] is False
+    assert main(["fingerprint-decisions", "--decisions", str(decisions)]) == 0
+    registered = json.loads(capsys.readouterr().out)
+    assert provenance["decision_digest_format"] == registered["format"]
+    assert report.pop("decisions_sha256") == registered["decisions_sha256"]
+    assert len(report.pop("archive_sha256")) == 64
+    assert report.pop("archive_digest_format") == "betlounge-ncaab-audit-archive-v1"
+    assert report == baseline
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, *options, "--save-report", str(output)])
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+    assert output.read_bytes() == original
+
+    unused = output.with_name("unverified.json")
+    with pytest.raises(SystemExit) as failure:
+        main([*args, *options, "--save-report", str(unused), "--expected-archive-sha256", "0" * 64])
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+    assert not unused.exists()
+
+
 def test_plan_decisions_freezes_schedule_before_the_window(tmp_path, capsys):
     store = make_store(tmp_path)
     cutoff = TIP - timedelta(hours=2)

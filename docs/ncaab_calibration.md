@@ -312,6 +312,12 @@ before scoring. Keep the input settings and decision digest alongside it.
 The archive digest records the contents read by the audit. Original capture
 times still require independent evidence.
 
+Use `--save-report ~/.betlounge-private/moneyline-audit.json` to save the
+aggregate report, full decision digest, archive digest, and audit settings
+together. The command writes a new owner-only JSON file and prints the same
+report. An existing file is left intact. Keep the repository revision
+alongside the report when comparing results across code changes.
+
 ### Planning decisions from a frozen schedule
 
 Use `plan-decisions` to generate one decision per eligible game from
