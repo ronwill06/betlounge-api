@@ -117,7 +117,9 @@ refits the residual radius on the expanding history before its training
 cutoff and evaluates the half-open interval `[train_cutoff, test_end)`.
 Test windows must be disjoint. Results from an earlier window can enter a
 later window's residual history once those results are visible. Every fold
-retains its own training and scoring label cutoffs.
+retains its own training and scoring label cutoffs. The folds share one
+committed archive snapshot. A correction imported during evaluation can
+first affect a later run if it meets the relevant cutoff.
 
 Compare pooled coverage with mean interval width, which measures the
 practical cost of wider bounds. Both metrics weight each scored interval
