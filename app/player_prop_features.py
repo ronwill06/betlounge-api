@@ -1,5 +1,5 @@
 """Offline point-in-time player opportunity and efficiency features."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
 from statistics import mean, stdev
@@ -36,9 +36,10 @@ OPPORTUNITY = {
 }
 
 
-def _aware(value):
+def _utc(value: datetime) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timezone-aware timestamps required")
+    return value.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -86,9 +87,9 @@ def build_player_features(
     Windows are based on observed outcome games, not only paired opportunities.
     Rates pool matched counts; absent data stays absent rather than zero.
     """
-    _aware(target_start)
-    _aware(as_of)
-    if as_of.astimezone(timezone.utc) > target_start.astimezone(timezone.utc):
+    target_utc = _utc(target_start)
+    cutoff = _utc(as_of)
+    if cutoff > target_utc:
         raise ValueError("prediction cutoff must not follow target tipoff")
     if sport not in OPPORTUNITY or market not in OPPORTUNITY[sport]:
         raise ValueError("unsupported sport/market")
@@ -107,9 +108,18 @@ def build_player_features(
             provider, dataset, sport, player_id, include_fixtures
         ):
             continue
-        if (row.game_id == target_game_id or row.game_start >= as_of
-                or row.available_at >= as_of or row.market not in (market, opportunity)):
+        if row.game_id == target_game_id or row.market not in (market, opportunity):
             continue
+        game_start = row.game_start.astimezone(timezone.utc)
+        available_at = row.available_at.astimezone(timezone.utc)
+        if game_start >= cutoff or available_at >= cutoff:
+            continue
+        # Canonicalize timestamps before sorting or comparing duplicate revisions.
+        if any(t.tzinfo is not timezone.utc for t in (row.game_start, row.available_at, row.observed_at)):
+            row = replace(
+                row, game_start=game_start, available_at=available_at,
+                observed_at=row.observed_at.astimezone(timezone.utc),
+            )
         if starts.setdefault(row.game_id, row.game_start) != row.game_start:
             raise ValueError("conflicting game start timestamps")
         key = (row.game_id, row.market)
@@ -146,7 +156,7 @@ def build_player_features(
         mean(opportunities) if opportunities else None,
         stdev(opportunities) if len(opportunities) >= 2 else None,
         sum(y for y, _ in paired) / total if total > 0 else None,
-        (target_start - outcomes[-1].game_start).total_seconds() / 86400 if outcomes else None,
+        (target_utc - outcomes[-1].game_start).total_seconds() / 86400 if outcomes else None,
         include_fixtures,
     )
 

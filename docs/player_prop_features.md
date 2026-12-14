@@ -30,7 +30,9 @@ defaults, not optimized window lengths.
 - No denominator is assumed for opportunity-only markets.
 - Numeric features omit IDs, timestamps, labels and market prices.
 
-Latest revisions must be visible strictly before the decision. Exclude the
+Latest revisions must be visible strictly before the decision. History
+cutoffs, revision ordering and elapsed rest time use UTC instants, including
+across the repeated local hour at the end of daylight saving time. Exclude the
 target game, future games, other players/source streams and the other data
 mode (fixtures versus real data). Reject conflicting revisions or game starts.
 Unknown values remain None; never manufacture zero opportunities for missing

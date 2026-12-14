@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -64,6 +65,45 @@ def test_cutoffs_and_revisions():
     assert f.outcome_games == 1
     assert f.outcome_mean == 20
     assert nba_features(old + correction).outcome_mean == 40
+
+
+def test_feature_history_compares_instants_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+
+    def rows(game, points, start, available, *, version=1):
+        return [replace(r, game_start=start, available_at=available, observed_at=available)
+                for r in nba_rows(game, points, version=version)[1]]
+
+    first_game = first.replace(minute=15)
+    original = rows(1, 20, first_game, first.replace(minute=20))
+    correction = rows(1, 40, first_game, first, version=2)
+    next_game = rows(2, 50, first.replace(minute=50), first.replace(minute=55))
+    final_game = rows(3, 90, second.replace(minute=5), second.replace(minute=20))
+    options = dict(target_start=second)
+
+    early = nba_features(original + correction + next_game + final_game, as_of=first, **options)
+    assert early.outcome_games == 1 and early.outcome_mean == 20
+    assert early.rest_days_since_tipoff == pytest.approx(75 / (60 * 24))
+
+    revised = nba_features(original + correction, as_of=second, **options)
+    assert revised.outcome_mean == 40
+    late = nba_features(original + correction + next_game + final_game, as_of=second, **options)
+    assert late.outcome_games == late.paired_games == 2
+    assert late.outcome_mean == 70 and late.recent_outcome_mean == 90
+    assert late.rest_days_since_tipoff == pytest.approx(25 / (60 * 24))
+
+    # The same revision may arrive with a different representation of the instant.
+    point = next(row for row in final_game if row.market == "points")
+    equivalent = replace(
+        point, game_start=point.game_start.astimezone(timezone.utc),
+        available_at=point.available_at.astimezone(timezone.utc),
+        observed_at=point.observed_at.astimezone(timezone.utc),
+    )
+    inputs = final_game + [equivalent]
+    assert nba_features(inputs, as_of=second, **options).outcome_mean == 90
+    with pytest.raises(ValueError, match="conflicting observation revision"):
+        nba_features(inputs + [replace(equivalent, value=99)], as_of=second, **options)
 
 
 def test_missing_values_and_fixture_isolation():
