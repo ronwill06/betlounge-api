@@ -111,13 +111,14 @@ def compare_boosted_player_intervals(
         raise ValueError("minimum boosted training count must be at least two")
     decisions = tuple(decisions)
     options = dict(include_fixtures=include_fixtures, lookback=lookback, recent=recent)
-    final = build_chronological_datasets(
-        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **options,
-    ).test
-    earlier = build_chronological_datasets(
-        store, (d for d in decisions if d.as_of < test_cutoff),
-        train_cutoff=train_cutoff, labels_as_of=test_cutoff, **options,
-    )
+    with store.read_snapshot() as reader:
+        final = build_chronological_datasets(
+            reader, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **options,
+        ).test
+        earlier = build_chronological_datasets(
+            reader, (d for d in decisions if d.as_of < test_cutoff),
+            train_cutoff=train_cutoff, labels_as_of=test_cutoff, **options,
+        )
     train = tuple(r for r in earlier.train.rows if r.features.outcome_mean is not None)
     calibration = tuple(r for r in earlier.test.rows if r.features.outcome_mean is not None)
     holdout = tuple(r for r in final.rows if r.features.outcome_mean is not None)

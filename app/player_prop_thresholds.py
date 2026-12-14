@@ -285,18 +285,19 @@ def compare_calibrated_threshold_probabilities(
 
     decisions = tuple(decisions)
     dataset_options = dict(include_fixtures=include_fixtures, lookback=lookback, recent=min(5, lookback))
-    test = build_chronological_datasets(
-        store, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **dataset_options,
-    ).test
     boundary = _utc(test_cutoff)
-    earlier = build_chronological_datasets(
-        store, (d for d in decisions if _utc(d.as_of) < boundary),
-        train_cutoff=train_cutoff, labels_as_of=test_cutoff, **dataset_options,
-    )
-    calibration = earlier.test
     options = dict(line=line, include_fixtures=include_fixtures, lookback=lookback, min_samples=min_samples)
-    baseline_calibration = tuple(_predict(store, calibration.rows, **options))
-    baseline_test = tuple(_predict(store, test.rows, **options))
+    with store.read_snapshot() as reader:
+        test = build_chronological_datasets(
+            reader, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **dataset_options,
+        ).test
+        earlier = build_chronological_datasets(
+            reader, (d for d in decisions if _utc(d.as_of) < boundary),
+            train_cutoff=train_cutoff, labels_as_of=test_cutoff, **dataset_options,
+        )
+        calibration = earlier.test
+        baseline_calibration = tuple(_predict(reader, calibration.rows, **options))
+        baseline_test = tuple(_predict(reader, test.rows, **options))
     count, outcomes, forecasts = _fit_boosted_thresholds(
         earlier.train.rows, calibration.rows + test.rows, baseline_calibration + baseline_test,
         line=line, min_samples=min_samples, min_train=min_train,

@@ -7,7 +7,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app import player_prop_intervals, player_prop_threshold_walk_forward
+from app import (
+    player_prop_intervals, player_prop_threshold_walk_forward,
+    player_prop_thresholds, player_prop_xgboost,
+)
 from app.historical_ingestion import (
     AvailabilityBasis, MlbGameTotalsAdapter, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
@@ -904,6 +907,43 @@ def test_calibrated_thresholds_freeze_temperature_before_final_holdout(store):
     assert revised.temperature == original.temperature
     a, b = original.adjusted.predictions
     assert revised.adjusted.predictions == (replace(a, actual=20, outcome="equal"), b)
+
+
+@pytest.mark.parametrize(
+    ("module", "compare", "settings"),
+    [
+        (player_prop_thresholds, compare_calibrated_threshold_probabilities,
+         {"line": 20, "min_samples": 1, "min_calibration": 3}),
+        (player_prop_xgboost, compare_boosted_player_intervals, {"nominal_coverage": 0.5}),
+    ],
+)
+def test_standalone_calibration_freezes_the_archive_across_reads(store, monkeypatch, module, compare, settings):
+    scores = [10, 20, 15, 34, 26, 35, 20, 12]
+    for version, game in enumerate((0, 1, 2, 3, 4, 5, 7), 1):
+        append_nba(store, game, day(game), scores[game], version=version, available=day(game + 0.2))
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    decisions = [decision(game, day(game)) for game in range(9)]
+    options = dict(
+        train_cutoff=day(4), test_cutoff=day(8), labels_as_of=day(9),
+        include_fixtures=True, min_train=3, **settings,
+    )
+    original = compare(store, decisions, **options)
+    build_dataset = module.build_chronological_datasets
+
+    def build_during_import(reader, batch, **kwargs):
+        result = build_dataset(reader, batch, **kwargs)
+        if kwargs["labels_as_of"] == options["labels_as_of"]:
+            append_nba(store, 6, day(6), scores[6], version=8, available=day(7.8))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "build_chronological_datasets", build_during_import)
+        assert compare(store, decisions, **options) == original
+    later = compare(store, decisions, **options)
+    assert original.calibration_count == 3
+    assert later.calibration_count == 4
+    assert later.train_count == original.train_count
 
 
 def test_calibrated_thresholds_require_diverse_calibration_labels(store):
