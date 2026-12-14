@@ -45,8 +45,12 @@ bias. A later correction may change holdout labels but cannot change the
 earlier training label view. The underlying ledger assumes append-only
 stream versions and does not yet support tombstones for retracted rows.
 Features are summarized and versioned, not a per-feature provenance manifest.
-Use a stable snapshot ledger during dataset construction, verified complete
-final stats, and an explicit pregame decision universe. This is not a
+Dataset construction reads training and holdout features and labels from
+one committed archive view. A correction imported during the build appears
+on a later build if it meets that partition's original cutoff. Callers
+building several datasets can wrap them in one `store.read_snapshot()`
+context to use the same archive view across builds. Use verified complete
+final stats and an explicit pregame decision universe. This is not a
 market settlement or injury/DNP model.
 
 Defaults of 20 historical games and five recent games are inherited from
