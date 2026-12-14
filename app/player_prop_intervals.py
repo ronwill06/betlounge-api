@@ -125,7 +125,7 @@ def evaluate_walk_forward_intervals(
     windows: Iterable[PlayerIntervalWindow], nominal_coverage: float = 0.8,
     include_fixtures: bool = False, lookback: int = 20,
 ) -> PlayerIntervalWalkForwardReport:
-    """Freeze one radius per cutoff and pool scores over disjoint test periods."""
+    """Fit each fold's radius and pool scores from one committed archive view."""
     windows = tuple(windows)
     if not windows:
         raise ValueError("at least one interval window is required")
@@ -134,17 +134,18 @@ def evaluate_walk_forward_intervals(
 
     decisions = tuple(decisions)
     folds = []
-    for window in windows:
-        try:
-            report = evaluate_rolling_intervals(
-                store, (d for d in decisions if d.as_of < window.test_end),
-                train_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
-                nominal_coverage=nominal_coverage, include_fixtures=include_fixtures,
-                lookback=lookback,
-            )
-        except ValueError as exc:
-            raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
-        folds.append(PlayerIntervalFold(window, report))
+    with store.read_snapshot() as reader:
+        for window in windows:
+            try:
+                report = evaluate_rolling_intervals(
+                    reader, (d for d in decisions if d.as_of < window.test_end),
+                    train_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
+                    nominal_coverage=nominal_coverage, include_fixtures=include_fixtures,
+                    lookback=lookback,
+                )
+            except ValueError as exc:
+                raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
+            folds.append(PlayerIntervalFold(window, report))
 
     scored = sum(len(fold.report.intervals) for fold in folds)
     covered = sum(interval.covered for fold in folds for interval in fold.report.intervals)

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app import player_prop_threshold_walk_forward
+from app import player_prop_intervals, player_prop_threshold_walk_forward
 from app.historical_ingestion import (
     AvailabilityBasis, MlbGameTotalsAdapter, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
@@ -470,6 +470,39 @@ def test_interval_walk_forward_refits_and_pools_disjoint_windows(store):
     assert revised.folds[0].report.intervals[0] == replace(first.intervals[0], actual=40)
     assert revised.folds[1] == report.folds[1]
     assert revised.observed_coverage == pytest.approx(3 / 5)
+
+
+def test_interval_walk_forward_reads_one_archive_view_during_a_correction(store, monkeypatch):
+    scores = [10, 30, 20, 60, 5, 25, 100, 25]
+    for game, points in enumerate(scores):
+        append_nba(store, game, day(game), points, version=game + 1, available=day(game + 0.2))
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    decisions = [decision(i, day(i)) for i in range(len(scores))]
+    windows = (
+        PlayerIntervalWindow(day(3), day(5), day(5)),
+        PlayerIntervalWindow(day(5), day(8), day(9)),
+    )
+    options = dict(windows=windows, nominal_coverage=0.5, include_fixtures=True)
+    original = evaluate_walk_forward_intervals(store, decisions, **options)
+    evaluate = player_prop_intervals.evaluate_rolling_intervals
+
+    def evaluate_during_correction(reader, fold_decisions, **settings):
+        if settings["train_cutoff"] == windows[1].train_cutoff:
+            append_nba(store, 6, day(6), 25, version=9, available=day(8.5))
+        return evaluate(reader, fold_decisions, **settings)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(player_prop_intervals, "evaluate_rolling_intervals", evaluate_during_correction)
+        assert evaluate_walk_forward_intervals(store, decisions, **options) == original
+
+    revised = evaluate_walk_forward_intervals(store, decisions, **options)
+    assert revised.folds[0] == original.folds[0]
+    before = original.folds[1].report
+    after = revised.folds[1].report
+    assert after.radius == before.radius
+    assert after.intervals == (before.intervals[0], replace(before.intervals[1], actual=25), before.intervals[2])
+    assert revised.observed_coverage > original.observed_coverage
 
 
 def test_interval_walk_forward_rejects_overlap_and_reports_sparse_window(store):
