@@ -139,9 +139,8 @@ def compare_empirical_shrinkage(
 ) -> ThresholdShrinkageComparison:
     """Blend empirical forecasts with a prior frozen before the test cutoff."""
     _validate_options(line, lookback, min_samples)
-    if (not isinstance(prior_start, datetime) or prior_start.utcoffset() is None
-            or not isinstance(test_cutoff, datetime) or test_cutoff.utcoffset() is None
-            or prior_start >= test_cutoff):
+    prior_boundary = _utc(prior_start)
+    if prior_boundary >= _utc(test_cutoff):
         raise ValueError("prior start must be timezone-aware and before the test cutoff")
     if type(min_prior) is not int or min_prior < 1:
         raise ValueError("minimum prior sample count must be positive")
@@ -151,7 +150,7 @@ def compare_empirical_shrinkage(
     )
     options = dict(line=line, include_fixtures=include_fixtures,
                    lookback=lookback, min_samples=min_samples)
-    prior_rows = (row for row in datasets.train.rows if row.decision.as_of >= prior_start)
+    prior_rows = (row for row in datasets.train.rows if _utc(row.decision.as_of) >= prior_boundary)
     counts = Counter(p.outcome for p in _predict(store, prior_rows, **options))
     count = sum(counts.values())
     if count < min_prior:
