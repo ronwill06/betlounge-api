@@ -318,6 +318,18 @@ together. The command writes a new owner-only JSON file and prints the same
 report. An existing file is left intact. Keep the repository revision
 alongside the report when comparing results across code changes.
 
+Replay a saved report against the original decision file and archive with:
+
+```sh
+python -m app.ncaab_capture --db ~/.betlounge-private/ncaab.sqlite3 \
+  verify-moneyline-report --report ~/.betlounge-private/moneyline-audit.json \
+  --decisions ~/.betlounge-private/decisions.json
+```
+
+The command applies the saved settings, checks both fingerprints before
+scoring, and confirms that the regenerated report matches. It opens the
+archive read-only and leaves the saved report intact.
+
 ### Planning decisions from a frozen schedule
 
 Use `plan-decisions` to generate one decision per eligible game from

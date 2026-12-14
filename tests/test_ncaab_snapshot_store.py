@@ -1127,6 +1127,71 @@ def test_moneyline_audit_saves_a_private_report_with_input_fingerprints(tmp_path
     assert not unused.exists()
 
 
+def test_moneyline_report_verification_replays_frozen_settings_and_results(tmp_path, capsys):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    final_at = TIP + timedelta(hours=2)
+    final = snap(final_at, status="final", homePoints=75, awayPoints=70)
+    assert store.append([schedule, final]) == 2
+    assert store.append_moneyline_capture(make_quote_capture(schedule))
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    decisions = tmp_path / "decisions.json"
+    report = store.path.parent / "report.json"
+    cutoff = TIP + timedelta(hours=3)
+    assert main([
+        *args, "--decision-start", TIP.isoformat(), "--decision-end", final_at.isoformat(),
+        "--labels-as-of", cutoff.isoformat(), "--score-market", "--compare-elo",
+        "--paired-reliability", "--by-month", "--save-report", str(report),
+    ]) == 0
+    saved = json.loads(capsys.readouterr().out)
+    assert saved["reliability"]["elo"]
+    original = report.read_bytes()
+    archive_bytes = store.path.read_bytes()
+    verify = [
+        "--db", str(store.path), "verify-moneyline-report", "--report", str(report),
+        "--decisions", str(decisions),
+    ]
+    assert main(verify) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "verified": True, "decisions_sha256": saved["decisions_sha256"],
+        "archive_sha256": saved["archive_sha256"],
+    }
+    assert report.read_bytes() == original
+    assert store.path.read_bytes() == archive_bytes
+
+    report.write_text(json.dumps({**saved, "matched_quotes": 0}))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    assert "replay differs" in capsys.readouterr().err
+
+    report.write_bytes(original)
+    decision_bytes = decisions.read_bytes()
+    decisions.write_text(json.dumps([{
+        "game_id": schedule.game_id, "as_of": (TIP - timedelta(seconds=1)).isoformat(),
+    }]))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    assert "decision file does not match" in capsys.readouterr().err
+
+    decisions.write_bytes(decision_bytes)
+    assert store.append_moneyline_capture(make_quote_capture(schedule, version=2, minutes=10))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    assert "archived inputs do not match" in capsys.readouterr().err
+
+    saved["provenance"]["options"]["unknown"] = True
+    report.write_text(json.dumps(saved))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "unknown" not in captured.err
+
+
 def test_plan_decisions_freezes_schedule_before_the_window(tmp_path, capsys):
     store = make_store(tmp_path)
     cutoff = TIP - timedelta(hours=2)
