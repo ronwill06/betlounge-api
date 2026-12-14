@@ -1328,6 +1328,55 @@ def test_cli_scores_only_decisions_inside_the_holdout_window(paired_game_audit, 
     assert early_labels["matched_outcomes"] == early_labels["market_score"]["scored_count"] == 0
 
 
+def test_cli_saves_private_readiness_reports_with_full_input_provenance(paired_game_audit, tmp_path, capsys):
+    args, decisions, _ = paired_game_audit
+    assert main(["fingerprint-decisions", "--decisions", str(decisions), "--decision-lines"]) == 0
+    expected_decisions = json.loads(capsys.readouterr().out)["decisions_sha256"]
+    start = TIP + timedelta(days=1, minutes=-5)
+    end = start + timedelta(days=1)
+    args = [*args, "--decision-start", start.isoformat(), "--decision-end", end.isoformat(),
+            "--by-month", "--quote-gaps", "--score-market", "--paired-reliability", "--paired-smoothing"]
+    assert main([*args, "--fingerprint-archive"]) == 0
+    baseline = json.loads(capsys.readouterr().out)
+    output = tmp_path / "readiness.json"
+    save = [*args, "--save-report", str(output)]
+    assert main(save) == 0
+    original_bytes = output.read_bytes()
+    saved = json.loads(original_bytes)
+    printed = capsys.readouterr()
+    assert saved == json.loads(printed.out)
+    assert printed.err == ""
+    assert S_IMODE(output.stat().st_mode) == 0o600
+    assert saved.pop("provenance") == {
+        "format": "betlounge-player-readiness-report-v1",
+        "decision_digest_format": "betlounge-player-decisions-v1",
+        "archive_digest_format": "betlounge-player-readiness-archive-v1",
+        "quote_source": "fixture-book", "max_quote_age_seconds": 360000.0,
+        "fixtures": True, "line": None,
+        "options": {
+            "by_month": True, "quote_gaps": True, "score_market": True, "compare_empirical": True,
+            "empirical_lookback": 30, "empirical_min_samples": 2, "paired_uncertainty": True,
+            "paired_reliability": True, "paired_smoothing": True,
+        },
+    }
+    assert saved.pop("decisions_sha256") == expected_decisions
+    assert saved == baseline
+    assert str(decisions).encode() not in original_bytes and b"nba:nba_stats:" not in original_bytes
+
+    with pytest.raises(SystemExit) as failure:
+        main(save)
+    assert failure.value.code == 1
+    assert "report file already exists" in capsys.readouterr().err
+    assert output.read_bytes() == original_bytes
+
+    invalid = tmp_path / "mismatch.json"
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--save-report", str(invalid), "--expected-archive-sha256", "0" * 64])
+    assert failure.value.code == 1
+    assert "do not match the expected archive digest" in capsys.readouterr().err
+    assert not invalid.exists()
+
+
 def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_audit, capsys):
     args, _, frozen_at = paired_game_audit
     first_decision_at = TIP - timedelta(minutes=5)

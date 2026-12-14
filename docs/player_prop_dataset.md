@@ -665,6 +665,14 @@ inputs. The audit calculates the digest and coverage in one read
 transaction. Keep the same decision fingerprint and audit options when
 comparing reports.
 
+Add `--save-report ~/.betlounge-private/player-readiness.json` to save the
+aggregate report and its provenance in a new owner-only file. Saving
+automatically includes both fingerprints, the decision window, label cutoff,
+line selection, quote source and freshness, fixture mode, and the scoring
+and reporting settings. The command rejects an existing output path and
+prints the same JSON it writes. Keep the original decision file and private
+archive to repeat the audit with the recorded settings and fingerprints.
+
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen
 outcomes and each decision's exact matched line. The report includes Brier

@@ -82,13 +82,16 @@ def _decision_digest(rows: list[dict]) -> str:
 
 def verify_decision_digest(
     decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
-    *, expected: str | None, include_fixtures: bool,
-) -> None:
-    if expected is None:
-        return
+    *, expected: str | None, include_fixtures: bool, fingerprint: bool = False,
+) -> str | None:
+    """Return the recorded or requested digest after checking any expected value."""
+    if expected is None and not fingerprint:
+        return None
     rows = canonical_decision_rows(decisions, lines, include_fixtures=include_fixtures)
-    if _decision_digest(rows) != expected:
+    digest = _decision_digest(rows)
+    if expected is not None and digest != expected:
         raise DecisionDigestMismatchError("The decision file and lines do not match the expected digest.")
+    return digest
 
 
 def decision_file_report(rows: list[dict]) -> dict:

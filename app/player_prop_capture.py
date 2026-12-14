@@ -18,8 +18,9 @@ from .historical_ingestion import (
 )
 from .odds_api_player_props import map_player_prop_snapshot
 from .player_decision_file import (
-    DecisionDigestMismatchError, canonical_decision_rows, decision_file_report, instant,
-    parse_decision, parse_decisions, parse_decisions_with_lines, verify_decision_digest,
+    DECISION_DIGEST_FORMAT, DecisionDigestMismatchError, canonical_decision_rows,
+    decision_file_report, instant, parse_decision, parse_decisions, parse_decisions_with_lines,
+    verify_decision_digest,
 )
 from .player_prop_dataset import (
     PlayerDecision, SplitDecisionWindowError, _validate_decisions, select_decision_window,
@@ -35,6 +36,8 @@ from .private_files import write_new_private_file
 
 
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
+READINESS_ARCHIVE_DIGEST_FORMAT = "betlounge-player-readiness-archive-v1"
+READINESS_REPORT_FORMAT = "betlounge-player-readiness-report-v1"
 
 
 class AuditArchiveError(ValueError):
@@ -300,6 +303,7 @@ def audit_readiness(
     quote_gaps: bool = False,
     expected_decisions_sha256: str | None = None,
     fingerprint_archive: bool = False, expected_archive_sha256: str | None = None,
+    include_provenance: bool = False,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     if paired_uncertainty and not compare_empirical:
@@ -309,8 +313,9 @@ def audit_readiness(
     if paired_smoothing and not compare_empirical:
         raise ValueError("paired smoothing requires an empirical comparison")
     decisions, lines = _audit_inputs(path, line)
-    verify_decision_digest(
+    decisions_sha256 = verify_decision_digest(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
+        fingerprint=include_provenance,
     )
     decisions, lines, window = _select_decision_window(
         decisions, lines, start=decision_start, end=decision_end, labels_as_of=labels_as_of,
@@ -324,7 +329,7 @@ def audit_readiness(
             captures = store.player_prop_captures_before(
                 source=source, as_of=cutoff, include_fixtures=include_fixtures,
             )
-        if fingerprint_archive or expected_archive_sha256 is not None:
+        if include_provenance or fingerprint_archive or expected_archive_sha256 is not None:
             stats_sha256 = None
             if decisions:
                 first = decisions[0]
@@ -333,7 +338,7 @@ def audit_readiness(
                     as_of=labels_as_of, include_fixtures=include_fixtures,
                 )
             archive_sha256 = sha256_rows([{
-                "format": "betlounge-player-readiness-archive-v1",
+                "format": READINESS_ARCHIVE_DIGEST_FORMAT,
                 "source": source, "fixtures": include_fixtures,
                 "stats_sha256": stats_sha256, "quotes_sha256": player_prop_captures_sha256(captures),
             }])
@@ -386,10 +391,26 @@ def audit_readiness(
         )
     if quote_gaps:
         result["quote_gaps"] = asdict(quote_coverage.gaps)
-    if expected_decisions_sha256 is not None:
-        result["decisions_sha256"] = expected_decisions_sha256
+    if decisions_sha256 is not None:
+        result["decisions_sha256"] = decisions_sha256
     if archive_sha256 is not None:
         result["archive_sha256"] = archive_sha256
+    if include_provenance:
+        result["provenance"] = {
+            "format": READINESS_REPORT_FORMAT,
+            "decision_digest_format": DECISION_DIGEST_FORMAT,
+            "archive_digest_format": READINESS_ARCHIVE_DIGEST_FORMAT,
+            "quote_source": source,
+            "max_quote_age_seconds": max_quote_age.total_seconds(),
+            "fixtures": include_fixtures,
+            "line": None if isinstance(lines, dict) else lines,
+            "options": {
+                "by_month": by_month, "quote_gaps": quote_gaps, "score_market": score_market,
+                "compare_empirical": compare_empirical, "empirical_lookback": empirical_lookback,
+                "empirical_min_samples": empirical_min_samples, "paired_uncertainty": paired_uncertainty,
+                "paired_reliability": paired_reliability, "paired_smoothing": paired_smoothing,
+            },
+        }
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
     if comparison is not None:
@@ -471,6 +492,7 @@ def main(argv=None) -> int:
         "--fingerprint-archive", action="store_true", help="Report the digest of the visible stats and quotes",
     )
     readiness.add_argument("--expected-archive-sha256", help="Require a matching readiness archive digest")
+    readiness.add_argument("--save-report", type=Path, help="Save a report to a new private JSON file")
     for audit_parser in (audit, history, readiness):
         audit_parser.add_argument(
             "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
@@ -595,8 +617,16 @@ def main(argv=None) -> int:
                 expected_decisions_sha256=args.expected_decisions_sha256,
                 fingerprint_archive=args.fingerprint_archive,
                 expected_archive_sha256=args.expected_archive_sha256,
+                include_provenance=args.save_report is not None,
             )
-        print(json.dumps(result, sort_keys=True))
+        save_report = args.save_report if args.command == "audit-readiness" else None
+        payload = json.dumps(result, sort_keys=True, allow_nan=save_report is None)
+        if save_report is not None:
+            try:
+                write_new_private_file(save_report, (payload + "\n").encode("utf-8"))
+            except FileExistsError:
+                parser.exit(1, "Player-prop audit failed. The report file already exists.\n")
+        print(payload)
     except (SplitDecisionWindowError, DecisionDigestMismatchError,
             AuditArchiveError, AuditArchiveDigestMismatchError) as exc:
         parser.exit(1, f"Player-prop audit failed. {exc}\n")
