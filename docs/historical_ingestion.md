@@ -196,6 +196,10 @@ pregame decision are quarantined as temporal conflicts rather than accepted
 as labels. The command builds no features, fits no model, makes no network
 requests and prints no player or game identifiers.
 
+Add `--by-month` to group those counts by the UTC month of each
+original pregame decision. Months with decisions and no matched outcomes
+still appear. Each month applies the same frozen label cutoff.
+
 The audit opens an existing archive read-only. It also supports older
 player-stat archives created before quote storage. A missing or invalid
 database path stops the audit without creating or migrating a database.

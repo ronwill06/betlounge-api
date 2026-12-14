@@ -115,6 +115,8 @@ def outcome_decisions(tmp_path):
     }
     missing = dict(decision)
     missing["game_id"] = "nfl:nflverse:game:g2"
+    missing["target_start"] = (START + timedelta(days=1)).isoformat()
+    missing["as_of"] = "2026-10-31T17:00:00-07:00"
     path = tmp_path / "decisions.json"
     path.write_text(json.dumps([decision, missing]))
     return path
@@ -142,6 +144,21 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
         "matched_outcomes": 1, "missing_opportunities": 0,
         "zero_opportunities": 0,
     }
+    assert main([*args, OBSERVED.isoformat(), "--fixtures", "--by-month"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    october = {
+        "month": "2026-10", "decisions": 1, "matched_outcomes": 1, "missing_outcomes": 0,
+        "identity_conflicts": 0, "missing_opportunities": 0, "zero_opportunities": 0,
+    }
+    november = {**october, "month": "2026-11", "matched_outcomes": 0, "missing_outcomes": 1}
+    assert report["by_month"] == [october, november]
+
+    assert main([*args, AVAILABLE.isoformat(), "--fixtures", "--by-month"]) == 0
+    boundary = json.loads(capsys.readouterr().out)
+    assert boundary["by_month"] == [{**november, "month": "2026-10"}, november]
+    assert boundary["matched_outcomes"] == 0
+    assert boundary["missing_outcomes"] == 2
+
     assert main([*args, AVAILABLE.isoformat(), "--fixtures"]) == 0
     assert json.loads(capsys.readouterr().out)["missing_outcomes"] == 2
 
