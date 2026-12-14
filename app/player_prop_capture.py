@@ -30,7 +30,7 @@ from .player_prop_readiness import (
     audit_player_prop_backtest_readiness, audit_player_prop_history,
     compare_ready_player_prop_empirical, score_ready_player_prop_market,
 )
-from .player_snapshot_store import PlayerSnapshotStore
+from .player_snapshot_store import PlayerSnapshotStore, player_prop_captures_sha256
 from .private_files import write_new_private_file
 
 
@@ -39,6 +39,10 @@ DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
 
 class AuditArchiveError(ValueError):
     """The requested player archive cannot be opened for audit."""
+
+
+class AuditArchiveDigestMismatchError(ValueError):
+    """The visible archive inputs differ from those recorded for the audit."""
 
 
 def import_capture(*, db: Path, path: Path) -> dict:
@@ -295,6 +299,7 @@ def audit_readiness(
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     quote_gaps: bool = False,
     expected_decisions_sha256: str | None = None,
+    fingerprint_archive: bool = False, expected_archive_sha256: str | None = None,
 ) -> dict:
     """Report the cohort with both point-in-time prices and frozen outcomes."""
     if paired_uncertainty and not compare_empirical:
@@ -312,12 +317,30 @@ def audit_readiness(
     )
     cutoff = max((decision.as_of for decision in decisions), default=None)
     comparison = None
+    archive_sha256 = None
     with _open_audit_archive(db).read_snapshot() as store:
         captures = ()
         if cutoff is not None:
             captures = store.player_prop_captures_before(
                 source=source, as_of=cutoff, include_fixtures=include_fixtures,
             )
+        if fingerprint_archive or expected_archive_sha256 is not None:
+            stats_sha256 = None
+            if decisions:
+                first = decisions[0]
+                stats_sha256 = store.player_stream_sha256(
+                    provider=first.provider, dataset=first.dataset,
+                    as_of=labels_as_of, include_fixtures=include_fixtures,
+                )
+            archive_sha256 = sha256_rows([{
+                "format": "betlounge-player-readiness-archive-v1",
+                "source": source, "fixtures": include_fixtures,
+                "stats_sha256": stats_sha256, "quotes_sha256": player_prop_captures_sha256(captures),
+            }])
+            if expected_archive_sha256 is not None and archive_sha256 != expected_archive_sha256:
+                raise AuditArchiveDigestMismatchError(
+                    "The visible player stats and quotes do not match the expected archive digest."
+                )
         quotes = tuple(quote for capture in captures for quote in capture.quotes)
         readiness = audit_player_prop_backtest_readiness(
             store, decisions, quotes, labels_as_of=labels_as_of,
@@ -365,6 +388,8 @@ def audit_readiness(
         result["quote_gaps"] = asdict(quote_coverage.gaps)
     if expected_decisions_sha256 is not None:
         result["decisions_sha256"] = expected_decisions_sha256
+    if archive_sha256 is not None:
+        result["archive_sha256"] = archive_sha256
     if score_market:
         result["market_score"] = asdict(score_ready_player_prop_market(readiness))
     if comparison is not None:
@@ -442,6 +467,10 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--decisions", type=Path, required=True)
     readiness.add_argument("--labels-as-of", type=instant, required=True)
+    readiness.add_argument(
+        "--fingerprint-archive", action="store_true", help="Report the digest of the visible stats and quotes",
+    )
+    readiness.add_argument("--expected-archive-sha256", help="Require a matching readiness archive digest")
     for audit_parser in (audit, history, readiness):
         audit_parser.add_argument(
             "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
@@ -564,9 +593,12 @@ def main(argv=None) -> int:
                 decision_end=args.decision_end,
                 quote_gaps=args.quote_gaps,
                 expected_decisions_sha256=args.expected_decisions_sha256,
+                fingerprint_archive=args.fingerprint_archive,
+                expected_archive_sha256=args.expected_archive_sha256,
             )
         print(json.dumps(result, sort_keys=True))
-    except (SplitDecisionWindowError, DecisionDigestMismatchError, AuditArchiveError) as exc:
+    except (SplitDecisionWindowError, DecisionDigestMismatchError,
+            AuditArchiveError, AuditArchiveDigestMismatchError) as exc:
         parser.exit(1, f"Player-prop audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):

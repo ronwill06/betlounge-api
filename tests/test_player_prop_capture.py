@@ -1167,6 +1167,9 @@ def test_readiness_audit_reads_one_archive_snapshot_during_an_import(
     paired_game_audit, capsys, monkeypatch,
 ):
     args, _, frozen_at = paired_game_audit
+    args = [*args, "--fingerprint-archive"]
+    assert main(args) == 0
+    before = json.loads(capsys.readouterr().out)
     writer = PlayerSnapshotStore(args[1])
     with sqlite3.connect(writer.path) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
@@ -1188,13 +1191,17 @@ def test_readiness_audit_reads_one_archive_snapshot_during_an_import(
 
     monkeypatch.setattr(PlayerSnapshotStore, "player_prop_captures_before", read_quotes_during_import)
     assert main(args) == 0
-    original = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    during = json.loads(capsys.readouterr().out)
+    assert during["archive_sha256"] == before["archive_sha256"]
+    original = during["empirical_comparison"]
     assert original["scored_count"] == 6
     assert original["empirical"]["brier"] == pytest.approx(1 / 6)
 
     monkeypatch.setattr(PlayerSnapshotStore, "player_prop_captures_before", read_quotes)
     assert main(args) == 0
-    revised = json.loads(capsys.readouterr().out)["empirical_comparison"]
+    after = json.loads(capsys.readouterr().out)
+    assert after["archive_sha256"] != before["archive_sha256"]
+    revised = after["empirical_comparison"]
     assert revised["scored_count"] == 6
     assert revised["empirical"]["brier"] == pytest.approx(1 / 3)
 
@@ -1673,6 +1680,60 @@ def test_assemble_decisions_rejects_conflicts_before_writing(tmp_path, capsys, c
     assert not captured.out
     assert "Player-prop assemble failed" in captured.err
     assert not output.exists()
+
+
+def test_readiness_archive_fingerprint_includes_only_visible_selected_source_quotes(tmp_path, capsys):
+    import_args = arguments(tmp_path)
+    assert main(import_args) == 0
+    capsys.readouterr()
+    data = capture_data()
+    decision, = data["decisions"]
+    decisions_path = tmp_path / "decisions.json"
+    decisions_path.write_text(json.dumps(data["decisions"]))
+    args = [
+        *import_args[:2], "audit-readiness", "--decisions", str(decisions_path),
+        "--labels-as-of", (TIP + timedelta(hours=2)).isoformat(),
+        "--source", "fixture-book", "--line", "20.5",
+        "--max-quote-age-minutes", "30", "--fixtures",
+    ]
+    assert main([*args, "--fingerprint-archive"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    expected = original["archive_sha256"]
+    assert len(expected) == 64 and original["stored_captures"] == 1
+
+    capture_path = tmp_path / "capture.json"
+    data["manifest"]["provider"] = "other-fixture-book"
+    capture_path.write_text(json.dumps(data))
+    assert main(import_args) == 0
+    capsys.readouterr()
+
+    data["manifest"].update(
+        provider="fixture-book", version=2,
+        available_at=decision["as_of"], observed_at=decision["as_of"],
+    )
+    capture_path.write_text(json.dumps(data))
+    assert main(import_args) == 0
+    capsys.readouterr()
+    verify = [*args, "--expected-archive-sha256", expected]
+    assert main(verify) == 0
+    assert json.loads(capsys.readouterr().out) == original
+
+    visible_at = (datetime.fromisoformat(decision["as_of"]) - timedelta(seconds=1)).isoformat()
+    data["manifest"].update(version=3, available_at=visible_at, observed_at=visible_at)
+    capture_path.write_text(json.dumps(data))
+    assert main(import_args) == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "visible player stats and quotes do not match" in captured.err
+    assert main([*args, "--fingerprint-archive"]) == 0
+    revised = json.loads(capsys.readouterr().out)
+    assert revised["archive_sha256"] != expected
+    assert revised["stored_captures"] == 2
+    assert revised["matched_quotes"] == original["matched_quotes"]
 
 
 def test_cli_reports_joint_backtest_readiness_at_strict_cutoffs(tmp_path, capsys):

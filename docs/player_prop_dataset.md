@@ -656,6 +656,15 @@ in their output. JSON formatting, row order and equivalent UTC offsets do
 not change it. Keep the window, quote source, freshness and label cutoffs
 with the digest in the evaluation plan.
 
+Add `--fingerprint-archive` to `audit-readiness` to report the
+`archive_sha256` of both archive inputs. It covers the selected player-stat
+stream strictly before the label cutoff and the chosen quote source strictly
+before the latest selected decision. An empty window uses neither stream.
+On a rerun, use `--expected-archive-sha256` to reject changes to those
+inputs. The audit calculates the digest and coverage in one read
+transaction. Keep the same decision fingerprint and audit options when
+comparing reports.
+
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen
 outcomes and each decision's exact matched line. The report includes Brier

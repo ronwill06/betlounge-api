@@ -100,6 +100,14 @@ def _decode_quote_capture(payload: str) -> IngestedPlayerPropSnapshot:
     )
 
 
+def player_prop_captures_sha256(captures: Iterable[IngestedPlayerPropSnapshot]) -> str:
+    """Fingerprint the normalized quote captures used in an archive read."""
+    return sha256_rows(
+        {"capture_sha256": sha256(_encode_quote_capture(capture).encode("utf-8")).hexdigest()}
+        for capture in captures
+    )
+
+
 class PlayerSnapshotStore:
     """One private SQLite database with independent real/fixture streams.
 
