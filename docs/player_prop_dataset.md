@@ -136,7 +136,9 @@ Use `app.player_prop_thresholds.evaluate_empirical_threshold` to score the
 existing empirical distribution against one fixed line for a provider,
 dataset, sport and market. Choose the line and sample requirements before
 evaluation. Each prediction uses the player outcomes visible strictly
-before that decision. Scoring outcomes are frozen at the separate label
+before that decision. The backtest reads the archive once per partition
+for these forecasts and replays the history at each distinct UTC decision
+time. Scoring outcomes are frozen at the separate label
 cutoff. Only decisions on or after the test cutoff enter the metrics.
 
 Over, under and equality are three distinct outcomes. The multiclass Brier
