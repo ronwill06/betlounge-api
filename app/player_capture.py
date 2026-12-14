@@ -30,6 +30,10 @@ class OutcomeArchiveError(ValueError):
     """The existing player archive could not be opened for the outcome audit."""
 
 
+class OutcomeArchiveDigestMismatchError(ValueError):
+    """The visible player archive differs from the recorded outcome inputs."""
+
+
 def schedule_evidence(path: Path, *, observed_at: datetime) -> tuple[dict[str, datetime], str]:
     """Load a reviewed game-start mapping and return its content digest."""
     payload = path.read_bytes()
@@ -128,6 +132,7 @@ def audit_outcomes(
     include_fixtures: bool, by_month: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None,
+    fingerprint_archive: bool = False, expected_archive_sha256: str | None = None,
 ) -> dict:
     """Report frozen outcome coverage for an explicit decision universe."""
     rows = json.loads(path.read_text(encoding="utf-8"))
@@ -139,6 +144,7 @@ def audit_outcomes(
     )
     if decision_start is not None or decision_end is not None:
         _validate_decisions(decisions, include_fixtures=include_fixtures)
+    original_decision = decisions[0]
     decisions, window = select_decision_window(
         decisions, start=decision_start, end=decision_end, labels_as_of=labels_as_of,
     )
@@ -148,9 +154,20 @@ def audit_outcomes(
         raise OutcomeArchiveError(
             "Cannot read the existing private player archive. Check the --db path and permissions."
         ) from exc
-    coverage = audit_player_outcome_coverage(
-        store, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
-    )
+    archive_sha256 = None
+    with store.read_snapshot() as reader:
+        if fingerprint_archive or expected_archive_sha256 is not None:
+            archive_sha256 = reader.player_stream_sha256(
+                provider=original_decision.provider, dataset=original_decision.dataset,
+                as_of=labels_as_of, include_fixtures=include_fixtures,
+            )
+            if expected_archive_sha256 is not None and archive_sha256 != expected_archive_sha256:
+                raise OutcomeArchiveDigestMismatchError(
+                    "The visible player archive does not match the expected digest."
+                )
+        coverage = audit_player_outcome_coverage(
+            reader, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+        )
     report = {
         "labels_as_of": coverage.labels_as_of.isoformat(),
         "decisions": coverage.decision_count,
@@ -162,6 +179,8 @@ def audit_outcomes(
     }
     if expected_decisions_sha256 is not None:
         report["decisions_sha256"] = expected_decisions_sha256
+    if archive_sha256 is not None:
+        report["archive_sha256"] = archive_sha256
     if window is not None:
         report["decision_window"] = window
     if by_month:
@@ -216,6 +235,11 @@ def main(argv=None) -> int:
     audit.add_argument(
         "--expected-decisions-sha256", help="Verify the full decision file with a line on every row",
     )
+    audit.add_argument(
+        "--fingerprint-archive", action="store_true",
+        help="Report the digest of the visible outcome archive",
+    )
+    audit.add_argument("--expected-archive-sha256", help="Require a matching outcome archive digest")
     args = parser.parse_args(argv)
     try:
         if args.command == "import-nflverse-weekly":
@@ -240,9 +264,12 @@ def main(argv=None) -> int:
                 include_fixtures=args.fixtures, by_month=args.by_month,
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,
+                fingerprint_archive=args.fingerprint_archive,
+                expected_archive_sha256=args.expected_archive_sha256,
             )
         print(json.dumps(result, sort_keys=True))
-    except (OutcomeArchiveError, SplitDecisionWindowError, DecisionDigestMismatchError) as exc:
+    except (OutcomeArchiveError, OutcomeArchiveDigestMismatchError,
+            SplitDecisionWindowError, DecisionDigestMismatchError) as exc:
         parser.exit(1, f"Player-data audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):

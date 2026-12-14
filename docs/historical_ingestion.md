@@ -260,6 +260,15 @@ selecting the holdout or opening the archive, and includes the verified
 `decisions_sha256` in the report. Outcome matching uses player, game and
 statistic, independent of the listed line.
 
+Add `--fingerprint-archive` to report `archive_sha256`. This digest covers
+every stored version for the decision file's provider, dataset and fixture
+mode that was available strictly before `--labels-as-of`. It remains scoped
+to that stream even for an empty holdout window. Record the cutoff and pass
+the saved digest as `--expected-archive-sha256` on a rerun to reject archive
+changes that could affect coverage. The digest and outcome counts are
+computed from the same read transaction. The digest records the stored
+inputs and depends on the accuracy of their reported availability.
+
 The audit opens an existing archive read-only. It also supports older
 player-stat archives created before quote storage. A missing or invalid
 database path stops the audit without creating or migrating a database.

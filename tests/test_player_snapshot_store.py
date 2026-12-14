@@ -113,6 +113,27 @@ def test_read_only_store_reads_legacy_archive_without_migrating_it(tmp_path):
     assert s.path.read_bytes() == original
 
 
+def test_player_stream_fingerprint_and_reads_share_a_frozen_archive(tmp_path):
+    writer = store(tmp_path)
+    with sqlite3.connect(writer.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert writer.append(*capture())
+    reader = PlayerSnapshotStore(writer.path, read_only=True)
+    stream = {"provider": PROVIDER, "dataset": DATASET, "as_of": TIP + timedelta(hours=9)}
+    original = reader.player_stream_sha256(**stream, include_fixtures=True)
+
+    assert writer.append(*capture(points=99, fixture=False))
+    assert reader.player_stream_sha256(**stream, include_fixtures=True) == original
+    with reader.read_snapshot() as frozen:
+        assert frozen.player_stream_sha256(**stream, include_fixtures=True) == original
+        assert writer.append(*capture(2, 24, hours=8))
+        assert frozen.player_stream_sha256(**stream, include_fixtures=True) == original
+        assert read(frozen, 9)["points"] == 20
+
+    assert reader.player_stream_sha256(**stream, include_fixtures=True) != original
+    assert read(reader, 9)["points"] == 24
+
+
 def test_reject_conflict_and_retroactive_availability(tmp_path):
     s = store(tmp_path)
     assert s.append(*capture())
