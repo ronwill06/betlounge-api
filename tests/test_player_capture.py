@@ -350,6 +350,43 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     assert archive.read_bytes() == original
 
 
+def test_outcome_archive_fingerprint_detects_visible_revisions_only(tmp_path, capsys):
+    import_args = argv(tmp_path)
+    assert main(import_args) == 0
+    capsys.readouterr()
+    archive = tmp_path / "private" / "players.sqlite3"
+    path = outcome_decisions(tmp_path)
+    args = ["--db", str(archive), "audit-outcomes", "--decisions", str(path), "--fixtures",
+            "--labels-as-of", OBSERVED.isoformat()]
+    assert main([*args, "--fingerprint-archive"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    expected = original["archive_sha256"]
+    assert len(expected) == 64 and original["matched_outcomes"] == 1
+
+    release = tmp_path / "release.json"
+    metadata = json.loads(release.read_text())
+    metadata["assets"][0]["updated_at"] = OBSERVED.isoformat()
+    release.write_text(json.dumps(metadata))
+    assert main([*import_args, "--version", "2"]) == 0
+    capsys.readouterr()
+    assert main([*args, "--expected-archive-sha256", expected]) == 0
+    assert json.loads(capsys.readouterr().out) == original
+
+    later = OBSERVED + timedelta(microseconds=1)
+    later_args = [*args[:-1], later.isoformat()]
+    with pytest.raises(SystemExit) as failure:
+        main([*later_args, "--expected-archive-sha256", expected])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "visible player archive does not match" in captured.err
+
+    assert main([*later_args, "--fingerprint-archive"]) == 0
+    revised = json.loads(capsys.readouterr().out)
+    assert revised["archive_sha256"] != expected
+    assert revised["matched_outcomes"] == original["matched_outcomes"]
+
+
 def test_outcome_holdout_rejects_split_games_and_invalid_cutoffs(tmp_path, capsys):
     path = outcome_decisions(tmp_path)
     first, _ = json.loads(path.read_text())

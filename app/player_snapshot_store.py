@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator
 
 from .historical_ingestion import (
     AvailabilityBasis, IngestedSnapshot, NormalizedObservation, SnapshotLedger,
-    SourceSnapshot,
+    SourceSnapshot, sha256_rows,
 )
 
 if TYPE_CHECKING:
@@ -288,6 +289,38 @@ class PlayerSnapshotStore:
             provider=provider, dataset=dataset, cutoffs=(as_of,), include_fixtures=include_fixtures,
         ))
 
+    @staticmethod
+    def _player_rows_before(
+        db: sqlite3.Connection, *, provider: str, dataset: str, cutoff: str,
+        include_fixtures: bool,
+    ) -> sqlite3.Cursor:
+        return db.execute(
+            "SELECT version, available_at, payload FROM player_snapshots "
+            "WHERE provider=? AND dataset=? AND fixture=? AND available_at<? ORDER BY version",
+            (provider, dataset, int(include_fixtures), cutoff),
+        )
+
+    def player_stream_sha256(
+        self, *, provider: str, dataset: str, as_of: datetime, include_fixtures: bool = False,
+    ) -> str:
+        """Fingerprint the archived versions visible to a point-in-time stream read."""
+        if type(include_fixtures) is not bool:
+            raise ValueError("fixture mode must be boolean")
+        entries: list[dict] = [{
+            "format": "betlounge-player-stream-v1", "provider": provider, "dataset": dataset,
+            "fixtures": include_fixtures,
+        }]
+        with self._db() as db:
+            for version, available_at, payload in self._player_rows_before(
+                db, provider=provider, dataset=dataset, cutoff=_stamp(as_of),
+                include_fixtures=include_fixtures,
+            ):
+                entries.append({
+                    "version": version, "available_at": available_at,
+                    "payload_sha256": sha256(payload.encode("utf-8")).hexdigest(),
+                })
+        return sha256_rows(entries)
+
     def point_in_time_many(
         self, *, provider: str, dataset: str, cutoffs: Iterable[datetime],
         include_fixtures: bool = False,
@@ -301,13 +334,11 @@ class PlayerSnapshotStore:
             raise ValueError("cutoffs must be in ascending order")
         ledger = SnapshotLedger()
         with self._db() as db:
-            rows = db.execute(
-                "SELECT payload FROM player_snapshots "
-                "WHERE provider=? AND dataset=? AND fixture=? AND available_at<? "
-                "ORDER BY version",
-                (provider, dataset, int(include_fixtures), stamps[-1]),
+            rows = self._player_rows_before(
+                db, provider=provider, dataset=dataset, cutoff=stamps[-1],
+                include_fixtures=include_fixtures,
             )
-            for (payload,) in rows:
+            for _, _, payload in rows:
                 entry = _decode(payload)
                 ledger.append(entry.manifest, entry.observations)
         yield from ledger.point_in_time_many(
