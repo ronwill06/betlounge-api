@@ -46,7 +46,9 @@ For opportunity-only markets, no second denominator is expected.
 
 Train and test labels can still reflect incomplete reporting or selection
 bias. A later correction may change holdout labels but cannot change the
-earlier training label view. The underlying ledger assumes append-only
+earlier training label view. The standalone boosted interval and calibrated
+threshold comparisons read training, calibration, and holdout inputs from
+one committed archive snapshot per run. The underlying ledger assumes append-only
 stream versions and does not yet support tombstones for retracted rows.
 Features are summarized and versioned, not a per-feature provenance manifest.
 Dataset construction reads training and holdout features and labels from
