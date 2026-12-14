@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app import (
-    player_prop_intervals, player_prop_threshold_walk_forward,
+    player_prop_dataset, player_prop_intervals, player_prop_threshold_walk_forward,
     player_prop_thresholds, player_prop_xgboost,
 )
 from app.historical_ingestion import (
@@ -157,6 +157,39 @@ def test_dataset_batches_pregame_reads_at_eligible_original_cutoffs(store, monke
     assert middle.features.outcome_mean == pytest.approx(70 / 3)
     assert middle.outcome.value == 90
     assert last.features.outcome_mean == 32.5
+
+
+def test_dataset_indexes_pregame_features_by_player_at_each_cutoff(store, monkeypatch):
+    for version, (game, player, points, available) in enumerate([
+        (0, "1", 10, 1), (0, "2", 50, 1), (0, "3", 80, 1),
+        (0, "1", 40, 5), (5, "1", 20, 6), (5, "2", 55, 6), (7, "1", 30, 8),
+    ], start=1):
+        append_nba(store, game, day(game), points, version=version,
+                   available=day(available), player=player)
+    first = decision(5, day(5))
+    second = replace(first, player_id="nba:nba_stats:player:2")
+    later = decision(7, day(7))
+    feature_inputs = {}
+    build = player_prop_dataset.build_player_features
+
+    def record_history(history, **options):
+        history = tuple(history)
+        key = (options["player_id"], options["as_of"])
+        assert all(row.player_id == options["player_id"] for row in history)
+        feature_inputs[key] = [row.value for row in history if row.market == "points"]
+        return build(history, **options)
+
+    monkeypatch.setattr(player_prop_dataset, "build_player_features", record_history)
+    result = split(store, [later, second, first]).test
+    assert feature_inputs == {
+        (first.player_id, first.as_of): [10],
+        (second.player_id, second.as_of): [50],
+        (later.player_id, later.as_of): [40, 20],
+    }
+    assert tuple(row.decision for row in result.rows) == (first, second, later)
+    assert [row.features.outcome_mean for row in result.rows] == [10, 50, 30]
+    assert [row.features.paired_games for row in result.rows] == [1, 1, 2]
+    assert [row.outcome.value for row in result.rows] == [20, 55, 30]
 
 
 def test_dataset_splits_repeated_local_hour_by_instant(store):
