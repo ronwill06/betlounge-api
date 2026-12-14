@@ -139,6 +139,15 @@ class SourceSnapshot:
     content_sha256: str
     is_fixture: bool = False
 
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> SourceSnapshot:
+        """Parse a JSON-compatible snapshot manifest with explicit timestamps."""
+        fields = dict(data)
+        for key in ("observed_at", "available_at"):
+            fields[key] = _timestamp(fields.get(key), key).astimezone(timezone.utc)
+        fields["availability_basis"] = AvailabilityBasis(fields["availability_basis"])
+        return cls(**fields)
+
     def __post_init__(self) -> None:
         for field in ("provider", "dataset", "source_uri", "terms_uri"):
             _nonempty(getattr(self, field), field)
@@ -517,6 +526,8 @@ class MlbGameTotalsAdapter:
             game_id = _identifier(row["game_id"], "game_id")
             player_id = _identifier(row["player_id"], "player_id")
             start = _timestamp(row.get("game_start"), "game_start")
+            if snapshot.available_at <= start:
+                raise ValueError("final MLB totals must be available strictly after game_start")
             if starts.setdefault(game_id, start) != start:
                 raise ValueError("conflicting game_start values in MLB totals")
             record_id = _source_id(snapshot.provider, snapshot.dataset, game_id, player_id)
