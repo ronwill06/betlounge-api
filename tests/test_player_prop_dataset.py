@@ -129,6 +129,31 @@ def test_chronological_dataset_uses_one_archive_view_during_a_correction(
     assert later.test.rows[0].features == original.test.rows[0].features
 
 
+def test_dataset_batches_pregame_reads_at_eligible_original_cutoffs(store, monkeypatch):
+    for version, (game, points, available) in enumerate(
+        [(0, 10, 0.2), (1, 20, 1.2), (4, 40, 4.2), (6, 60, 6.2), (6, 90, 8), (8, 80, 8.2)], 1
+    ):
+        append_nba(store, game, day(game), points, version=version, available=day(available))
+
+    batches = []
+    read = PlayerSnapshotStore.point_in_time_many
+
+    def record_batches(reader, *, cutoffs, **options):
+        cutoffs = tuple(cutoffs)
+        batches.append(cutoffs)
+        return read(reader, cutoffs=cutoffs, **options)
+
+    monkeypatch.setattr(PlayerSnapshotStore, "point_in_time_many", record_batches)
+    datasets = split(store, [decision(game, day(game)) for game in (8, 1, 6, 5, 4)])
+    assert batches == [(day(3),), (day(1),), (day(9),), (day(4), day(6), day(8))]
+    assert datasets.test.missing_outcomes == 1
+    first, middle, last = datasets.test.rows
+    assert first.features.outcome_mean == 15
+    assert middle.features.outcome_mean == pytest.approx(70 / 3)
+    assert middle.outcome.value == 90
+    assert last.features.outcome_mean == 32.5
+
+
 def test_outcome_audit_freezes_labels_and_quarantines_schedule_conflicts(store):
     append_nba(store, 1, day(1), 20, version=1, available=day(1.2))
     append_nba(store, 3, day(3), 30, version=2, available=day(3.2))

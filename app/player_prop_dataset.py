@@ -1,4 +1,5 @@
 """Chronological player training rows from the private snapshot ledger."""
+from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -237,53 +238,37 @@ def audit_player_outcome_coverage(
 def _build(store, decisions, *, labels_as_of, include_fixtures, lookback, recent):
     if not decisions:
         return PlayerDataset((), 0, 0, 0, 0, 0, labels_as_of)
+    # Read this partition's label revisions at its own cutoff, then build
+    # features only for decisions with compatible outcomes.
+    coverage = audit_player_outcome_coverage(
+        store, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+    )
+    by_cutoff: dict[datetime, list[PlayerOutcomeMatch]] = defaultdict(list)
+    for match in coverage.matched:
+        by_cutoff[match.decision.as_of.astimezone(timezone.utc)].append(match)
+
     first = decisions[0]
-
-    def view(cutoff):
-        return store.point_in_time(
-            provider=first.provider, dataset=first.dataset, as_of=cutoff,
-            include_fixtures=include_fixtures,
-        )
-
-    # Freeze outcome revisions at this partition's own label cutoff. Never
-    # build training rows using the later holdout label view.
-    label_rows = view(labels_as_of)
-    labels = {(r.player_id, r.game_id, r.market): r for r in label_rows
-              if r.sport == first.sport}
+    cutoffs = sorted(by_cutoff)
+    views = store.point_in_time_many(
+        provider=first.provider, dataset=first.dataset, cutoffs=cutoffs,
+        include_fixtures=include_fixtures,
+    )
     rows = []
-    missing = conflicts = missing_opps = zero_opps = 0
-    current_cutoff, history = None, ()
-    for d in sorted(decisions, key=lambda x: (x.as_of, x.game_id, x.player_id)):
-        y = labels.get((*d.key, d.market))
-        if y is None:
-            missing += 1
-            continue
-        denom_market = OPPORTUNITY[d.sport][d.market]
-        opp = labels.get((*d.key, denom_market)) if denom_market else None
-        # Quarantine incompatible schedule revisions and labels already
-        # available at decision time instead of silently backfilling.
-        if any(r.game_start != d.target_start or r.available_at <= d.as_of
-               for r in (y, opp) if r is not None):
-            conflicts += 1
-            continue
-        if opp is not None and opp.value < 0:
-            raise ValueError("negative opportunity label")
-        if current_cutoff != d.as_of:
-            history = view(d.as_of)
-            current_cutoff = d.as_of
-        f = build_player_features(
-            history, sport=d.sport, provider=d.provider, dataset=d.dataset,
-            player_id=d.player_id, target_game_id=d.game_id,
-            target_start=d.target_start, as_of=d.as_of, market=d.market,
-            lookback=lookback, recent=recent, include_fixtures=include_fixtures,
-        )
-        if denom_market and opp is None:
-            missing_opps += 1
-        if opp is not None and opp.value == 0:
-            zero_opps += 1
-        rows.append(PlayerTrainingRow(d, f, y, opp, labels_as_of))
-    return PlayerDataset(tuple(rows), len(decisions), missing, conflicts,
-                         missing_opps, zero_opps, labels_as_of)
+    for cutoff, history in zip(cutoffs, views, strict=True):
+        for match in by_cutoff[cutoff]:
+            d = match.decision
+            features = build_player_features(
+                history, sport=d.sport, provider=d.provider, dataset=d.dataset,
+                player_id=d.player_id, target_game_id=d.game_id,
+                target_start=d.target_start, as_of=d.as_of, market=d.market,
+                lookback=lookback, recent=recent, include_fixtures=include_fixtures,
+            )
+            rows.append(PlayerTrainingRow(d, features, match.outcome, match.opportunity, labels_as_of))
+    return PlayerDataset(
+        tuple(rows), coverage.decision_count, len(coverage.missing_outcome_keys),
+        len(coverage.identity_conflict_keys), len(coverage.missing_opportunity_keys),
+        len(coverage.zero_opportunity_keys), labels_as_of,
+    )
 
 
 def build_chronological_datasets(
