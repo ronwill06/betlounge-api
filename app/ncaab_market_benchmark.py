@@ -234,6 +234,13 @@ class MoneylineOutcomeCoverage:
 
 
 @dataclass(frozen=True)
+class MoneylineScheduleOutcomeCoverage:
+    eligible_schedules: int
+    usable_outcomes: int
+    missing_or_incompatible_outcomes: int
+
+
+@dataclass(frozen=True)
 class MoneylineAuditReliability:
     market: tuple[CalibrationBin, ...]
     elo: tuple[CalibrationBin, ...]
@@ -275,6 +282,7 @@ class PregameMoneylineCoverage:
     uncertainty: MoneylineAuditUncertainty | None = None
     by_month: tuple[MoneylineMonthCoverage, ...] = ()
     schedule_gaps: MoneylineScheduleGaps = MoneylineScheduleGaps()
+    schedule_outcomes: MoneylineScheduleOutcomeCoverage | None = None
 
     @property
     def eligible_schedule_count(self) -> int:
@@ -345,6 +353,7 @@ def audit_pregame_moneyline_coverage(
     include_fixtures: bool = False, labels_as_of: datetime | None = None,
     score_market: bool = False, compare_elo: bool = False,
     with_reliability: bool = False, with_uncertainty: bool = False, by_month: bool = False,
+    with_schedule_outcomes: bool = False,
 ) -> PregameMoneylineCoverage:
     """Audit pregame quotes and optionally score them against compatible frozen outcomes."""
     if not isinstance(source, str) or not source.strip() or max_quote_age <= timedelta(0):
@@ -353,6 +362,8 @@ def audit_pregame_moneyline_coverage(
         raise ValueError("fixture mode must be boolean")
     if score_market and labels_as_of is None:
         raise ValueError("market scoring requires an outcome cutoff")
+    if with_schedule_outcomes and labels_as_of is None:
+        raise ValueError("schedule outcome coverage requires an outcome cutoff")
     if compare_elo and not score_market:
         raise ValueError("Elo comparison requires market scoring")
     if with_reliability and not compare_elo:
@@ -384,6 +395,7 @@ def audit_pregame_moneyline_coverage(
 
     unavailable, missing, matched = [], [], []
     schedule_gaps: Counter[str] = Counter()
+    eligible_games: dict[str, Game] = {}
     matched_games: dict[str, Game] = {}
     no_visible_quote = stale_quote = 0
     for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
@@ -404,6 +416,8 @@ def audit_pregame_moneyline_coverage(
             schedule_gaps["decision_after_tipoff"] += 1
             unavailable.append(game_id)
             continue
+        if with_schedule_outcomes:
+            eligible_games[game_id] = history.games[0]
         candidates = by_game[game_id]
         quote = latest_visible_quote(
             candidates, as_of=decision.as_of, max_quote_age=max_quote_age,
@@ -421,20 +435,27 @@ def audit_pregame_moneyline_coverage(
             matched_games[game_id] = history.games[0]
 
     outcomes = None
+    schedule_outcomes = None
     market_score = None
     elo_score = None
     reliability = None
     uncertainty = None
     ready = None
     if labels_as_of is not None:
+        outcome_games = eligible_games if with_schedule_outcomes else matched_games
         result_history = materialize(
-            (row for game_id in matched_games for row in schedules[game_id]),
+            (row for game_id in outcome_games for row in schedules[game_id]),
             as_of=labels_as_of, include_fixtures=include_fixtures,
         )
         results = visible_results(
             result_history.finals, as_of=labels_as_of, include_fixtures=include_fixtures,
         )
-        ready = [result for result in results if result.game == matched_games[result.game.game_id]]
+        compatible = [result for result in results if result.game == outcome_games[result.game.game_id]]
+        if with_schedule_outcomes:
+            schedule_outcomes = MoneylineScheduleOutcomeCoverage(
+                len(outcome_games), len(compatible), len(outcome_games) - len(compatible),
+            )
+        ready = [result for result in compatible if result.game.game_id in matched_games]
         outcomes = MoneylineOutcomeCoverage(labels_as_of, len(ready), len(matched) - len(ready))
         if score_market and ready:
             matches_by_game = {match.decision.game_id: match for match in matched}
@@ -465,5 +486,5 @@ def audit_pregame_moneyline_coverage(
     return PregameMoneylineCoverage(
         len(decisions), tuple(unavailable), tuple(missing), tuple(matched),
         MoneylineQuoteGaps(no_visible_quote, stale_quote), outcomes, market_score, elo_score,
-        reliability, uncertainty, monthly, MoneylineScheduleGaps(**schedule_gaps),
+        reliability, uncertainty, monthly, MoneylineScheduleGaps(**schedule_gaps), schedule_outcomes,
     )

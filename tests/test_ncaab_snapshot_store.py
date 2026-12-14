@@ -696,6 +696,20 @@ def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, ca
         "count": 1, "brier": (1.0 - 0.45) ** 2, "log_loss": -log(0.45), "accuracy": 0.0,
     })
 
+    assert main([*args, "--labels-as-of", label_cutoff.isoformat(),
+                 "--score-market", "--schedule-outcomes"]) == 0
+    expanded = json.loads(capsys.readouterr().out)
+    assert expanded.pop("schedule_outcomes") == {
+        "eligible_schedules": 4, "usable_outcomes": 2, "missing_or_incompatible_outcomes": 2,
+    }
+    assert expanded == report
+
+    assert main([*args, "--labels-as-of", label_cutoff.isoformat(),
+                 "--schedule-outcomes", "--source", "unquoted-book"]) == 0
+    no_quotes = json.loads(capsys.readouterr().out)
+    assert no_quotes["matched_quotes"] == no_quotes["outcomes"]["market_ready"] == 0
+    assert no_quotes["schedule_outcomes"]["usable_outcomes"] == 2
+
     later = label_cutoff + timedelta(seconds=1)
     assert main([*args, "--labels-as-of", later.isoformat(), "--score-market"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -713,6 +727,11 @@ def test_moneyline_audit_counts_outcomes_at_a_separate_label_cutoff(tmp_path, ca
         main([*args, "--labels-as-of", TIP.isoformat()])
     assert failure.value.code == 1
     assert capsys.readouterr().out == ""
+
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--schedule-outcomes"])
+    assert failure.value.code == 2
+    assert "--schedule-outcomes requires --labels-as-of" in capsys.readouterr().err
 
 
 def test_moneyline_audit_reports_monthly_coverage_for_selected_decisions(tmp_path, capsys):

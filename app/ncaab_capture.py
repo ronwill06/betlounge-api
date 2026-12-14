@@ -292,6 +292,7 @@ def audit_moneylines(
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None, fingerprint_archive: bool = False,
     expected_archive_sha256: str | None = None, by_month: bool = False,
+    schedule_outcomes: bool = False,
 ) -> dict:
     """Report coverage on explicit historical decisions in an optional holdout window."""
     if (decision_start is None) != (decision_end is None):
@@ -326,6 +327,7 @@ def audit_moneylines(
         source=source, max_quote_age=max_quote_age, include_fixtures=include_fixtures,
         labels_as_of=labels_as_of, score_market=score_market, compare_elo=compare_elo,
         with_reliability=paired_reliability, with_uncertainty=paired_uncertainty, by_month=by_month,
+        with_schedule_outcomes=schedule_outcomes,
     )
     result = {
         "latest_decision_at": cutoff.isoformat() if cutoff is not None else None,
@@ -352,6 +354,8 @@ def audit_moneylines(
         result["outcomes"] = {
             **asdict(coverage.outcomes), "labels_as_of": coverage.outcomes.labels_as_of.isoformat(),
         }
+    if coverage.schedule_outcomes is not None:
+        result["schedule_outcomes"] = asdict(coverage.schedule_outcomes)
     if score_market:
         result["market_score"] = asdict(coverage.market_score) if coverage.market_score is not None else None
     if compare_elo:
@@ -412,6 +416,7 @@ def main(argv=None) -> int:
     audit.add_argument("--schedule-gaps", action="store_true", help="Count why schedules were unavailable")
     audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--labels-as-of", type=instant, help="Count compatible finals before this cutoff")
+    audit.add_argument("--schedule-outcomes", action="store_true", help="Count outcomes for all eligible schedules")
     audit.add_argument("--score-market", action="store_true", help="Score matched quotes with --labels-as-of")
     audit.add_argument("--compare-elo", action="store_true", help="Compare Elo on the --score-market cohort")
     audit.add_argument("--paired-reliability", action="store_true", help="Report reliability with --compare-elo")
@@ -491,6 +496,8 @@ def main(argv=None) -> int:
                 audit.error("--compare-elo requires --score-market")
             if args.score_market and args.labels_as_of is None:
                 audit.error("--score-market requires --labels-as-of")
+            if args.schedule_outcomes and args.labels_as_of is None:
+                audit.error("--schedule-outcomes requires --labels-as-of")
             print(json.dumps(audit_moneylines(
                 args.decisions, SnapshotStore(args.db, read_only=True), source=args.source,
                 max_quote_age=timedelta(minutes=args.max_quote_age_minutes),
@@ -506,6 +513,7 @@ def main(argv=None) -> int:
                 expected_decisions_sha256=args.expected_decisions_sha256,
                 fingerprint_archive=args.fingerprint_archive, expected_archive_sha256=args.expected_archive_sha256,
                 by_month=args.by_month,
+                schedule_outcomes=args.schedule_outcomes,
             )))
         elif args.command == "replay":
             cutoff = args.as_of or datetime.now(timezone.utc)
