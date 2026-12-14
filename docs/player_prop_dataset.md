@@ -156,6 +156,9 @@ decisions from `[prior_start, test_cutoff)` and only labels visible before
 as test decisions. The function raises an error when too few prior
 decisions can be scored.
 
+Empirical shrinkage prior windows and boosted interval calibration compare
+cutoffs as UTC instants, including during the repeated local hour.
+
 For each class, the benchmark blends the player's empirical probability
 weighted by their historical sample size with the class frequency in the
 prior period weighted as five games. The prior is specific to the source

@@ -5,7 +5,7 @@ from datetime import datetime
 from statistics import mean
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, build_chronological_datasets
+from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets
 from .player_prop_features import FEATURE_VERSION
 from .player_prop_intervals import PlayerInterval, residual_radius
 from .player_snapshot_store import PlayerSnapshotStore
@@ -111,12 +111,13 @@ def compare_boosted_player_intervals(
         raise ValueError("minimum boosted training count must be at least two")
     decisions = tuple(decisions)
     options = dict(include_fixtures=include_fixtures, lookback=lookback, recent=recent)
+    boundary = _utc(test_cutoff)
     with store.read_snapshot() as reader:
         final = build_chronological_datasets(
             reader, decisions, train_cutoff=test_cutoff, labels_as_of=labels_as_of, **options,
         ).test
         earlier = build_chronological_datasets(
-            reader, (d for d in decisions if d.as_of < test_cutoff),
+            reader, (d for d in decisions if _utc(d.as_of) < boundary),
             train_cutoff=train_cutoff, labels_as_of=test_cutoff, **options,
         )
     train = tuple(r for r in earlier.train.rows if r.features.outcome_mean is not None)

@@ -614,6 +614,27 @@ def test_probability_shrinkage_uses_only_visible_prior_labels(store):
     assert revised.shrunk.predictions == (replace(shrunk, actual=10, outcome="under"),)
 
 
+def test_probability_shrinkage_selects_the_prior_by_instant(store):
+    pacific = ZoneInfo("America/Los_Angeles")
+    start = datetime(2026, 11, 1, 1, 30, tzinfo=pacific, fold=0)
+    cutoff = start.replace(fold=1)
+    tips = (day(0), start.replace(minute=20), cutoff.replace(minute=15), cutoff)
+    for game, (tip, points) in enumerate(zip(tips, (10, 10, 30, 40), strict=True)):
+        append_nba(
+            store, game, tip, points, version=game + 1,
+            available=tip.astimezone(timezone.utc) + timedelta(minutes=5),
+        )
+    decisions = [decision(game, tip) for game, tip in enumerate(tips)]
+    report = compare_empirical_shrinkage(
+        store, decisions, line=20, prior_start=start, test_cutoff=cutoff, labels_as_of=day(1),
+        include_fixtures=True, min_samples=1, min_prior=1,
+    )
+    assert report.prior_count == 1
+    assert report.prior_probabilities == (1, 0, 0)
+    prediction, = report.shrunk.predictions
+    assert prediction.decision == decisions[-1]
+
+
 def test_probability_shrinkage_requires_a_usable_prior(store):
     with pytest.raises(ValueError, match="insufficient eligible prior outcomes"):
         compare_empirical_shrinkage(
@@ -1109,6 +1130,13 @@ def test_walk_forward_threshold_calibration_uses_repeated_hour_instants(store):
     assert fold.comparison.calibration_count == 5
     prediction, = report.adjusted.predictions
     assert prediction.decision == decisions[-2]
+
+    intervals = compare_boosted_player_intervals(
+        store, decisions, train_cutoff=window.train_cutoff, test_cutoff=boundary,
+        labels_as_of=day(1), nominal_coverage=0.5, include_fixtures=True, min_train=3,
+    )
+    assert intervals.calibration_count == 5
+    assert intervals.holdout_labeled == 2
 
 
 def test_walk_forward_threshold_calibration_rejects_overlap_and_identifies_sparse_window(store):
