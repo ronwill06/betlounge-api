@@ -49,8 +49,10 @@ Dataset construction reads training and holdout features and labels from
 one committed archive view. A correction imported during the build appears
 on a later build if it meets that partition's original cutoff. Callers
 building several datasets can wrap them in one `store.read_snapshot()`
-context to use the same archive view across builds. Use verified complete
-final stats and an explicit pregame decision universe. This is not a
+context to use the same archive view across builds. Each partition batches
+its pregame history reads while applying each original decision cutoff.
+Use verified complete final stats and an explicit pregame decision universe.
+This is not a
 market settlement or injury/DNP model.
 
 Defaults of 20 historical games and five recent games are inherited from
