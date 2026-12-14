@@ -2,13 +2,16 @@
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
 
-from .historical_ingestion import MlbGameTotalsAdapter, SourceSnapshot
+from .historical_ingestion import (
+    MlbGameTotalsAdapter, NbaGameLogAdapter, NormalizedObservation, SourceSnapshot,
+)
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_decision_file import (
     DecisionDigestMismatchError, instant, parse_decisions_with_lines, verify_decision_digest,
@@ -78,16 +81,37 @@ def import_mlb_game_totals(
     *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
 ) -> dict:
     """Validate caller-mapped final box scores and optionally append the snapshot."""
+    return _import_game_totals(
+        db=db, path=path, normalize=MlbGameTotalsAdapter().normalize,
+        fixtures=fixtures, validate_only=validate_only,
+    )
+
+
+def import_nba_game_logs(
+    *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
+) -> dict:
+    """Validate caller-mapped final game logs and optionally append the snapshot."""
+    return _import_game_totals(
+        db=db, path=path, normalize=NbaGameLogAdapter().normalize_final,
+        fixtures=fixtures, validate_only=validate_only,
+    )
+
+
+def _import_game_totals(
+    *, db: Path, path: Path,
+    normalize: Callable[[SourceSnapshot, list[dict]], list[NormalizedObservation]],
+    fixtures: bool, validate_only: bool,
+) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or not isinstance(data.get("manifest"), dict)
             or not isinstance(data.get("rows"), list) or not data["rows"]):
-        raise ValueError("MLB import requires a manifest and a nonempty rows array")
+        raise ValueError("game totals import requires a manifest and a nonempty rows array")
     manifest = SourceSnapshot.from_mapping(data["manifest"])
     if manifest.is_fixture != fixtures:
         raise ValueError("fixture mode must match the snapshot manifest")
-    observations = MlbGameTotalsAdapter().normalize(manifest, data["rows"])
+    observations = normalize(manifest, data["rows"])
     if not observations:
-        raise ValueError("no MLB totals to import")
+        raise ValueError("no player totals to import")
     report = {
         "games": len({row.game_id for row in observations}),
         "observations": len(observations),
@@ -175,9 +199,13 @@ def main(argv=None) -> int:
     nflverse.add_argument("--version", type=int, required=True)
     nflverse.add_argument("--fixtures", action="store_true")
     mlb = subparsers.add_parser("import-mlb-game-totals", help="Import authorized final MLB box scores")
-    mlb.add_argument("--file", type=Path, required=True)
-    mlb.add_argument("--fixtures", action="store_true")
-    mlb.add_argument("--validate-only", action="store_true", help="Check inputs without opening the archive")
+    nba = subparsers.add_parser("import-nba-game-logs", help="Import authorized final NBA game logs")
+    for importer in (mlb, nba):
+        importer.add_argument("--file", type=Path, required=True)
+        importer.add_argument("--fixtures", action="store_true")
+        importer.add_argument(
+            "--validate-only", action="store_true", help="Check inputs without opening the archive",
+        )
     audit = subparsers.add_parser("audit-outcomes", help="Audit outcomes in an existing private archive")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--labels-as-of", type=instant, required=True)
@@ -200,6 +228,10 @@ def main(argv=None) -> int:
             )
         elif args.command == "import-mlb-game-totals":
             result = import_mlb_game_totals(
+                db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
+            )
+        elif args.command == "import-nba-game-logs":
+            result = import_nba_game_logs(
                 db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
             )
         else:

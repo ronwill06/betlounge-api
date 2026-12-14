@@ -336,6 +336,25 @@ class NbaGameLogAdapter:
         "TOV": "turnovers",
     }
 
+    def normalize_final(
+        self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
+    ) -> list[NormalizedObservation]:
+        """Verify the mapped final-game file before normalizing its game logs."""
+        rows = tuple(rows)
+        if sha256_rows(rows) != snapshot.content_sha256:
+            raise ValueError("snapshot content digest does not match supplied rows")
+        starts = {}
+        for row in rows:
+            if not isinstance(row, Mapping) or row.get("is_final") is not True:
+                raise ValueError("NBA game logs require explicit final status")
+            game_id = _identifier(row.get("GAME_ID"), "GAME_ID")
+            start = _timestamp(row.get("GAME_START"), "GAME_START")
+            if snapshot.available_at <= start:
+                raise ValueError("final NBA logs must be available strictly after game start")
+            if starts.setdefault(game_id, start) != start:
+                raise ValueError("conflicting GAME_START values in NBA game logs")
+        return self.normalize(snapshot, rows)
+
     def normalize(
         self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
     ) -> list[NormalizedObservation]:

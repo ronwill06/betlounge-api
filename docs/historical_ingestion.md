@@ -95,6 +95,31 @@ python -m pytest tests/test_historical_ingestion.py
 python -m pytest
 ```
 
+## Offline NBA final game logs
+
+Use a game-log payload you are authorized to retain. Save a private JSON
+file with a `manifest` object using provider `nba_stats` and dataset
+`player_game_logs`, and a `rows` array. Each row needs the stable
+`GAME_ID`, `PLAYER_ID`, timezone-aware `GAME_START`, numeric minutes in
+`MIN`, and an explicit `is_final: true` from independently verified final
+game status. Include the available NBA game-log statistics by their usual
+field names, such as `PTS`, `REB`, and `AST`.
+
+Record the source and timestamp evidence in the manifest. Its
+`content_sha256` must match `sha256_rows(rows)` from
+`app.historical_ingestion`. The import rejects conflicting game starts and
+requires the final snapshot's availability to follow every game start.
+
+```sh
+python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
+  import-nba-game-logs --file ~/.betlounge-private/nba-game-logs.json --validate-only
+```
+
+Omit `--validate-only` to append the validated records. Exact retries are
+idempotent, and zero-minute rows contribute no observations. Add `--fixtures`
+only for an explicitly marked fixture manifest. The CLI works with local
+files and makes no provider requests.
+
 ## MLB final game totals
 
 `MlbGameTotalsAdapter` accepts a caller-mapped box-score snapshot with

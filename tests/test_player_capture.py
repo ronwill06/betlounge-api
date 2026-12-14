@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+from pathlib import Path
 import sqlite3
 
 import pytest
 
-from app.historical_ingestion import MlbGameTotalsAdapter, sha256_rows
+from app.historical_ingestion import MlbGameTotalsAdapter, NbaGameLogAdapter, sha256_rows
 from app.nflverse_release import RELEASE_API
 from app.player_capture import main
 from app.player_prop_capture import main as props_main
@@ -121,7 +122,7 @@ def mlb_capture():
     }
 
 
-def write_mlb_capture(path, capture):
+def write_game_totals_capture(path, capture):
     capture["manifest"]["content_sha256"] = sha256_rows(capture["rows"])
     path.write_text(json.dumps(capture))
 
@@ -130,7 +131,7 @@ def test_mlb_game_totals_cli_validates_and_appends_frozen_revisions(tmp_path, ca
     archive = tmp_path / "private" / "players.sqlite3"
     path = tmp_path / "capture.json"
     capture = mlb_capture()
-    write_mlb_capture(path, capture)
+    write_game_totals_capture(path, capture)
     args = ["--db", str(archive), "import-mlb-game-totals", "--file", str(path), "--fixtures"]
     assert main([*args, "--validate-only"]) == 0
     report = {
@@ -146,14 +147,14 @@ def test_mlb_game_totals_cli_validates_and_appends_frozen_revisions(tmp_path, ca
     assert json.loads(capsys.readouterr().out) == {"inserted": False, **report}
 
     capture["rows"][0]["hits"] = 1
-    write_mlb_capture(path, capture)
+    write_game_totals_capture(path, capture)
     with pytest.raises(SystemExit) as failure:
         main(args)
     assert failure.value.code == 1
     assert "Player-data import failed" in capsys.readouterr().err
 
     capture["manifest"].update(version=2, available_at=OBSERVED.isoformat())
-    write_mlb_capture(path, capture)
+    write_game_totals_capture(path, capture)
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["inserted"] is True
 
@@ -178,7 +179,7 @@ def test_invalid_mlb_game_totals_leave_no_archive(tmp_path, capsys, problem):
     if problem == "empty":
         capture["rows"][0]["played"] = False
     path = tmp_path / "capture.json"
-    write_mlb_capture(path, capture)
+    write_game_totals_capture(path, capture)
     if problem == "digest":
         capture["rows"][0]["hits"] = 1
         path.write_text(json.dumps(capture))
@@ -187,6 +188,73 @@ def test_invalid_mlb_game_totals_leave_no_archive(tmp_path, capsys, problem):
     if problem != "fixture_mode":
         args.append("--fixtures")
     for options in (["--validate-only"], []):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *options])
+        assert failure.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == "Player-data import failed. Check the private files and input schema.\n"
+    assert not archive.parent.exists()
+
+
+def nba_capture():
+    path = Path(__file__).parent / "fixtures" / "historical_ingestion" / "nba_game_logs.json"
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "manifest": {**fixture["snapshot"], "is_fixture": True},
+        "rows": [{**row, "is_final": True} for row in fixture["rows"]],
+    }
+
+
+def test_nba_game_log_cli_archives_final_results_only_after_availability(tmp_path, capsys):
+    capture = nba_capture()
+    path = tmp_path / "capture.json"
+    write_game_totals_capture(path, capture)
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(archive), "import-nba-game-logs", "--file", str(path), "--fixtures"]
+    available_at = datetime.fromisoformat(capture["manifest"]["available_at"])
+    report = {
+        "games": 1, "observations": 8, "available_at": available_at.isoformat(),
+        "content_sha256": capture["manifest"]["content_sha256"],
+    }
+    assert main([*args, "--validate-only"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"validated": True, **report}
+    assert not archive.parent.exists()
+    for inserted in (True, False):
+        assert main(args) == 0
+        assert json.loads(capsys.readouterr().out) == {"inserted": inserted, **report}
+
+    store = PlayerSnapshotStore(archive, read_only=True)
+    stream = {"provider": NbaGameLogAdapter.PROVIDER, "dataset": NbaGameLogAdapter.DATASET}
+    assert store.point_in_time(**stream, as_of=available_at, include_fixtures=True) == []
+    later = available_at + timedelta(microseconds=1)
+    rows = store.point_in_time(**stream, as_of=later, include_fixtures=True)
+    assert {row.player_id for row in rows} == {"nba:nba_stats:player:fixture-nba-player-1"}
+    assert {row.market: row.value for row in rows if row.market in {"points", "minutes", "blocks"}} == {
+        "points": 27, "minutes": 35, "blocks": 0,
+    }
+    assert store.point_in_time(**stream, as_of=later) == []
+
+
+@pytest.mark.parametrize("problem", ["digest", "no_final_status", "nonfinal", "availability", "schedule"])
+def test_nba_game_log_import_rejects_unverified_input_before_opening_archive(tmp_path, capsys, problem):
+    capture = nba_capture()
+    if problem == "no_final_status":
+        del capture["rows"][0]["is_final"]
+    if problem == "nonfinal":
+        capture["rows"][1]["is_final"] = False
+    if problem == "availability":
+        capture["manifest"]["available_at"] = capture["rows"][0]["GAME_START"]
+    if problem == "schedule":
+        capture["rows"][2]["GAME_START"] = "2025-01-02T01:30:00Z"
+    path = tmp_path / "capture.json"
+    write_game_totals_capture(path, capture)
+    if problem == "digest":
+        capture["rows"][0]["PTS"] += 1
+        path.write_text(json.dumps(capture))
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(archive), "import-nba-game-logs", "--file", str(path), "--fixtures"]
+    for options in ([], ["--validate-only"]):
         with pytest.raises(SystemExit) as failure:
             main([*args, *options])
         assert failure.value.code == 1
