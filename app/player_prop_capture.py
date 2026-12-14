@@ -41,14 +41,6 @@ class AuditArchiveError(ValueError):
     """The requested player archive cannot be opened for audit."""
 
 
-def _manifest(data: dict) -> SourceSnapshot:
-    fields = dict(data)
-    for key in ("observed_at", "available_at"):
-        fields[key] = instant(fields.get(key))
-    fields["availability_basis"] = AvailabilityBasis(fields["availability_basis"])
-    return SourceSnapshot(**fields)
-
-
 def import_capture(*, db: Path, path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or not isinstance(data.get("manifest"), dict)
@@ -58,7 +50,7 @@ def import_capture(*, db: Path, path: Path) -> dict:
             or not data["decisions"]
             or not isinstance(data.get("settlement_rules_uri"), str)):
         raise ValueError("capture requires manifest, rows, decisions and settlement rules")
-    manifest = _manifest(data["manifest"])
+    manifest = SourceSnapshot.from_mapping(data["manifest"])
     decisions = tuple(parse_decision(row) for row in data["decisions"])
     return _store_capture(db, manifest, data["rows"], decisions, data["settlement_rules_uri"])
 
@@ -80,7 +72,7 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
         decisions=decisions, available_at=instant(provenance.get("available_at")),
         market_key=_nonempty(data.get("market_key", "player_points"), "market key"),
     )
-    manifest = _manifest({
+    manifest = SourceSnapshot.from_mapping({
         **provenance, "provider": f"the-odds-api:{bookmaker}",
         "dataset": DATASET, "content_sha256": sha256_rows(rows),
     })
@@ -132,7 +124,7 @@ def import_endzone_capture(
         available_at=instant(provenance.get("available_at")),
         market_key=_nonempty(data.get("market_key", ENDZONE_DEFAULT_MARKET), "market key"),
     )
-    manifest = _manifest({
+    manifest = SourceSnapshot.from_mapping({
         **provenance, "provider": f"endzone-api:{bookmaker}",
         "dataset": DATASET, "content_sha256": sha256_rows(rows),
     })

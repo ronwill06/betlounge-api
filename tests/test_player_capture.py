@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from app.historical_ingestion import MlbGameTotalsAdapter, sha256_rows
 from app.nflverse_release import RELEASE_API
 from app.player_capture import main
 from app.player_prop_capture import main as props_main
@@ -102,6 +103,97 @@ def test_cli_rejects_duplicate_schedule_game_and_invalid_digest(tmp_path, capsys
     with pytest.raises(SystemExit):
         main(arguments)
     assert "failed" in capsys.readouterr().err
+
+
+def mlb_capture():
+    return {
+        "manifest": {
+            "provider": "fixture_box_scores", "dataset": MlbGameTotalsAdapter.DATASET,
+            "version": 1, "source_uri": "fixture://mlb/box-scores",
+            "terms_uri": "fixture://terms",
+            "observed_at": OBSERVED.isoformat(), "available_at": AVAILABLE.isoformat(),
+            "availability_basis": "fixture_declared", "is_fixture": True,
+        },
+        "rows": [{
+            "game_id": "doubleheader-2", "player_id": "batter", "game_start": START.isoformat(),
+            "is_final": True, "played": True, "plate_appearances": 4, "hits": 0,
+        }],
+    }
+
+
+def write_mlb_capture(path, capture):
+    capture["manifest"]["content_sha256"] = sha256_rows(capture["rows"])
+    path.write_text(json.dumps(capture))
+
+
+def test_mlb_game_totals_cli_validates_and_appends_frozen_revisions(tmp_path, capsys):
+    archive = tmp_path / "private" / "players.sqlite3"
+    path = tmp_path / "capture.json"
+    capture = mlb_capture()
+    write_mlb_capture(path, capture)
+    args = ["--db", str(archive), "import-mlb-game-totals", "--file", str(path), "--fixtures"]
+    assert main([*args, "--validate-only"]) == 0
+    report = {
+        "games": 1, "observations": 2, "available_at": AVAILABLE.isoformat(),
+        "content_sha256": capture["manifest"]["content_sha256"],
+    }
+    assert json.loads(capsys.readouterr().out) == {"validated": True, **report}
+    assert not archive.parent.exists()
+
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"inserted": True, **report}
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"inserted": False, **report}
+
+    capture["rows"][0]["hits"] = 1
+    write_mlb_capture(path, capture)
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert "Player-data import failed" in capsys.readouterr().err
+
+    capture["manifest"].update(version=2, available_at=OBSERVED.isoformat())
+    write_mlb_capture(path, capture)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] is True
+
+    store = PlayerSnapshotStore(archive, read_only=True)
+    stream = {"provider": "fixture_box_scores", "dataset": MlbGameTotalsAdapter.DATASET}
+    assert store.point_in_time(**stream, as_of=AVAILABLE, include_fixtures=True) == []
+    original = store.point_in_time(**stream, as_of=OBSERVED, include_fixtures=True)
+    assert {row.market: row.value for row in original} == {"plate_appearances": 4, "hits": 0}
+    later = OBSERVED + timedelta(microseconds=1)
+    revised = store.point_in_time(**stream, as_of=later, include_fixtures=True)
+    assert {row.market: row.value for row in revised} == {"plate_appearances": 4, "hits": 1}
+    assert store.point_in_time(**stream, as_of=later) == []
+
+
+@pytest.mark.parametrize("problem", ["digest", "availability", "nonfinal", "empty", "fixture_mode"])
+def test_invalid_mlb_game_totals_leave_no_archive(tmp_path, capsys, problem):
+    capture = mlb_capture()
+    if problem == "availability":
+        capture["manifest"]["available_at"] = START.isoformat()
+    if problem == "nonfinal":
+        capture["rows"][0]["is_final"] = False
+    if problem == "empty":
+        capture["rows"][0]["played"] = False
+    path = tmp_path / "capture.json"
+    write_mlb_capture(path, capture)
+    if problem == "digest":
+        capture["rows"][0]["hits"] = 1
+        path.write_text(json.dumps(capture))
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(archive), "import-mlb-game-totals", "--file", str(path)]
+    if problem != "fixture_mode":
+        args.append("--fixtures")
+    for options in (["--validate-only"], []):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *options])
+        assert failure.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == "Player-data import failed. Check the private files and input schema.\n"
+    assert not archive.parent.exists()
 
 
 def outcome_decisions(tmp_path):

@@ -117,6 +117,26 @@ Use a verified final box score for official attribution, especially when
 the batter or pitcher changes mid-appearance. The adapter makes no source
 requests and derives no denominators from Statcast pitch rows.
 
+Save authorized, mapped box scores privately as a JSON object with a
+`manifest` object containing the fields above and a `rows` array of player
+game totals. Set `content_sha256` to `sha256_rows(rows)` from
+`app.historical_ingestion`. Use the earliest evidenced availability for the
+whole snapshot, after the start of every game with player totals. If the
+provider does not supply a trustworthy publication time, use the actual
+first observation time for both `available_at` and `observed_at`.
+
+```sh
+python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
+  import-mlb-game-totals --file ~/.betlounge-private/mlb-game-totals.json --validate-only
+```
+
+Validation checks the manifest, row digest and totals without opening the
+archive. Run the same command without `--validate-only` to append the
+snapshot. An exact retry reports `inserted: false`. The store checks version
+and availability ordering at import. The command reports the number of games
+with stored observations, the observation count, availability and the digest.
+Add `--fixtures` only for a manifest explicitly marked as a fixture.
+
 ## Timestamped nflverse weekly release assets
 
 Use `app.nflverse_release.normalize_nflverse_weekly_release` with the original

@@ -1,4 +1,4 @@
-"""Import verified player-stat release files into the private research ledger."""
+"""Import player-stat snapshots and audit outcome coverage in the private ledger."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .historical_ingestion import MlbGameTotalsAdapter, SourceSnapshot
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_decision_file import (
     DecisionDigestMismatchError, instant, parse_decisions_with_lines, verify_decision_digest,
@@ -71,6 +72,31 @@ def import_nflverse(
         "asset_sha256": batch.asset_sha256,
         "schedule_sha256": schedule_sha256,
     }
+
+
+def import_mlb_game_totals(
+    *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
+) -> dict:
+    """Validate caller-mapped final box scores and optionally append the snapshot."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or not isinstance(data.get("manifest"), dict)
+            or not isinstance(data.get("rows"), list) or not data["rows"]):
+        raise ValueError("MLB import requires a manifest and a nonempty rows array")
+    manifest = SourceSnapshot.from_mapping(data["manifest"])
+    if manifest.is_fixture != fixtures:
+        raise ValueError("fixture mode must match the snapshot manifest")
+    observations = MlbGameTotalsAdapter().normalize(manifest, data["rows"])
+    if not observations:
+        raise ValueError("no MLB totals to import")
+    report = {
+        "games": len({row.game_id for row in observations}),
+        "observations": len(observations),
+        "available_at": manifest.available_at.isoformat(),
+        "content_sha256": manifest.content_sha256,
+    }
+    if validate_only:
+        return {"validated": True, **report}
+    return {"inserted": PlayerSnapshotStore(db).append(manifest, observations), **report}
 
 
 def audit_outcomes(
@@ -148,6 +174,10 @@ def main(argv=None) -> int:
     nflverse.add_argument("--observed-at", type=instant, required=True)
     nflverse.add_argument("--version", type=int, required=True)
     nflverse.add_argument("--fixtures", action="store_true")
+    mlb = subparsers.add_parser("import-mlb-game-totals", help="Import authorized final MLB box scores")
+    mlb.add_argument("--file", type=Path, required=True)
+    mlb.add_argument("--fixtures", action="store_true")
+    mlb.add_argument("--validate-only", action="store_true", help="Check inputs without opening the archive")
     audit = subparsers.add_parser("audit-outcomes", help="Audit outcomes in an existing private archive")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--labels-as-of", type=instant, required=True)
@@ -168,6 +198,10 @@ def main(argv=None) -> int:
                 asset_id=args.asset_id, schedules=args.schedules,
                 observed_at=args.observed_at, version=args.version, fixtures=args.fixtures,
             )
+        elif args.command == "import-mlb-game-totals":
+            result = import_mlb_game_totals(
+                db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
+            )
         else:
             result = audit_outcomes(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
@@ -180,7 +214,7 @@ def main(argv=None) -> int:
         parser.exit(1, f"Player-data audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):
-        action = "import" if args.command == "import-nflverse-weekly" else "audit"
+        action = "audit" if args.command == "audit-outcomes" else "import"
         parser.exit(1, f"Player-data {action} failed. Check the private files and input schema.\n")
     return 0
 
