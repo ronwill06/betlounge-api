@@ -206,6 +206,15 @@ end must be at or before the label cutoff. Windows that split a game's
 decisions are rejected. The report records the UTC bounds and the number
 of decisions outside the window.
 
+The same file with per-decision lines can be used for quote, readiness and
+outcome audits. To verify it, record the digest from
+`player_prop_capture fingerprint-decisions --decision-lines` or
+`assemble-decisions` and pass it to `audit-outcomes --expected-decisions-sha256`.
+Verification requires a line on every record, checks the full file before
+selecting the holdout or opening the archive, and includes the verified
+`decisions_sha256` in the report. Outcome matching uses player, game and
+statistic, independent of the listed line.
+
 The audit opens an existing archive read-only. It also supports older
 player-stat archives created before quote storage. A missing or invalid
 database path stops the audit without creating or migrating a database.

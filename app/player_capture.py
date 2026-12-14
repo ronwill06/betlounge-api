@@ -9,8 +9,11 @@ from pathlib import Path
 import sqlite3
 
 from .nflverse_release import normalize_nflverse_weekly_release
+from .player_decision_file import (
+    DecisionDigestMismatchError, instant, parse_decisions_with_lines, verify_decision_digest,
+)
 from .player_prop_dataset import (
-    PlayerDecision, SplitDecisionWindowError, _validate_decisions,
+    SplitDecisionWindowError, _validate_decisions,
     audit_player_outcome_coverage, select_decision_window,
 )
 from .player_snapshot_store import PlayerSnapshotStore
@@ -21,16 +24,6 @@ DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
 
 class OutcomeArchiveError(ValueError):
     """The existing player archive could not be opened for the outcome audit."""
-
-
-def instant(value: str) -> datetime:
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (AttributeError, ValueError) as exc:
-        raise argparse.ArgumentTypeError("include a valid ISO-8601 timestamp") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise argparse.ArgumentTypeError("include an explicit UTC offset")
-    return parsed.astimezone(timezone.utc)
 
 
 def schedule_evidence(path: Path, *, observed_at: datetime) -> tuple[dict[str, datetime], str]:
@@ -80,24 +73,20 @@ def import_nflverse(
     }
 
 
-def _decision(data: dict) -> PlayerDecision:
-    fields = dict(data)
-    for key in ("target_start", "as_of", "schedule_available_at"):
-        fields[key] = instant(fields.get(key))
-    return PlayerDecision(**fields)
-
-
 def audit_outcomes(
     *, db: Path, path: Path, labels_as_of: datetime,
     include_fixtures: bool, by_month: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
+    expected_decisions_sha256: str | None = None,
 ) -> dict:
     """Report frozen outcome coverage for an explicit decision universe."""
     rows = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(rows, list) or not rows
-            or any(not isinstance(row, dict) for row in rows)):
-        raise ValueError("coverage audit requires a nonempty decisions array")
-    decisions = tuple(_decision(row) for row in rows)
+    decisions, lines = parse_decisions_with_lines(
+        rows, require_lines=expected_decisions_sha256 is not None,
+    )
+    verify_decision_digest(
+        decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
+    )
     if decision_start is not None or decision_end is not None:
         _validate_decisions(decisions, include_fixtures=include_fixtures)
     decisions, window = select_decision_window(
@@ -121,6 +110,8 @@ def audit_outcomes(
         "missing_opportunities": len(coverage.missing_opportunity_keys),
         "zero_opportunities": len(coverage.zero_opportunity_keys),
     }
+    if expected_decisions_sha256 is not None:
+        report["decisions_sha256"] = expected_decisions_sha256
     if window is not None:
         report["decision_window"] = window
     if by_month:
@@ -164,6 +155,9 @@ def main(argv=None) -> int:
     audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
     audit.add_argument("--decision-end", type=instant, help="Exclusive end of the decision window")
+    audit.add_argument(
+        "--expected-decisions-sha256", help="Verify the full decision file with a line on every row",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "import-nflverse-weekly":
@@ -179,9 +173,10 @@ def main(argv=None) -> int:
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
                 include_fixtures=args.fixtures, by_month=args.by_month,
                 decision_start=args.decision_start, decision_end=args.decision_end,
+                expected_decisions_sha256=args.expected_decisions_sha256,
             )
         print(json.dumps(result, sort_keys=True))
-    except (OutcomeArchiveError, SplitDecisionWindowError) as exc:
+    except (OutcomeArchiveError, SplitDecisionWindowError, DecisionDigestMismatchError) as exc:
         parser.exit(1, f"Player-data audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):

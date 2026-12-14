@@ -17,6 +17,10 @@ from .historical_ingestion import (
     AvailabilityBasis, SourceSnapshot, _nonempty, _number, sha256_rows,
 )
 from .odds_api_player_props import map_player_prop_snapshot
+from .player_decision_file import (
+    DecisionDigestMismatchError, canonical_decision_rows, decision_file_report, instant,
+    parse_decision, parse_decisions, parse_decisions_with_lines, verify_decision_digest,
+)
 from .player_prop_dataset import (
     PlayerDecision, SplitDecisionWindowError, _validate_decisions, select_decision_window,
 )
@@ -31,25 +35,10 @@ from .private_files import write_new_private_file
 
 
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
-DECISION_DIGEST_FORMAT = "betlounge-player-decisions-v1"
-
-
-class DecisionDigestMismatchError(ValueError):
-    """The supplied decision file and lines differ from the registered inputs."""
 
 
 class AuditArchiveError(ValueError):
     """The requested player archive cannot be opened for audit."""
-
-
-def instant(value: str) -> datetime:
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (AttributeError, ValueError) as exc:
-        raise argparse.ArgumentTypeError("include a valid ISO-8601 timestamp") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise argparse.ArgumentTypeError("include an explicit UTC offset")
-    return parsed.astimezone(timezone.utc)
 
 
 def _manifest(data: dict) -> SourceSnapshot:
@@ -58,13 +47,6 @@ def _manifest(data: dict) -> SourceSnapshot:
         fields[key] = instant(fields.get(key))
     fields["availability_basis"] = AvailabilityBasis(fields["availability_basis"])
     return SourceSnapshot(**fields)
-
-
-def _decision(data: dict) -> PlayerDecision:
-    fields = dict(data)
-    for key in ("target_start", "as_of", "schedule_available_at"):
-        fields[key] = instant(fields.get(key))
-    return PlayerDecision(**fields)
 
 
 def import_capture(*, db: Path, path: Path) -> dict:
@@ -77,7 +59,7 @@ def import_capture(*, db: Path, path: Path) -> dict:
             or not isinstance(data.get("settlement_rules_uri"), str)):
         raise ValueError("capture requires manifest, rows, decisions and settlement rules")
     manifest = _manifest(data["manifest"])
-    decisions = tuple(_decision(row) for row in data["decisions"])
+    decisions = tuple(parse_decision(row) for row in data["decisions"])
     return _store_capture(db, manifest, data["rows"], decisions, data["settlement_rules_uri"])
 
 
@@ -88,7 +70,7 @@ def import_odds_api_capture(*, db: Path, path: Path) -> dict:
             or not isinstance(data.get("players"), dict)
             or data.get("odds_format") != "decimal"):
         raise ValueError("Odds API import requires a decimal-price snapshot, provenance and mappings")
-    decisions = _decision_rows(data.get("decisions"))
+    decisions = parse_decisions(data.get("decisions"))
     provenance = data["provenance"]
     bookmaker = _nonempty(data.get("bookmaker"), "bookmaker")
     rows = map_player_prop_snapshot(
@@ -120,7 +102,7 @@ def import_endzone_capture(
         snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
     if not isinstance(snapshot, dict):
         raise ValueError("EndzoneAPI snapshot must be an object")
-    decisions = _decision_rows(data.get("decisions"))
+    decisions = parse_decisions(data.get("decisions"))
     provenance = data["provenance"]
     if receipt_path is None:
         snapshot_sha256 = data["snapshot_sha256"]
@@ -177,75 +159,20 @@ def _store_capture(
     return {"inserted": PlayerSnapshotStore(db).append_player_prop_capture(capture), **report}
 
 
-def _decision_rows(rows: object) -> tuple[PlayerDecision, ...]:
-    if (not isinstance(rows, list) or not rows
-            or any(not isinstance(row, dict) for row in rows)):
-        raise ValueError("a nonempty decisions array is required")
-    return tuple(_decision(row) for row in rows)
-
-
 def _audit_inputs(
     path: Path, line: float | None,
 ) -> tuple[tuple[PlayerDecision, ...], float | dict[PlayerDecision, float]]:
     rows = json.loads(path.read_text(encoding="utf-8"))
     if line is not None:
-        return _decision_rows(rows), _number(line, "line")
-    if (not isinstance(rows, list) or not rows
-            or any(not isinstance(row, dict) for row in rows)):
-        raise ValueError("a nonempty decisions array is required")
-    decisions = tuple(_decision({k: v for k, v in row.items() if k != "line"}) for row in rows)
-    return decisions, {
-        decision: _number(row["line"], "line")
-        for decision, row in zip(decisions, rows, strict=True)
-    }
-
-
-def _canonical_decision_rows(
-    decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
-    *, include_fixtures: bool,
-) -> list[dict]:
-    _validate_decisions(decisions, include_fixtures=include_fixtures)
-    rows = []
-    for decision in sorted(decisions, key=lambda item: item.key):
-        row = asdict(decision)
-        for field in ("target_start", "as_of", "schedule_available_at"):
-            row[field] = row[field].astimezone(timezone.utc).isoformat()
-        line = lines[decision] if isinstance(lines, dict) else lines
-        # Treat equivalent positive and negative zero lines identically.
-        row["line"] = _number(line, "line") or 0.0
-        rows.append(row)
-    return rows
-
-
-def _decision_digest(rows: list[dict]) -> str:
-    return sha256_rows([{"format": DECISION_DIGEST_FORMAT}, *rows])
-
-
-def _verify_decision_digest(
-    decisions: tuple[PlayerDecision, ...], lines: float | dict[PlayerDecision, float],
-    *, expected: str | None, include_fixtures: bool,
-) -> None:
-    if expected is None:
-        return
-    rows = _canonical_decision_rows(decisions, lines, include_fixtures=include_fixtures)
-    if _decision_digest(rows) != expected:
-        raise DecisionDigestMismatchError("The decision file and lines do not match the expected digest.")
-
-
-def _decision_file_report(rows: list[dict]) -> dict:
-    return {
-        "format": DECISION_DIGEST_FORMAT,
-        "decisions": len(rows),
-        "games": len({row["game_id"] for row in rows}),
-        "decisions_sha256": _decision_digest(rows),
-    }
+        return parse_decisions(rows), _number(line, "line")
+    return parse_decisions_with_lines(rows, require_lines=True)
 
 
 def fingerprint_decisions(*, path: Path, line: float | None) -> dict:
     """Validate one decision stream and summarize it without reading the archive."""
     decisions, lines = _audit_inputs(path, line)
-    rows = _canonical_decision_rows(decisions, lines, include_fixtures=decisions[0].is_fixture)
-    return _decision_file_report(rows)
+    rows = canonical_decision_rows(decisions, lines, include_fixtures=decisions[0].is_fixture)
+    return decision_file_report(rows)
 
 
 def assemble_decisions(*, paths: list[Path], output: Path) -> dict:
@@ -268,10 +195,10 @@ def assemble_decisions(*, paths: list[Path], output: Path) -> dict:
 
     lines = dict(by_key.values())
     decisions = tuple(lines)
-    rows = _canonical_decision_rows(
+    rows = canonical_decision_rows(
         decisions, lines, include_fixtures=decisions[0].is_fixture,
     )
-    report = _decision_file_report(rows)
+    report = decision_file_report(rows)
     payload = json.dumps(rows, indent=2, sort_keys=True, allow_nan=False) + "\n"
     write_new_private_file(output, payload.encode("utf-8"))
     return {**report, "input_files": len(paths), "repeated_decisions": repeated}
@@ -295,7 +222,7 @@ def audit_quotes(
 ) -> dict:
     """Report stored exact-line coverage for an explicit decision universe."""
     decisions, lines = _audit_inputs(path, line)
-    _verify_decision_digest(
+    verify_decision_digest(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
     )
     decisions, lines, window = _select_decision_window(
@@ -385,7 +312,7 @@ def audit_readiness(
     if paired_smoothing and not compare_empirical:
         raise ValueError("paired smoothing requires an empirical comparison")
     decisions, lines = _audit_inputs(path, line)
-    _verify_decision_digest(
+    verify_decision_digest(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
     )
     decisions, lines, window = _select_decision_window(
@@ -606,7 +533,7 @@ def main(argv=None) -> int:
             )
         elif args.command == "audit-history":
             decisions, lines = _audit_inputs(args.decisions, args.line)
-            _verify_decision_digest(
+            verify_decision_digest(
                 decisions, lines, expected=args.expected_decisions_sha256, include_fixtures=args.fixtures,
             )
             _validate_decisions(decisions, include_fixtures=args.fixtures)
