@@ -1377,6 +1377,77 @@ def test_cli_saves_private_readiness_reports_with_full_input_provenance(paired_g
     assert not invalid.exists()
 
 
+def test_cli_verifies_saved_readiness_report_and_rejects_replay_changes(paired_game_audit, tmp_path, capsys):
+    args, decisions, frozen_at = paired_game_audit
+    report = tmp_path / "readiness.json"
+    start = TIP + timedelta(days=1, minutes=-5)
+    end = start + timedelta(days=1)
+    assert main([
+        *args, "--decision-start", start.isoformat(), "--decision-end", end.isoformat(),
+        "--by-month", "--quote-gaps", "--score-market", "--paired-reliability", "--paired-smoothing",
+        "--save-report", str(report),
+    ]) == 0
+    original_report = report.read_bytes()
+    saved = json.loads(original_report)
+    capsys.readouterr()
+    verify = [*args[:2], "verify-readiness-report", "--report", str(report), "--decisions", str(decisions)]
+    assert main(verify) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "verified": True, "decisions_sha256": saved["decisions_sha256"],
+        "archive_sha256": saved["archive_sha256"],
+    }
+    assert report.read_bytes() == original_report
+
+    report.write_text(json.dumps({**saved, "market_ready": saved["market_ready"] + 1}))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "replay differs from the saved readiness report" in captured.err
+    report.write_bytes(original_report)
+
+    original_decisions = decisions.read_bytes()
+    rows = json.loads(original_decisions)
+    rows[0]["line"] += 1
+    decisions.write_text(json.dumps(rows))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    assert "decision file and lines do not match" in capsys.readouterr().err
+    decisions.write_bytes(original_decisions)
+
+    correction = [{
+        "GAME_ID": "g2", "PLAYER_ID": "p1", "GAME_START": (TIP + timedelta(days=1)).isoformat(),
+        "PTS": 17, "MIN": 30,
+    }]
+    snapshot = SourceSnapshot(
+        "nba_stats", "player_game_logs", 3, "fixture://outcomes", "fixture://terms",
+        frozen_at, frozen_at, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(correction), True,
+    )
+    writer = PlayerSnapshotStore(args[1])
+    assert writer.append(snapshot, NbaGameLogAdapter().normalize(snapshot, correction))
+    with pytest.raises(SystemExit) as failure:
+        main(verify)
+    assert failure.value.code == 1
+    assert "visible player stats and quotes do not match" in capsys.readouterr().err
+
+
+def test_cli_rejects_malformed_saved_readiness_options(paired_game_audit, tmp_path, capsys):
+    args, decisions, _ = paired_game_audit
+    report = tmp_path / "readiness.json"
+    assert main([*args, "--save-report", str(report)]) == 0
+    saved = json.loads(capsys.readouterr().out)
+    saved["provenance"]["options"]["compare_empirical"] = 1
+    report.write_text(json.dumps(saved))
+    with pytest.raises(SystemExit) as failure:
+        main([*args[:2], "verify-readiness-report", "--report", str(report), "--decisions", str(decisions)])
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Player-prop verify failed. Check the private file and input schema.\n"
+
+
 def test_cli_reports_an_empty_holdout_and_rejects_invalid_bounds(paired_game_audit, capsys):
     args, _, frozen_at = paired_game_audit
     first_decision_at = TIP - timedelta(minutes=5)

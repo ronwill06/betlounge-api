@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 from .endzone_player_props import (
@@ -38,6 +39,11 @@ from .private_files import write_new_private_file
 DEFAULT_DB = Path.home() / ".betlounge-private" / "player_stats.sqlite3"
 READINESS_ARCHIVE_DIGEST_FORMAT = "betlounge-player-readiness-archive-v1"
 READINESS_REPORT_FORMAT = "betlounge-player-readiness-report-v1"
+READINESS_OPTION_TYPES = {
+    "by_month": bool, "quote_gaps": bool, "score_market": bool, "compare_empirical": bool,
+    "empirical_lookback": int, "empirical_min_samples": int, "paired_uncertainty": bool,
+    "paired_reliability": bool, "paired_smoothing": bool,
+}
 
 
 class AuditArchiveError(ValueError):
@@ -46,6 +52,10 @@ class AuditArchiveError(ValueError):
 
 class AuditArchiveDigestMismatchError(ValueError):
     """The visible archive inputs differ from those recorded for the audit."""
+
+
+class ReadinessReportMismatchError(ValueError):
+    """The replayed result differs from the saved readiness report."""
 
 
 def import_capture(*, db: Path, path: Path) -> dict:
@@ -429,6 +439,46 @@ def audit_readiness(
     return result
 
 
+def verify_readiness_report(*, db: Path, path: Path, decisions: Path) -> dict:
+    """Replay a saved readiness audit against the recorded inputs and settings."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    provenance = saved.get("provenance") if isinstance(saved, dict) else None
+    if (not isinstance(provenance, dict) or provenance.get("format") != READINESS_REPORT_FORMAT
+            or provenance.get("decision_digest_format") != DECISION_DIGEST_FORMAT
+            or provenance.get("archive_digest_format") != READINESS_ARCHIVE_DIGEST_FORMAT):
+        raise ValueError("unsupported player-prop readiness report format")
+    options = provenance.get("options")
+    if (not isinstance(options, dict) or options.keys() != READINESS_OPTION_TYPES.keys()
+            or any(type(options[name]) is not kind for name, kind in READINESS_OPTION_TYPES.items())):
+        raise ValueError("invalid saved readiness options")
+    decisions_sha256 = saved.get("decisions_sha256")
+    archive_sha256 = saved.get("archive_sha256")
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+           for value in (decisions_sha256, archive_sha256)):
+        raise ValueError("report requires both input fingerprints")
+    age = provenance.get("max_quote_age_seconds")
+    line = provenance["line"]
+    if type(age) not in (int, float) or (line is not None and type(line) not in (int, float)):
+        raise ValueError("invalid saved readiness quote settings")
+    window = saved.get("decision_window")
+    start = end = None
+    if window is not None:
+        if not isinstance(window, dict):
+            raise ValueError("invalid saved decision window")
+        start = instant(window.get("start_inclusive"))
+        end = instant(window.get("end_exclusive"))
+    replayed = audit_readiness(
+        db=db, path=decisions, labels_as_of=instant(saved.get("labels_as_of")),
+        source=provenance["quote_source"], line=line, max_quote_age=timedelta(seconds=age),
+        include_fixtures=provenance["fixtures"], decision_start=start, decision_end=end,
+        expected_decisions_sha256=decisions_sha256, expected_archive_sha256=archive_sha256,
+        include_provenance=True, **options,
+    )
+    if json.dumps(replayed, sort_keys=True, allow_nan=False) != json.dumps(saved, sort_keys=True, allow_nan=False):
+        raise ReadinessReportMismatchError("The replay differs from the saved readiness report.")
+    return {"verified": True, "decisions_sha256": decisions_sha256, "archive_sha256": archive_sha256}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
@@ -493,6 +543,9 @@ def main(argv=None) -> int:
     )
     readiness.add_argument("--expected-archive-sha256", help="Require a matching readiness archive digest")
     readiness.add_argument("--save-report", type=Path, help="Save a report to a new private JSON file")
+    verify = sub.add_parser("verify-readiness-report", help="Replay and verify a saved readiness report")
+    verify.add_argument("--report", type=Path, required=True)
+    verify.add_argument("--decisions", type=Path, required=True)
     for audit_parser in (audit, history, readiness):
         audit_parser.add_argument(
             "--expected-decisions-sha256", help="Verify the full decision file and lines before auditing",
@@ -597,6 +650,8 @@ def main(argv=None) -> int:
             result = fingerprint_decisions(path=args.decisions, line=args.line)
         elif args.command == "assemble-decisions":
             result = assemble_decisions(paths=args.decisions, output=args.output)
+        elif args.command == "verify-readiness-report":
+            result = verify_readiness_report(db=args.db, path=args.report, decisions=args.decisions)
         else:
             result = audit_readiness(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
@@ -628,7 +683,7 @@ def main(argv=None) -> int:
                 parser.exit(1, "Player-prop audit failed. The report file already exists.\n")
         print(payload)
     except (SplitDecisionWindowError, DecisionDigestMismatchError,
-            AuditArchiveError, AuditArchiveDigestMismatchError) as exc:
+            AuditArchiveError, AuditArchiveDigestMismatchError, ReadinessReportMismatchError) as exc:
         parser.exit(1, f"Player-prop audit failed. {exc}\n")
     except (OSError, ValueError, KeyError, TypeError, OverflowError,
             json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):

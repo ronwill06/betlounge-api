@@ -673,6 +673,20 @@ and reporting settings. The command rejects an existing output path and
 prints the same JSON it writes. Keep the original decision file and private
 archive to repeat the audit with the recorded settings and fingerprints.
 
+To verify a saved report, supply it and the original decisions alongside the
+private archive:
+
+```sh
+python -m app.player_prop_capture --db ~/.betlounge-private/player_stats.sqlite3 \
+  verify-readiness-report --report ~/.betlounge-private/player-readiness.json \
+  --decisions ~/.betlounge-private/player-decisions.json
+```
+
+The command replays the saved options, checks both input fingerprints and
+compares the entire recomputed report. It opens the archive read-only and
+reports the verified fingerprints on success. Keep the original report as
+the reference for future comparisons.
+
 Add `--score-market` to include a baseline for the audited cohort. It scores
 the paired prices as normalized two-way probabilities using the frozen
 outcomes and each decision's exact matched line. The report includes Brier
