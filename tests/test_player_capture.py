@@ -159,6 +159,24 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     assert boundary["matched_outcomes"] == 0
     assert boundary["missing_outcomes"] == 2
 
+    windows = [*args, OBSERVED.isoformat(), "--fixtures", "--by-month"]
+    assert main([
+        *windows, "--decision-start", (START - timedelta(minutes=5)).isoformat(),
+        "--decision-end", "2026-10-31T17:00:00-07:00",
+    ]) == 0
+    heldout = json.loads(capsys.readouterr().out)
+    assert heldout["by_month"] == [october]
+    assert heldout["decision_window"] == {
+        "start_inclusive": (START - timedelta(minutes=5)).isoformat(),
+        "end_exclusive": START.isoformat(), "outside_count": 1,
+    }
+    assert main([
+        *windows, "--decision-start", AVAILABLE.isoformat(), "--decision-end", OBSERVED.isoformat(),
+    ]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["decisions"] == 0 and empty["by_month"] == []
+    assert empty["decision_window"]["outside_count"] == 2
+
     assert main([*args, AVAILABLE.isoformat(), "--fixtures"]) == 0
     assert json.loads(capsys.readouterr().out)["missing_outcomes"] == 2
 
@@ -169,6 +187,30 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     assert error == "Player-data audit failed. Check the private files and input schema.\n"
     assert "nfl:nflverse:player:p1" not in error
     assert archive.read_bytes() == original
+
+
+def test_outcome_holdout_rejects_split_games_and_invalid_cutoffs(tmp_path, capsys):
+    path = outcome_decisions(tmp_path)
+    first, _ = json.loads(path.read_text())
+    second = {**first, "player_id": "nfl:nflverse:player:p2", "as_of": START.isoformat()}
+    path.write_text(json.dumps([second, first]))
+    archive = tmp_path / "missing" / "players.sqlite3"
+    args = [
+        "--db", str(archive), "audit-outcomes", "--decisions", str(path),
+        "--labels-as-of", OBSERVED.isoformat(), "--fixtures",
+        "--decision-start", first["as_of"],
+    ]
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--decision-end", START.isoformat()])
+    assert failure.value.code == 1
+    assert "splits decisions for the same game" in capsys.readouterr().err
+    for bounds in ([], ["--decision-end", (OBSERVED + timedelta(seconds=1)).isoformat()]):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *bounds])
+        assert failure.value.code == 1
+        err = capsys.readouterr().err
+        assert "Check the private files and input schema" in err
+    assert not archive.parent.exists()
 
 
 @pytest.mark.parametrize("contents", [None, b"", b"not a SQLite database"])

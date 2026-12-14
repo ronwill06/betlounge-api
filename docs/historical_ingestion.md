@@ -200,6 +200,12 @@ Add `--by-month` to group those counts by the UTC month of each
 original pregame decision. Months with decisions and no matched outcomes
 still appear. Each month applies the same frozen label cutoff.
 
+Use `--decision-start` and `--decision-end` with the full decision list
+to audit a holdout. The start is inclusive, the end is exclusive, and the
+end must be at or before the label cutoff. Windows that split a game's
+decisions are rejected. The report records the UTC bounds and the number
+of decisions outside the window.
+
 The audit opens an existing archive read-only. It also supports older
 player-stat archives created before quote storage. A missing or invalid
 database path stops the audit without creating or migrating a database.

@@ -1,11 +1,15 @@
 """Chronological player training rows from the private snapshot ledger."""
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterable
 
 from .historical_ingestion import NormalizedObservation
 from .player_prop_features import OPPORTUNITY, PlayerFeatures, build_player_features
 from .player_snapshot_store import PlayerSnapshotStore
+
+
+class SplitDecisionWindowError(ValueError):
+    """A game has decisions on both sides of the holdout selection."""
 
 
 def _aware(t):
@@ -56,6 +60,43 @@ class PlayerDecision:
     @property
     def key(self):
         return self.player_id, self.game_id
+
+
+def select_decision_window(
+    decisions: tuple[PlayerDecision, ...], *, start: datetime | None, end: datetime | None,
+    labels_as_of: datetime | None = None,
+) -> tuple[tuple[PlayerDecision, ...], dict | None]:
+    """Select a half-open UTC holdout without splitting a game's decisions."""
+    if (start is None) != (end is None):
+        raise ValueError("provide both decision window bounds")
+    if start is None or end is None:
+        return decisions, None
+    _aware(start)
+    _aware(end)
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    if start >= end:
+        raise ValueError("the decision window must have positive duration")
+    if labels_as_of is not None:
+        _aware(labels_as_of)
+        if end > labels_as_of.astimezone(timezone.utc):
+            raise ValueError("the decision window must end by the label cutoff")
+
+    selected = []
+    inside_games, outside_games = set(), set()
+    for decision in decisions:
+        game = (decision.sport, decision.game_id)
+        if start <= decision.as_of < end:
+            selected.append(decision)
+            inside_games.add(game)
+        else:
+            outside_games.add(game)
+    if inside_games & outside_games:
+        raise SplitDecisionWindowError("The decision window splits decisions for the same game.")
+    return tuple(selected), {
+        "start_inclusive": start.isoformat(),
+        "end_exclusive": end.isoformat(),
+        "outside_count": len(decisions) - len(selected),
+    }
 
 
 @dataclass(frozen=True)
