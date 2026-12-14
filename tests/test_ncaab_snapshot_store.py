@@ -1192,6 +1192,45 @@ def test_moneyline_report_verification_replays_frozen_settings_and_results(tmp_p
     assert "unknown" not in captured.err
 
 
+@pytest.mark.parametrize("schema", ["", "CREATE TABLE unrelated (id INTEGER)",
+                                      "CREATE TABLE snapshots (game_id TEXT, payload TEXT)"])
+def test_empty_audit_window_requires_a_valid_archive_for_export_and_verification(tmp_path, capsys, schema):
+    store = make_store(tmp_path)
+    schedule = snap(TIP - timedelta(days=1))
+    args = moneyline_audit_args(tmp_path, store.path, schedule)
+    report = store.path.parent / "empty-report.json"
+    window = ["--decision-start", (TIP + timedelta(seconds=1)).isoformat(),
+              "--decision-end", (TIP + timedelta(days=1)).isoformat()]
+    assert main([*args, *window, "--save-report", str(report)]) == 0
+    assert json.loads(capsys.readouterr().out)["decisions"] == 0
+    original_report = report.read_bytes()
+    verify = ["verify-moneyline-report", "--report", str(report),
+              "--decisions", str(tmp_path / "decisions.json")]
+    assert main([*args[:2], *verify]) == 0
+    assert json.loads(capsys.readouterr().out)["verified"]
+
+    wrong_archive = store.path.parent / "wrong.sqlite3"
+    wrong_archive.touch(mode=0o600)
+    if schema:
+        with sqlite3.connect(wrong_archive) as db:
+            db.execute(schema)
+    original_archive = wrong_archive.read_bytes()
+    unused = report.with_name("unexpected.json")
+    for command in (
+        [*args[2:], *window, "--save-report", str(unused)],
+        verify,
+    ):
+        with pytest.raises(SystemExit) as failure:
+            main(["--db", str(wrong_archive), *command])
+        assert failure.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert str(wrong_archive) not in captured.err
+    assert not unused.exists()
+    assert report.read_bytes() == original_report
+    assert wrong_archive.read_bytes() == original_archive
+
+
 def test_plan_decisions_freezes_schedule_before_the_window(tmp_path, capsys):
     store = make_store(tmp_path)
     cutoff = TIP - timedelta(hours=2)

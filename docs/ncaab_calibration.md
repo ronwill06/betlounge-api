@@ -283,7 +283,8 @@ label cutoff is supplied, the window must end by that cutoff. Use the full
 predeclared decisions file for adjacent windows. Each report records the UTC
 bounds and the number of decisions outside the window. Elo can still use
 archived games from before the window if their results were available before
-the original decision. An empty window reports zero coverage and null scores.
+the original decision. An empty window reports zero coverage and null scores
+after checking that the selected archive has the game snapshot schema.
 
 Before running holdouts, record the original decision list's
 `decisions_sha256` with:
