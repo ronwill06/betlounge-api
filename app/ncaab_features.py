@@ -5,7 +5,7 @@ from statistics import mean
 from typing import Iterable
 
 from .ncaab_forecasting import (
-    Game, FinalResult, EloConfig, forecast, visible_results,
+    Game, FinalResult, EloConfig, _same_schedule, _utc, forecast, visible_results,
 )
 
 FEATURE_VERSION = "ncaab_team_features_v1"
@@ -52,7 +52,7 @@ class BoxSnapshot:
 
     def __post_init__(self):
         t = self.available_at
-        if t.tzinfo is None or t.utcoffset() is None or t < self.result.available_at:
+        if t.tzinfo is None or t.utcoffset() is None or _utc(t) < _utc(self.result.available_at):
             raise ValueError("box availability must follow its result availability")
         if not all(isinstance(v, str) and v.strip() for v in (self.source, self.evidence)):
             raise ValueError("box provenance required")
@@ -142,31 +142,38 @@ def build_features(
     """Use only same-season results and box revisions strictly before decision time."""
     if type(lookback) is not int or lookback < 1:
         raise ValueError("lookback must be positive")
+    cutoff, target_tipoff = _utc(as_of), _utc(game.start)
     history = tuple(history)
-    elo = forecast(history, game, as_of=as_of, config=config,
+    elo = forecast(history, game, as_of=cutoff, config=config,
                    include_fixtures=include_fixtures)
-    results = [r for r in visible_results(history, as_of=as_of,
+    results = [r for r in visible_results(history, as_of=cutoff,
                                          include_fixtures=include_fixtures)
-               if r.game.season == game.season and r.game.start < as_of
+               if r.game.season == game.season and _utc(r.game.start) < cutoff
                and r.game.game_id != game.game_id]
     valid = {r.game.game_id: r for r in results}
-    latest = {}
+    latest: dict[str, tuple[datetime, BoxSnapshot]] = {}
     revisions = {}
     for box in boxes:
-        g = box.result.game
-        if g.is_fixture != include_fixtures or box.available_at >= as_of:
+        result = box.result
+        g = result.game
+        available_at = _utc(box.available_at)
+        if g.is_fixture != include_fixtures or available_at >= cutoff:
             continue
         r = valid.get(g.game_id)
         if r is None:
             continue
-        if box.result.game != r.game:
+        if not _same_schedule(g, r.game):
             raise ValueError("box game identity mismatch")
-        key = (g.game_id, box.available_at)
-        old = revisions.setdefault(key, box)
-        if old != box:
+        key = (g.game_id, available_at)
+        revision = (
+            box.home, box.away, box.source, box.evidence, result.home_score, result.away_score,
+            _utc(result.available_at), result.source, result.availability_evidence,
+        )
+        if revisions.setdefault(key, revision) != revision:
             raise ValueError("conflicting box revision")
-        if g.game_id not in latest or box.available_at > latest[g.game_id].available_at:
-            latest[g.game_id] = box
+        previous = latest.get(g.game_id)
+        if previous is None or available_at > previous[0]:
+            latest[g.game_id] = (available_at, box)
 
     # Opponent strength is evaluated at each historical tipoff, not at season end.
     def team(team_id):
@@ -180,14 +187,15 @@ def build_features(
             prior = forecast(history, g, as_of=g.start, config=config,
                              include_fixtures=include_fixtures)
             opponent_ratings.append(prior.away_rating if home else prior.home_rating)
-            b = latest.get(g.game_id)
+            entry = latest.get(g.game_id)
+            b = entry[1] if entry is not None else None
             # A corrected score invalidates older box data until a matching revision arrives.
             if b and (b.result.home_score, b.result.away_score) == (r.home_score, r.away_score):
                 matched.append((b.home, b.away) if home else (b.away, b.home))
         return TeamFeatures(
             n, len(matched), sum(m > 0 for m in margins) / n if n else None,
             mean(margins) if n else None,
-            (game.start - rows[-1].game.start).total_seconds() / 86400 if n else None,
+            (target_tipoff - _utc(rows[-1].game.start)).total_seconds() / 86400 if n else None,
             mean(opponent_ratings) if n else None,
             *_box_features(matched),
         )
