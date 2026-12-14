@@ -138,8 +138,9 @@ dataset, sport and market. Choose the line and sample requirements before
 evaluation. Each prediction uses the player outcomes visible strictly
 before that decision. The backtest reads the archive once per partition
 for these forecasts and replays the history at each distinct UTC decision
-time. Scoring outcomes are frozen at the separate label
-cutoff. Only decisions on or after the test cutoff enter the metrics.
+time. At a shared cutoff, each forecast scans only the history for that
+player and market. Scoring outcomes are frozen at the separate label cutoff.
+Only decisions on or after the test cutoff enter the metrics.
 
 Over, under and equality are three distinct outcomes. The multiclass Brier
 score sums the three squared errors per game and then averages across

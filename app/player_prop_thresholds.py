@@ -10,7 +10,7 @@ from typing import Iterable
 
 from .player_prop_dataset import PlayerDataset, PlayerDecision, _utc, build_chronological_datasets
 from .player_snapshot_store import PlayerSnapshotStore
-from .prop_forecasting import BaselineForecast, Observation, empirical_forecast
+from .prop_forecasting import BaselineForecast, empirical_forecast
 
 
 @dataclass(frozen=True)
@@ -55,15 +55,16 @@ def _predict(store, rows, *, line, include_fixtures, lookback, min_samples):
         cutoffs=(cutoff for cutoff, _ in batches), include_fixtures=include_fixtures,
     )
     for (as_of, rows_at_cutoff), visible in zip(batches, views, strict=True):
-        history = [
-            Observation(r.sport, r.game_id, r.player_id, r.market,
-                        r.game_start, r.available_at, r.value)
-            for r in visible if r.sport == stream.sport and r.market == stream.market
-        ]
+        histories = {row.decision.player_id: [] for row in rows_at_cutoff}
+        for observation in visible:
+            history = histories.get(observation.player_id)
+            if (history is not None and observation.sport == stream.sport
+                    and observation.market == stream.market):
+                history.append(observation.as_forecasting_observation())
         for row in rows_at_cutoff:
             d = row.decision
             forecast = empirical_forecast(
-                history, sport=d.sport, player_id=d.player_id, market=d.market,
+                histories[d.player_id], sport=d.sport, player_id=d.player_id, market=d.market,
                 as_of=as_of, target_game_id=d.game_id, line=line,
                 lookback=lookback, min_samples=min_samples,
             )
