@@ -6,13 +6,8 @@ from typing import Iterable
 
 from .ncaab_features import BoxSnapshot, FEATURE_VERSION, build_features
 from .ncaab_forecasting import EloConfig, forecast, visible_results
-from .ncaab_ingestion import Snapshot, materialize
+from .ncaab_ingestion import Snapshot, _aware as _utc, materialize
 from .probability_metrics import Metrics, metrics
-
-
-def _aware(value):
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("timezone-aware cutoff required")
 
 
 @dataclass(frozen=True)
@@ -21,7 +16,7 @@ class Decision:
     as_of: datetime
 
     def __post_init__(self):
-        _aware(self.as_of)
+        _utc(self.as_of)
         if not self.game_id:
             raise ValueError("game ID required")
 
@@ -38,9 +33,7 @@ class TrainingRow:
     feature_version: str = FEATURE_VERSION
 
     def __post_init__(self):
-        _aware(self.decision_at)
-        _aware(self.label_available_at)
-        if not self.game_id or self.label_available_at <= self.decision_at:
+        if not self.game_id or _utc(self.label_available_at) <= _utc(self.decision_at):
             raise ValueError("label must become available after decision")
         if type(self.home_won) is not int or self.home_won not in (0, 1):
             raise ValueError("binary outcome required")
@@ -75,7 +68,7 @@ def build_dataset(
     schedule or a feature from the later label view. Box snapshots are supplied
     separately with their own trustworthy availability timestamps.
     """
-    _aware(labels_as_of)
+    labels_as_of = _utc(labels_as_of)
     snapshots, boxes = tuple(snapshots), tuple(boxes)
     label_history = materialize(snapshots, as_of=labels_as_of,
                                 include_fixtures=include_fixtures)
@@ -84,27 +77,28 @@ def build_dataset(
     rows = []
     missing_schedule = missing_label = conflicts = 0
     seen = set()
-    for decision in sorted(decisions, key=lambda d: (d.as_of, d.game_id)):
-        if decision.game_id in seen or decision.as_of >= labels_as_of:
+    for decision in sorted(decisions, key=lambda d: (_utc(d.as_of), d.game_id)):
+        cutoff = _utc(decision.as_of)
+        if decision.game_id in seen or cutoff >= labels_as_of:
             raise ValueError("duplicate game or decision at/after label cutoff")
         seen.add(decision.game_id)
-        view = materialize(snapshots, as_of=decision.as_of,
+        view = materialize(snapshots, as_of=cutoff,
                            include_fixtures=include_fixtures)
         game = next((g for g in view.games if g.game_id == decision.game_id), None)
-        if game is None or game.start < decision.as_of:
+        if game is None or _utc(game.start) < cutoff:
             missing_schedule += 1
             continue
         label = labels.get(game.game_id)
         if label is None:
             missing_label += 1
             continue
-        if label.game != game or label.available_at <= decision.as_of:
+        if label.game != game or _utc(label.available_at) <= cutoff:
             conflicts += 1
             continue
-        f = build_features(view.finals, boxes, game, as_of=decision.as_of,
+        f = build_features(view.finals, boxes, game, as_of=cutoff,
                            lookback=lookback, config=config,
                            include_fixtures=include_fixtures)
-        elo = forecast(view.finals, game, as_of=decision.as_of, config=config,
+        elo = forecast(view.finals, game, as_of=cutoff, config=config,
                        include_fixtures=include_fixtures)
         rows.append(TrainingRow(game.game_id, decision.as_of, label.available_at,
                                tuple(sorted(f.numeric().items())), int(label.home_won),
@@ -122,12 +116,12 @@ class ChronologicalSplit:
 def chronological_split(rows: Iterable[TrainingRow], *, train_cutoff: datetime,
                         include_fixtures: bool = False) -> ChronologicalSplit:
     """Freeze all training information before the first holdout decision."""
-    _aware(train_cutoff)
+    train_cutoff = _utc(train_cutoff)
     train, test = [], []
     excluded = 0
     seen = set()
     schema = None
-    for row in sorted(rows, key=lambda r: (r.decision_at, r.game_id)):
+    for row in sorted(rows, key=lambda r: (_utc(r.decision_at), r.game_id)):
         if row.is_fixture != include_fixtures or row.game_id in seen:
             raise ValueError("mixed data mode or duplicate game")
         seen.add(row.game_id)
@@ -135,8 +129,8 @@ def chronological_split(rows: Iterable[TrainingRow], *, train_cutoff: datetime,
         if row.feature_version != FEATURE_VERSION or (schema is not None and names != schema):
             raise ValueError("inconsistent feature schema/version")
         schema = names
-        if row.decision_at < train_cutoff:
-            if row.label_available_at < train_cutoff:
+        if _utc(row.decision_at) < train_cutoff:
+            if _utc(row.label_available_at) < train_cutoff:
                 train.append(row)
             else:
                 excluded += 1
@@ -207,19 +201,19 @@ def build_train_test_datasets(
     Use this entry point for holdout experiments; building a single dataset
     from a later label view can retrospectively omit or revise training rows.
     """
-    _aware(train_cutoff)
-    _aware(labels_as_of)
+    train_cutoff = _utc(train_cutoff)
+    labels_as_of = _utc(labels_as_of)
     if train_cutoff >= labels_as_of:
         raise ValueError("training cutoff must precede label cutoff")
     snapshots, boxes, decisions = tuple(snapshots), tuple(boxes), tuple(decisions)
     if len({d.game_id for d in decisions}) != len(decisions):
         raise ValueError("one decision per game")
     train = build_dataset(snapshots, boxes,
-                          (d for d in decisions if d.as_of < train_cutoff),
+                          (d for d in decisions if _utc(d.as_of) < train_cutoff),
                           labels_as_of=train_cutoff, lookback=lookback,
                           config=config, include_fixtures=include_fixtures)
     test = build_dataset(snapshots, boxes,
-                         (d for d in decisions if d.as_of >= train_cutoff),
+                         (d for d in decisions if _utc(d.as_of) >= train_cutoff),
                          labels_as_of=labels_as_of, lookback=lookback,
                          config=config, include_fixtures=include_fixtures)
     return train, test

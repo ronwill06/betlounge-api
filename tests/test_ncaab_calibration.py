@@ -115,6 +115,43 @@ def test_delayed_labels_are_excluded_at_each_boundary():
     assert report.unavailable_calibration_labels == 1
 
 
+def test_calibration_split_freezes_labels_across_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    fit = replace(row(1), decision_at=first.replace(hour=0), label_available_at=first.replace(minute=10))
+    late_fit = replace(row(2), decision_at=first.replace(minute=15),
+                       label_available_at=second.replace(minute=25))
+    calibration = replace(row(3), decision_at=first.replace(minute=45),
+                          label_available_at=second.replace(minute=15))
+    late_calibration = replace(row(4), decision_at=first, label_available_at=second)
+    test = replace(row(5), decision_at=second, label_available_at=second.replace(hour=2))
+    report = chronological_calibration_split(
+        [test, late_fit, calibration, fit, late_calibration],
+        calibration_cutoff=first, test_cutoff=second, include_fixtures=True,
+    )
+    assert (report.fit, report.calibration, report.test) == ((fit,), (calibration,), (test,))
+    assert report.unavailable_fit_labels == report.unavailable_calibration_labels == 1
+
+
+def test_calibration_dataset_and_window_use_elapsed_time_across_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    test_end = second.replace(minute=45)
+    label_cutoff = BASE + timedelta(days=3)
+    window = CalibrationWindow(first, second, test_end, label_cutoff)
+    schedules = capture(1, 1) + capture(1, 2) + capture(1, 2, final=True)
+    decisions = [Decision("fixture:cbbd:2", second), Decision("fixture:cbbd:1", first)]
+    fit, calibration, test = build_calibration_datasets(
+        schedules, (), decisions, calibration_cutoff=window.calibration_cutoff,
+        test_cutoff=window.test_cutoff, labels_as_of=window.labels_as_of, include_fixtures=True,
+    )
+    assert not fit.rows and not calibration.rows
+    assert calibration.missing_label == 1
+    row_at_test_boundary, = test.rows
+    assert row_at_test_boundary.game_id == decisions[0].game_id
+    assert row_at_test_boundary.decision_at is second
+
+
 def test_invalid_cutoffs_modes_and_samples_are_rejected():
     rows = [row(i) for i in range(72)]
     calibration_cutoff, test_cutoff = cutoffs()
