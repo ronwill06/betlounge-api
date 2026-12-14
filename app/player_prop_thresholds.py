@@ -42,13 +42,19 @@ class ThresholdEvaluation:
 
 
 def _predict(store, rows, *, line, include_fixtures, lookback, min_samples):
-    for as_of, group in groupby(rows, key=lambda row: row.decision.as_of):
-        rows_at_cutoff = tuple(group)
-        stream = rows_at_cutoff[0].decision
-        visible = store.point_in_time(
-            provider=stream.provider, dataset=stream.dataset, as_of=as_of,
-            include_fixtures=include_fixtures,
-        )
+    # Dataset rows come from one stream in chronological order.
+    batches = tuple(
+        (cutoff, tuple(group))
+        for cutoff, group in groupby(rows, key=lambda row: _utc(row.decision.as_of))
+    )
+    if not batches:
+        return
+    stream = batches[0][1][0].decision
+    views = store.point_in_time_many(
+        provider=stream.provider, dataset=stream.dataset,
+        cutoffs=(cutoff for cutoff, _ in batches), include_fixtures=include_fixtures,
+    )
+    for (as_of, rows_at_cutoff), visible in zip(batches, views, strict=True):
         history = [
             Observation(r.sport, r.game_id, r.player_id, r.market,
                         r.game_start, r.available_at, r.value)

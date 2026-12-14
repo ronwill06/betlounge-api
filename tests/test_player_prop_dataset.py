@@ -584,6 +584,37 @@ def test_threshold_backtest_keeps_zero_probability_events_and_abstains(store):
     assert empty.brier is empty.log_loss is None
 
 
+def test_threshold_backtest_replays_distinct_utc_cutoffs_in_one_batch(store, monkeypatch):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    first_utc = first.astimezone(timezone.utc)
+    second_utc = second.astimezone(timezone.utc)
+    append_nba(store, 0, day(0), 10, version=1, available=day(0.1))
+    append_nba(store, 0, day(0), 30, version=2, available=first_utc)
+    append_nba(store, 1, first, 5, version=3, available=second_utc + timedelta(minutes=1))
+    append_nba(store, 2, second, 25, version=4, available=second_utc + timedelta(minutes=2))
+    read = PlayerSnapshotStore.point_in_time_many
+    replays = []
+
+    def record_replay(self, *, cutoffs, **kwargs):
+        cutoffs = tuple(cutoffs)
+        replays.append(cutoffs)
+        yield from read(self, cutoffs=cutoffs, **kwargs)
+
+    monkeypatch.setattr(PlayerSnapshotStore, "point_in_time_many", record_replay)
+    result = evaluate_empirical_threshold(
+        store, [decision(2, second), decision(1, first)], line=20,
+        test_cutoff=first, labels_as_of=day(1), include_fixtures=True, min_samples=1,
+    )
+    assert replays == [(day(1),), (first_utc, second_utc), (first_utc, second_utc)]
+    assert [p.decision.game_id for p in result.predictions] == [
+        decision(1, first).game_id, decision(2, second).game_id,
+    ]
+    assert [p.forecast.sample_size for p in result.predictions] == [1, 1]
+    assert [p.forecast.probability_over for p in result.predictions] == [0, 1]
+    assert result.brier == result.log_loss == 0
+
+
 def test_probability_shrinkage_uses_only_visible_prior_labels(store):
     observations = [(0, 10, 0.2), (1, 30, 1.2), (3, 15, 3.2), (2, 40, 4.5), (5, 40, 5.2)]
     for version, (game, points, available) in enumerate(observations, 1):
