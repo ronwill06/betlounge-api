@@ -180,7 +180,9 @@ from the same market snapshot with independently verified settlement rules.
 Only use this benchmark for markets where equality pushes.
 
 The benchmark selects the newest pair strictly available before the original
-decision. It normalizes inverse prices and compares the result with model
+decision. Quote age and availability use UTC instants, including across the
+repeated local hour at the end of daylight saving time. The benchmark
+normalizes inverse prices and compares the result with model
 probabilities conditional on an over or under result. Actual pushes and
 forecasts that assign zero probability to both over and under are counted
 separately and excluded from both sets of scores. The two scores use exactly
