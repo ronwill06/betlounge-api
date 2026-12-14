@@ -102,6 +102,15 @@ def _matchup_identity(game: Game) -> tuple:
     return game.season, game.home_id, game.away_id, _utc(game.start), game.neutral_site
 
 
+def _same_schedule(first: Game, second: Game) -> bool:
+    return (
+        first.game_id == second.game_id
+        and first.is_fixture == second.is_fixture
+        and _matchup_identity(first) == _matchup_identity(second)
+        and _utc(first.schedule_available_at) == _utc(second.schedule_available_at)
+    )
+
+
 def visible_results(history: Iterable[FinalResult], *, as_of: datetime,
                     include_fixtures: bool = False) -> list[FinalResult]:
     """Select latest visible revisions; reject contradictory visible snapshots."""
@@ -235,8 +244,7 @@ def evaluate(history: Iterable[FinalResult], games: Iterable[Game], *,
         if result is None:
             missing += 1
             continue
-        if (_matchup_identity(result.game) != _matchup_identity(game)
-                or _utc(result.game.schedule_available_at) != _utc(game.schedule_available_at)):
+        if not _same_schedule(result.game, game):
             raise ValueError("evaluation schedule does not match result")
         pred = forecast(rows, game, as_of=game.start, config=config,
                         include_fixtures=include_fixtures)

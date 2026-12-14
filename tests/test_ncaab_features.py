@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -70,6 +71,38 @@ def test_future_and_exact_cutoff_data_excluded():
     f = features([r, future], [late, box(future)], target)
     assert f.home.games == 1 and f.home.box_games == 0
     assert f.home.mean_margin == 10
+
+
+def test_features_replay_visible_box_revisions_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    past = replace(game(1), start=first.replace(hour=0, minute=15))
+    outcome = replace(final(past), available_at=first.replace(hour=0, minute=50))
+    original = replace(box(outcome), available_at=first.replace(minute=5))
+    boundary = replace(original, available_at=first, home=replace(HOME, orb=11))
+    correction = replace(original, available_at=second.replace(minute=20), home=replace(HOME, orb=12))
+    target = replace(game(2), start=second, schedule_available_at=BASE)
+
+    early = build_features([outcome], [correction, boundary, original], target,
+                           as_of=first, include_fixtures=True)
+    assert early.home.box_games == 1
+    assert early.home.offensive_rebound_pct == pytest.approx(10 / 32)
+    assert early.home.rest_days_since_tipoff == pytest.approx(135 / (60 * 24))
+
+    equivalent = replace(correction, available_at=correction.available_at.astimezone(timezone.utc))
+    later = features([outcome], [boundary, original, correction, equivalent], target)
+    assert later.home.offensive_rebound_pct == pytest.approx(12 / 34)
+    with pytest.raises(ValueError, match="conflicting box revision"):
+        features([outcome], [correction, replace(equivalent, home=HOME)], target)
+
+
+def test_box_availability_cannot_precede_result_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    past = replace(game(1), start=first.replace(hour=0))
+    outcome = replace(final(past), available_at=second.replace(minute=10))
+    with pytest.raises(ValueError, match="box availability"):
+        replace(box(outcome), available_at=first.replace(minute=20))
 
 
 def test_correction_invalidates_nonmatching_box():

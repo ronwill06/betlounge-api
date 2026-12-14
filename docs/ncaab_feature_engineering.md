@@ -40,6 +40,8 @@ A BoxSnapshot requires a validated FinalResult, both teams' shooting,
 rebounding and turnover counts, source/evidence and explicit availability
 timestamp no earlier than its final result. The shots must reconcile to
 both final scores. Fixture and actual data modes remain separate.
+Tipoff and availability comparisons use UTC instants, including during the
+repeated local hour at the end of daylight saving time.
 
 Only the latest visible box revision is considered; if its points no longer
 agree with the latest visible final result, it is omitted until corrected.
