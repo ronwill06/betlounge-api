@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from app import player_prop_threshold_walk_forward
 from app.historical_ingestion import (
     AvailabilityBasis, MlbGameTotalsAdapter, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
@@ -954,6 +955,42 @@ def test_walk_forward_threshold_calibration_pools_disjoint_holdouts(store):
     assert revised.adjusted.predictions[0] == replace(
         report.adjusted.predictions[0], actual=20, outcome="equal",
     )
+
+
+def test_walk_forward_threshold_calibration_reuses_archive_during_a_correction(store, monkeypatch):
+    for i in range(15):
+        append_nba(store, i, day(i), (10, 20, 30)[i % 3], version=i + 1, available=day(i + 0.2))
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    decisions = [decision(i, day(i)) for i in range(15)]
+    windows = (
+        ThresholdCalibrationWindow(day(4), day(8), day(11), day(11)),
+        ThresholdCalibrationWindow(day(7), day(11), day(15), day(16)),
+    )
+    options = dict(line=20, windows=windows, include_fixtures=True, min_samples=1,
+                   min_train=3, min_calibration=3)
+    original = compare_walk_forward_threshold_calibration(store, decisions, **options)
+    compare = player_prop_threshold_walk_forward.compare_calibrated_threshold_probabilities
+
+    def compare_during_correction(reader, fold_decisions, **settings):
+        if settings["test_cutoff"] == windows[1].test_cutoff:
+            append_nba(store, 12, day(12), 30, version=16, available=day(15.5))
+        return compare(reader, fold_decisions, **settings)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            player_prop_threshold_walk_forward, "compare_calibrated_threshold_probabilities",
+            compare_during_correction,
+        )
+        assert compare_walk_forward_threshold_calibration(store, decisions, **options) == original
+
+    revised = compare_walk_forward_threshold_calibration(store, decisions, **options)
+    assert revised.folds[0] == original.folds[0]
+    target = decision(12, day(12)).key
+    previous = next(p for p in original.adjusted.predictions if p.decision.key == target)
+    corrected = next(p for p in revised.adjusted.predictions if p.decision.key == target)
+    assert previous.actual == 10
+    assert corrected == replace(previous, actual=30, outcome="over")
 
 
 def test_walk_forward_threshold_calibration_rejects_overlap_and_identifies_sparse_window(store):

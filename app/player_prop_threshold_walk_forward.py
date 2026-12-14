@@ -64,7 +64,7 @@ def compare_walk_forward_threshold_calibration(
     include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
     min_train: int = 30, min_calibration: int = 20,
 ) -> WalkForwardThresholdComparison:
-    """Refit the classifier and temperature before each disjoint test window."""
+    """Refit before each disjoint test window using one committed archive view."""
     windows = tuple(windows)
     if not windows:
         raise ValueError("at least one threshold calibration window is required")
@@ -73,18 +73,19 @@ def compare_walk_forward_threshold_calibration(
             raise ValueError("training cutoffs must advance and test windows must be disjoint")
     decisions = tuple(decisions)
     folds = []
-    for window in windows:
-        try:
-            comparison = compare_calibrated_threshold_probabilities(
-                store, (d for d in decisions if d.as_of < window.test_end),
-                line=line, train_cutoff=window.train_cutoff, test_cutoff=window.test_cutoff,
-                labels_as_of=window.labels_as_of, include_fixtures=include_fixtures,
-                lookback=lookback, min_samples=min_samples, min_train=min_train,
-                min_calibration=min_calibration,
-            )
-        except ValueError as exc:
-            raise ValueError(f"window starting {window.test_cutoff.isoformat()}: {exc}") from exc
-        folds.append(ThresholdCalibrationFold(window, comparison))
+    with store.read_snapshot() as reader:
+        for window in windows:
+            try:
+                comparison = compare_calibrated_threshold_probabilities(
+                    reader, (d for d in decisions if d.as_of < window.test_end),
+                    line=line, train_cutoff=window.train_cutoff, test_cutoff=window.test_cutoff,
+                    labels_as_of=window.labels_as_of, include_fixtures=include_fixtures,
+                    lookback=lookback, min_samples=min_samples, min_train=min_train,
+                    min_calibration=min_calibration,
+                )
+            except ValueError as exc:
+                raise ValueError(f"window starting {window.test_cutoff.isoformat()}: {exc}") from exc
+            folds.append(ThresholdCalibrationFold(window, comparison))
     return WalkForwardThresholdComparison(
         tuple(folds),
         _pool(line, (fold.comparison.empirical for fold in folds)),

@@ -260,6 +260,9 @@ Use `compare_walk_forward_threshold_calibration` with prespecified
 cutoff, refits its classifier and temperature, and scores decisions in
 `[test_cutoff, test_end)`. Test periods are disjoint. A result may enter
 a later training or calibration period only after it becomes available.
+Every fold reads the same committed archive snapshot for a given run.
+A correction imported during evaluation can first affect a later run,
+subject to the fold's original feature and label cutoffs.
 
 The pooled Brier scores and log losses weight each scored player decision
 equally and are accompanied by per-window coverage. Windows with no
