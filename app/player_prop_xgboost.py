@@ -7,7 +7,7 @@ from typing import Iterable
 
 from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets
 from .player_prop_features import FEATURE_VERSION
-from .player_prop_intervals import PlayerInterval, residual_radius
+from .player_prop_intervals import PlayerInterval, mean_interval_score, residual_radius
 from .player_snapshot_store import PlayerSnapshotStore
 
 MODEL_VERSION = "player_prop_xgboost_v1"
@@ -87,6 +87,7 @@ class PlayerIntervalScores:
     radius: float
     intervals: tuple[PlayerInterval, ...]
     observed_coverage: float | None
+    mean_interval_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,7 @@ def compare_boosted_player_intervals(
             ))
         return PlayerIntervalScores(
             radius, tuple(rows), mean(p.covered for p in rows) if rows else None,
+            mean_interval_score(rows, nominal_coverage),
         )
 
     return BoostedPlayerIntervalComparison(

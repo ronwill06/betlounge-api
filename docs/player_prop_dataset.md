@@ -131,6 +131,14 @@ equally. Unlabeled or history-free decisions contribute to the coverage
 counts for diagnosing attrition. If a window lacks eligible residuals, the
 evaluation raises an error identifying that window.
 
+Rolling, walk-forward and boosted interval reports include
+`mean_interval_score`. For nominal coverage `p`, each score is the width
+plus `2 / (1 - p)` times the distance outside the nearest bound. Outcomes
+on or inside the bounds contribute only the width. Lower scores are better
+when comparing the same market, coverage target and held-out decisions.
+Each scored decision has equal weight across windows. The score is null
+when there are no eligible intervals.
+
 ## Empirical threshold backtest
 
 Use `app.player_prop_thresholds.evaluate_empirical_threshold` to score the

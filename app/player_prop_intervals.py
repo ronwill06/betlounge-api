@@ -35,12 +35,32 @@ class PlayerIntervalReport:
     holdout_labeled: int
     intervals: tuple[PlayerInterval, ...]
     observed_coverage: float | None
+    mean_interval_score: float | None = None
+
+
+def _validate_coverage(nominal_coverage: float) -> None:
+    if type(nominal_coverage) not in (float, int) or not 0 < nominal_coverage < 1:
+        raise ValueError("nominal coverage must be strictly between zero and one")
+
+
+def mean_interval_score(
+    intervals: Iterable[PlayerInterval], nominal_coverage: float,
+) -> float | None:
+    """Average interval width plus a penalty for misses on held-out outcomes."""
+    _validate_coverage(nominal_coverage)
+    penalty = 2 / (1 - nominal_coverage)
+    total = 0.0
+    count = 0
+    for interval in intervals:
+        miss = max(interval.lower - interval.actual, interval.actual - interval.upper, 0.0)
+        total += interval.upper - interval.lower + penalty * miss
+        count += 1
+    return total / count if count else None
 
 
 def residual_radius(residuals: Iterable[float], nominal_coverage: float) -> float:
     """Return the finite-sample order statistic for absolute residuals."""
-    if type(nominal_coverage) not in (float, int) or not 0 < nominal_coverage < 1:
-        raise ValueError("nominal coverage must be strictly between zero and one")
+    _validate_coverage(nominal_coverage)
     ordered = sorted(residuals)
     # Apply ceil to the requested decimal coverage without binary rounding.
     rank = ceil((len(ordered) + 1) * Fraction(str(nominal_coverage)))
@@ -89,6 +109,7 @@ def evaluate_rolling_intervals(
     return PlayerIntervalReport(
         train_cutoff, nominal_coverage, radius, count, datasets.test.decisions,
         len(datasets.test.rows), tuple(intervals), observed_coverage,
+        mean_interval_score(intervals, nominal_coverage),
     )
 
 
@@ -118,6 +139,7 @@ class PlayerIntervalWalkForwardReport:
     scored_intervals: int
     observed_coverage: float | None
     mean_width: float | None
+    mean_interval_score: float | None = None
 
 
 def evaluate_walk_forward_intervals(
@@ -158,4 +180,8 @@ def evaluate_walk_forward_intervals(
         scored,
         covered / scored if scored else None,
         total_width / scored if scored else None,
+        mean_interval_score(
+            (interval for fold in folds for interval in fold.report.intervals),
+            nominal_coverage,
+        ),
     )
