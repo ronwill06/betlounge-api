@@ -51,6 +51,9 @@ layer. It provides immutable, increasing snapshot versions, idempotent exact
 retries, conflicting-version rejection, and strict `available_at < as_of`
 selection. A durable implementation should preserve these semantics in a new
 append-only store rather than update historical rows in place.
+The ledger compares provenance and version timestamps as UTC instants.
+Equivalent timestamp representations count as an exact retry when every
+other field matches.
 
 ## Normalization and deduplication
 
