@@ -346,6 +346,10 @@ result contains the insertion status, quote count, availability and mapped-row
 digest. It prints no prices, decisions, credentials or local paths. An exact
 retry is reported as already stored, while a conflicting version fails.
 
+The importer compares capture availability, schedule evidence and tipoff or
+kickoff as UTC instants. Schedule evidence must be available by capture time,
+and the capture must be available strictly before the mapped game starts.
+
 Keep the original authorized payload, mapping work and evidence privately.
 The importer verifies internal consistency and timing. It cannot establish
 source rights, identity mapping, timestamp authenticity or settlement rules.
