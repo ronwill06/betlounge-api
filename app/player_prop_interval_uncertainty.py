@@ -13,6 +13,7 @@ from .player_prop_xgboost import WalkForwardBoostedIntervals, WalkForwardBoosted
 from .probability_metrics import percentile_95
 
 Metric = Literal["interval_score", "mae"]
+Model = Literal["rolling", "ridge", "boosted"]
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,27 @@ def bootstrap_interval_score_difference(
     return _bootstrap_difference(report, "interval_score", resamples, seed)
 
 
+@dataclass(frozen=True)
+class IntervalScoreDifferences:
+    ridge_minus_rolling: IntervalScoreUncertainty
+    boosted_minus_rolling: IntervalScoreUncertainty
+    boosted_minus_ridge: IntervalScoreUncertainty
+
+
+def bootstrap_interval_score_differences(
+    report: WalkForwardBoostedIntervals, *, resamples: int = 2000, seed: int = 0,
+) -> IntervalScoreDifferences:
+    """Estimate three paired score gaps on the same draws of whole test windows."""
+    def gap(model: Model, reference: Model) -> IntervalScoreUncertainty:
+        return _bootstrap_difference(report, "interval_score", resamples, seed, model, reference)
+
+    return IntervalScoreDifferences(
+        ridge_minus_rolling=gap("ridge", "rolling"),
+        boosted_minus_rolling=gap("boosted", "rolling"),
+        boosted_minus_ridge=gap("boosted", "ridge"),
+    )
+
+
 def bootstrap_mae_difference(
     report: WalkForwardBoostedIntervals, *, resamples: int = 2000, seed: int = 0,
 ) -> IntervalScoreUncertainty:
@@ -89,6 +111,7 @@ def bootstrap_mae_difference(
 
 def _bootstrap_difference(
     report: WalkForwardBoostedIntervals, metric: Metric, resamples: int, seed: int,
+    model_name: Model = "boosted", reference_name: Model = "rolling",
 ) -> IntervalScoreUncertainty:
     validated_calibration_windows(fold.window for fold in report.folds)
     coverage = report.folds[0].comparison.nominal_coverage
@@ -97,23 +120,29 @@ def _bootstrap_difference(
         comparison = fold.comparison
         if comparison.nominal_coverage != coverage:
             raise ValueError("all windows must use the same nominal coverage")
-        rolling = comparison.rolling.intervals
-        boosted = comparison.boosted.intervals
-        if len(rolling) != len(boosted) or any(
-            _outcome(a) != _outcome(b) for a, b in zip(rolling, boosted, strict=True)
+        candidate = getattr(comparison, model_name)
+        baseline = getattr(comparison, reference_name)
+        if candidate is None or baseline is None:
+            raise ValueError("ridge intervals required for every window")
+        left, right = candidate.intervals, baseline.intervals
+        if len(left) != len(right) or any(
+            _outcome(a) != _outcome(b) for a, b in zip(left, right, strict=True)
         ):
             raise ValueError("intervals must have paired decisions and outcomes")
-        if not rolling:
+        if not left:
             continue
+        start, end = _utc(fold.window.test_cutoff), _utc(fold.window.test_end)
+        if any(not start <= _utc(row.as_of) < end for row in left):
+            raise ValueError("interval outside its test window")
         if metric == "mae":
-            reference = _center_mae(rolling)
-            model = _center_mae(boosted)
+            model = _center_mae(left)
+            reference = _center_mae(right)
         else:
-            reference = mean_interval_score(rolling, coverage)
-            model = mean_interval_score(boosted, coverage)
+            model = mean_interval_score(left, coverage)
+            reference = mean_interval_score(right, coverage)
         if reference is None or model is None or not isfinite(model - reference):
             raise ValueError("finite MAEs required" if metric == "mae" else "finite interval scores required")
-        blocks.append((len(rolling), model - reference))
+        blocks.append((len(left), model - reference))
 
     return _bootstrap_blocks(blocks, len(report.folds), metric, resamples, seed)
 

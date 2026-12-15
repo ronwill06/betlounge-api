@@ -299,6 +299,16 @@ paired and weights each scored decision equally. Empty windows count toward
 `window_count` only. At least five scored windows are required. The defaults
 are 2,000 draws and seed 0.
 
+Use `app.player_prop_interval_uncertainty.bootstrap_interval_score_differences`
+for all three interval score gaps. It returns `ridge_minus_rolling`,
+`boosted_minus_rolling` and `boosted_minus_ridge`. Negative values favor
+the first model. Each comparison reuses the same seeded window draws and
+recomputes scores from the bounds and outcomes. The forecasts must match
+by player, game, UTC decision instant and outcome within each test period.
+The end of the period is exclusive. Reports without ridge can still use
+the original two-model function. The three percentile ranges are separate
+estimates without adjustment for multiple comparisons.
+
 Use `app.player_prop_interval_uncertainty.bootstrap_mae_difference` on the
 same report for the XGBoost minus rolling MAE gap. It recomputes absolute
 errors from paired forecast centers and frozen outcomes, independent of
@@ -307,7 +317,7 @@ The result identifies the metric as `mae` or `interval_score`. Negative
 MAE differences favor XGBoost. A range spanning zero leaves the direction
 of the improvement uncertain.
 
-Both estimates condition on the existing fits and scored windows. Shared
+These estimates condition on the existing fits and scored windows. Shared
 players and overlapping training histories can make windows dependent and
 the interval too narrow.
 
