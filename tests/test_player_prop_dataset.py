@@ -1403,6 +1403,47 @@ def test_player_quote_import_requires_pregame_identity_and_matching_fixture_prov
         normalize_player_prop_capture(manifest, [row], decisions=[d, conflict], settlement_rules_uri=rules)
 
 
+def test_player_quote_import_accepts_equivalent_schedule_instants(prop_capture):
+    manifest, row, decision = prop_capture
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    captured_at = first.replace(minute=40)
+    start = second.replace(minute=20)
+    mapped = replace(decision, target_start=start, as_of=start, schedule_available_at=captured_at)
+    other_player = replace(mapped, player_id="another-player", target_start=start.astimezone(timezone.utc))
+    row = {**row, "quoted_at": (captured_at - timedelta(minutes=1)).isoformat()}
+    manifest = replace(manifest, observed_at=captured_at, available_at=captured_at,
+                       content_sha256=sha256_rows([row]))
+    batch = normalize_player_prop_capture(
+        manifest, [row], decisions=[mapped, other_player], settlement_rules_uri="fixture://rules",
+    )
+    quote, = batch.quotes
+    assert quote.player_id == mapped.player_id
+    assert quote.available_at is captured_at
+
+
+@pytest.mark.parametrize("case", ["future_schedule", "postgame_capture"])
+def test_player_quote_import_rejects_late_instants_in_repeated_hour(prop_capture, case):
+    manifest, row, decision = prop_capture
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    if case == "future_schedule":
+        captured_at, evidence_at, start = first, second.replace(minute=10), second.replace(minute=45)
+        match = "verified pregame"
+    else:
+        captured_at, evidence_at, start = second.replace(minute=15), first.replace(minute=5), first.replace(minute=45)
+        match = "before game start"
+    mapped = replace(decision, target_start=start, as_of=start, schedule_available_at=evidence_at)
+    quoted_at = captured_at.astimezone(timezone.utc) - timedelta(minutes=1)
+    row = {**row, "quoted_at": quoted_at.isoformat()}
+    manifest = replace(manifest, observed_at=captured_at, available_at=captured_at,
+                       content_sha256=sha256_rows([row]))
+    with pytest.raises(ValueError, match=match):
+        normalize_player_prop_capture(
+            manifest, [row], decisions=[mapped], settlement_rules_uri="fixture://rules",
+        )
+
+
 def test_player_quote_import_checks_digest_and_duplicate_prices(prop_capture):
     manifest, row, d = prop_capture
     options = dict(decisions=[d], settlement_rules_uri="fixture://rules")

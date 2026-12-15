@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping
 
 from .historical_ingestion import SourceSnapshot, _nonempty, _number, _timestamp, sha256_rows
-from .player_prop_dataset import PlayerDecision
+from .player_prop_dataset import PlayerDecision, _utc
 from .player_prop_market_benchmark import PlayerPropQuote
 
 DATASET = "player_prop_quotes"
@@ -39,13 +39,14 @@ def normalize_player_prop_capture(
     if sha256_rows(rows) != manifest.content_sha256:
         raise ValueError("snapshot content digest does not match supplied rows")
 
+    capture_time = _utc(manifest.available_at)
     games: dict[str, tuple[str, datetime]] = {}
     targets: set[tuple[str, str, str]] = set()
     for decision in decisions:
         if (decision.is_fixture != manifest.is_fixture
-                or decision.schedule_available_at > manifest.available_at):
+                or _utc(decision.schedule_available_at) > capture_time):
             continue
-        game = (decision.sport, decision.target_start)
+        game = (decision.sport, _utc(decision.target_start))
         if games.setdefault(decision.game_id, game) != game:
             raise ValueError("conflicting target schedules in quote mapping")
         targets.add((decision.game_id, decision.player_id, decision.market))
@@ -60,7 +61,7 @@ def normalize_player_prop_capture(
         )
         if (game_id, player_id, market) not in targets or games[game_id][0] != sport:
             raise ValueError("quote requires verified pregame game, player and market mapping")
-        if manifest.available_at >= games[game_id][1]:
+        if capture_time >= games[game_id][1]:
             raise ValueError("quote capture must be available before game start")
 
         quote = PlayerPropQuote(
