@@ -34,6 +34,14 @@ Schedule checks, label cutoffs and partition boundaries compare UTC
 instants. The repeated local hour when daylight saving time ends can
 contain two different decisions with the same clock time.
 
+For walk-forward rolling intervals, boosted intervals and threshold calibration,
+provide the full decision schedule. Each test window must include all supplied
+decisions for a game or none of them. A decision exactly at the end belongs
+outside the window. If another player in that game has a decision inside,
+the evaluator rejects the window before scoring it. Choose boundaries between
+games. Later decision metadata is used only to check the split, and later
+decisions never enter that fold's training, calibration or test rows.
+
 Each row keeps the original decision, versioned pregame feature vector, full
 normalized outcome and optional opportunity observations (including manifest
 identifiers and availability evidence), and the partition label cutoff.

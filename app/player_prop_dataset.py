@@ -96,6 +96,16 @@ def select_decision_window(
     }
 
 
+def walk_forward_decisions(
+    decisions: tuple[PlayerDecision, ...], *, test_start: datetime, test_end: datetime,
+) -> tuple[PlayerDecision, ...]:
+    """Check whole games before dropping later decisions and retaining prior history."""
+    start = _utc(test_start)
+    holdout, _ = select_decision_window(decisions, start=start, end=test_end)
+    history = tuple(d for d in decisions if _utc(d.as_of) < start)
+    return history + holdout
+
+
 @dataclass(frozen=True)
 class PlayerTrainingRow:
     decision: PlayerDecision

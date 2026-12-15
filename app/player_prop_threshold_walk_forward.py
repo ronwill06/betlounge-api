@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, _utc
+from .player_prop_dataset import PlayerDecision, _utc, walk_forward_decisions
 from .player_prop_thresholds import (
     ThresholdCalibrationComparison, ThresholdEvaluation,
     compare_calibrated_threshold_probabilities,
@@ -84,10 +84,12 @@ def compare_walk_forward_threshold_calibration(
     folds = []
     with store.read_snapshot() as reader:
         for window in windows:
-            end = _utc(window.test_end)
             try:
+                fold_decisions = walk_forward_decisions(
+                    decisions, test_start=window.test_cutoff, test_end=window.test_end,
+                )
                 comparison = compare_calibrated_threshold_probabilities(
-                    reader, (d for d in decisions if _utc(d.as_of) < end),
+                    reader, fold_decisions,
                     line=line, train_cutoff=window.train_cutoff, test_cutoff=window.test_cutoff,
                     labels_as_of=window.labels_as_of, include_fixtures=include_fixtures,
                     lookback=lookback, min_samples=min_samples, min_train=min_train,

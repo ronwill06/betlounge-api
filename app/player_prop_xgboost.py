@@ -5,7 +5,9 @@ from datetime import datetime
 from statistics import mean
 from typing import Iterable, Sequence
 
-from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets
+from .player_prop_dataset import (
+    PlayerDecision, _utc, build_chronological_datasets, walk_forward_decisions,
+)
 from .player_prop_features import FEATURE_VERSION
 from .player_prop_intervals import (
     PlayerInterval, interval_miss_counts, mean_interval_score, residual_radius,
@@ -208,10 +210,12 @@ def compare_walk_forward_boosted_intervals(
     folds = []
     with store.read_snapshot() as reader:
         for window in windows:
-            end = _utc(window.test_end)
             try:
+                fold_decisions = walk_forward_decisions(
+                    decisions, test_start=window.test_cutoff, test_end=window.test_end,
+                )
                 comparison = compare_boosted_player_intervals(
-                    reader, (d for d in decisions if _utc(d.as_of) < end),
+                    reader, fold_decisions,
                     train_cutoff=window.train_cutoff, test_cutoff=window.test_cutoff,
                     labels_as_of=window.labels_as_of, nominal_coverage=nominal_coverage,
                     include_fixtures=include_fixtures, lookback=lookback, recent=recent,
