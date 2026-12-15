@@ -1,4 +1,4 @@
-"""Compare a fixed boosted player-outcome model with the rolling mean."""
+"""Compare fixed boosted and ridge player-outcome models with the rolling mean."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,6 +24,7 @@ class BoostedPlayerPrediction:
     actual: float
     rolling: float
     boosted: float
+    ridge: float | None = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,8 @@ class BoostedPlayerReport:
     boosted_mae: float | None
     model_version: str = MODEL_VERSION
     feature_version: str = FEATURE_VERSION
+    ridge_mae: float | None = None
+    ridge_model_version: str = "player_prop_ridge_v1"
 
 
 def compare_boosted_player_outcomes(
@@ -52,16 +55,32 @@ def compare_boosted_player_outcomes(
     )
     train = tuple(r for r in datasets.train.rows if r.features.outcome_mean is not None)
     holdout = tuple(r for r in datasets.test.rows if r.features.outcome_mean is not None)
-    predictions = _fit_and_predict(train, holdout, min_train=min_train)
+    predictions = _fit_and_predict(train, holdout, min_train=min_train, include_ridge=True)
 
     return BoostedPlayerReport(
         len(train), datasets.test.decisions, len(datasets.test.rows), predictions,
         mean(abs(p.actual - p.rolling) for p in predictions) if predictions else None,
         mean(abs(p.actual - p.boosted) for p in predictions) if predictions else None,
+        ridge_mae=mean(abs(p.actual - p.ridge) for p in predictions) if predictions else None,
     )
 
 
-def _fit_and_predict(train, holdout, *, min_train):
+def _ridge_predictions(x_train, y_train, x_test):
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    model = make_pipeline(
+        SimpleImputer(strategy="median", keep_empty_features=True, add_indicator=True),
+        StandardScaler(),
+        Ridge(alpha=1.0, solver="svd"),
+    )
+    model.fit(x_train, y_train)
+    return tuple(map(float, model.predict(x_test)))
+
+
+def _fit_and_predict(train, holdout, *, min_train, include_ridge=False):
     import numpy as np
     from xgboost import XGBRegressor
 
@@ -81,10 +100,13 @@ def _fit_and_predict(train, holdout, *, min_train):
         learning_rate=0.05, min_child_weight=2, reg_lambda=1,
         tree_method="hist", random_state=42, n_jobs=1,
     )
-    model.fit(matrix(train), np.asarray([r.outcome.value for r in train]))
+    x_train, x_test = matrix(train), matrix(holdout)
+    y_train = np.asarray([r.outcome.value for r in train])
+    model.fit(x_train, y_train)
+    ridge = _ridge_predictions(x_train, y_train, x_test) if include_ridge else (None,) * len(holdout)
     return tuple(BoostedPlayerPrediction(
-        row.decision, row.outcome.value, row.features.outcome_mean, float(estimate),
-    ) for row, estimate in zip(holdout, model.predict(matrix(holdout)), strict=True))
+        row.decision, row.outcome.value, row.features.outcome_mean, float(estimate), linear,
+    ) for row, estimate, linear in zip(holdout, model.predict(x_test), ridge, strict=True))
 
 
 @dataclass(frozen=True)

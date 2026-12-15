@@ -216,18 +216,24 @@ forecasts that assign zero probability to both over and under are counted
 separately and excluded from both sets of scores. The two scores use exactly
 the same eligible results. Absent or stale quotes reduce coverage.
 
-### Gradient-boosted point baseline
+### Player point forecast baselines
 
 Call `app.player_prop_xgboost.compare_boosted_player_outcomes` from the
-offline research environment. The fixed XGBoost regressor takes versioned
-pregame numeric features and fits outcome labels visible before the
-training cutoff. Missing inputs go to the model as missing values. The
-comparison requires rolling outcome history in each scored game so both
-models share the same holdout. It reports common-game MAE, training count,
-holdout coverage and model and feature versions.
+offline research environment. It compares the rolling mean, ridge regression
+and XGBoost on the same labeled holdout games with rolling history. Both
+fitted models use the same versioned pregame inputs and training labels
+visible before the training cutoff. The report includes per-game forecasts,
+each model's MAE, training count, holdout coverage and model and feature versions.
 
-The configuration uses a fixed seed and one CPU worker. No parameters are
-selected using the holdout. The output is an unrestricted point estimate.
+XGBoost handles missing values directly and uses a fixed seed and one CPU
+worker. Ridge (`player_prop_ridge_v1`) fills missing values with training
+medians (zero for entirely missing columns), adds indicators for features
+with missing training values and standardizes inputs. The pipeline learns
+these transformations on training rows only and uses a fixed penalty
+(`alpha=1`). The report leaves `ridge_mae` unset when no games are scored.
+
+No parameters are selected using the holdout. Point estimates are unrestricted.
+The interval comparison still uses only the rolling mean and XGBoost.
 Threshold probabilities use the separate classifier below. Real-data model
 validation remains open.
 
