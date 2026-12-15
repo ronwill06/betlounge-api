@@ -40,9 +40,10 @@ def _identifier(value: object, field: str) -> str:
     return text
 
 
-def _aware(value: datetime, field: str) -> None:
+def _aware(value: datetime, field: str) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field} must be a timezone-aware datetime")
+    return value.astimezone(timezone.utc)
 
 
 def _timestamp(value: object, field: str) -> datetime:
@@ -157,12 +158,12 @@ class SourceSnapshot:
             raise ValueError("availability_basis must be an AvailabilityBasis")
         if not isinstance(self.is_fixture, bool):
             raise ValueError("is_fixture must be a boolean")
-        _aware(self.observed_at, "observed_at")
-        _aware(self.available_at, "available_at")
-        if self.available_at > self.observed_at:
+        observed_at = _aware(self.observed_at, "observed_at")
+        available_at = _aware(self.available_at, "available_at")
+        if available_at > observed_at:
             raise ValueError("available_at cannot be later than observed_at")
         if self.availability_basis is AvailabilityBasis.FIRST_OBSERVED_AT:
-            if self.available_at != self.observed_at:
+            if available_at != observed_at:
                 raise ValueError("first-observed availability must equal observed_at")
         if self.availability_basis is AvailabilityBasis.FIXTURE_DECLARED and not self.is_fixture:
             raise ValueError("fixture-declared availability requires is_fixture=True")
@@ -222,12 +223,12 @@ class NormalizedObservation:
             "content_sha256",
         ):
             _nonempty(getattr(self, field), field)
-        _aware(self.game_start, "game_start")
-        _aware(self.observed_at, "observed_at")
-        _aware(self.available_at, "available_at")
-        if self.available_at < self.game_start:
+        game_start = _aware(self.game_start, "game_start")
+        observed_at = _aware(self.observed_at, "observed_at")
+        available_at = _aware(self.available_at, "available_at")
+        if available_at < game_start:
             raise ValueError("outcomes cannot be available before game_start")
-        if self.available_at > self.observed_at:
+        if available_at > observed_at:
             raise ValueError("available_at cannot be later than observed_at")
         if not _SHA256.fullmatch(self.content_sha256):
             raise ValueError("content_sha256 must be a lowercase SHA-256 digest")
@@ -238,7 +239,7 @@ class NormalizedObservation:
         if not isinstance(self.is_fixture, bool):
             raise ValueError("is_fixture must be a boolean")
         if self.availability_basis is AvailabilityBasis.FIRST_OBSERVED_AT:
-            if self.available_at != self.observed_at:
+            if available_at != observed_at:
                 raise ValueError("first-observed availability must equal observed_at")
         if self.availability_basis is AvailabilityBasis.FIXTURE_DECLARED:
             if not self.is_fixture:
@@ -736,10 +737,7 @@ class SnapshotLedger:
         include_fixtures: bool = False,
     ) -> Iterator[list[NormalizedObservation]]:
         """Replay a stream once for ascending cutoffs, yielding independent views."""
-        cutoffs = tuple(cutoffs)
-        for cutoff in cutoffs:
-            _aware(cutoff, "as_of")
-        cutoffs = tuple(cutoff.astimezone(timezone.utc) for cutoff in cutoffs)
+        cutoffs = tuple(_aware(cutoff, "as_of") for cutoff in cutoffs)
         if any(earlier > later for earlier, later in zip(cutoffs, cutoffs[1:])):
             raise ValueError("cutoffs must be in ascending order")
         entries = iter(sorted(
