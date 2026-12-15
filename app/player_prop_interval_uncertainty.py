@@ -1,14 +1,17 @@
-"""Paired window bootstrap for held-out player-prop interval scores."""
+"""Paired window bootstrap for held-out player-prop interval and point errors."""
 
 from dataclasses import dataclass
 from math import isfinite
 from random import Random
+from typing import Literal
 
 from .player_prop_dataset import _utc
 from .player_prop_intervals import PlayerInterval, mean_interval_score
 from .player_prop_threshold_walk_forward import validated_calibration_windows
-from .player_prop_xgboost import WalkForwardBoostedIntervals
+from .player_prop_xgboost import WalkForwardBoostedIntervals, _center_mae
 from .probability_metrics import percentile_95
+
+Metric = Literal["interval_score", "mae"]
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,7 @@ class IntervalScoreUncertainty:
     difference: float
     lower: float
     upper: float
+    metric: Metric = "interval_score"
 
 
 def _outcome(row: PlayerInterval):
@@ -31,6 +35,19 @@ def bootstrap_interval_score_difference(
     report: WalkForwardBoostedIntervals, *, resamples: int = 2000, seed: int = 0,
 ) -> IntervalScoreUncertainty:
     """Estimate the boosted-minus-rolling mean score gap, conditional on scored windows."""
+    return _bootstrap_difference(report, "interval_score", resamples, seed)
+
+
+def bootstrap_mae_difference(
+    report: WalkForwardBoostedIntervals, *, resamples: int = 2000, seed: int = 0,
+) -> IntervalScoreUncertainty:
+    """Estimate the boosted-minus-rolling MAE gap in the outcome's original units."""
+    return _bootstrap_difference(report, "mae", resamples, seed)
+
+
+def _bootstrap_difference(
+    report: WalkForwardBoostedIntervals, metric: Metric, resamples: int, seed: int,
+) -> IntervalScoreUncertainty:
     if type(resamples) is not int or resamples < 200 or type(seed) is not int:
         raise ValueError("use at least 200 resamples and an integer seed")
     validated_calibration_windows(fold.window for fold in report.folds)
@@ -48,10 +65,14 @@ def bootstrap_interval_score_difference(
             raise ValueError("intervals must have paired decisions and outcomes")
         if not rolling:
             continue
-        reference = mean_interval_score(rolling, coverage)
-        model = mean_interval_score(boosted, coverage)
+        if metric == "mae":
+            reference = _center_mae(rolling)
+            model = _center_mae(boosted)
+        else:
+            reference = mean_interval_score(rolling, coverage)
+            model = mean_interval_score(boosted, coverage)
         if reference is None or model is None or not isfinite(model - reference):
-            raise ValueError("finite interval scores required")
+            raise ValueError("finite MAEs required" if metric == "mae" else "finite interval scores required")
         blocks.append((len(rolling), model - reference))
 
     if len(blocks) < 5:
@@ -65,5 +86,5 @@ def bootstrap_interval_score_difference(
     draws = [pooled_gap(rng.choices(blocks, k=len(blocks))) for _ in range(resamples)]
     return IntervalScoreUncertainty(
         len(report.folds), len(blocks), sum(size for size, _ in blocks),
-        resamples, seed, pooled_gap(blocks), *percentile_95(draws),
+        resamples, seed, pooled_gap(blocks), *percentile_95(draws), metric=metric,
     )
