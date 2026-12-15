@@ -1,9 +1,13 @@
 """Shared scoring for binary probability forecasts."""
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from math import isfinite, log
 from statistics import quantiles
 from typing import Iterable
+
+
+_DECILE_EDGES = tuple(index / 10 for index in range(11))
 
 
 @dataclass(frozen=True)
@@ -25,13 +29,18 @@ class CalibrationBin:
 
 def calibration_bins(forecasts: Iterable[tuple[float, int]]) -> tuple[CalibrationBin, ...]:
     """Summarize fixed probability deciles, including empty bins."""
-    forecasts = tuple(forecasts)
+    grouped: list[list[tuple[float, int]]] = [[] for _ in _DECILE_EDGES[1:]]
+    for probability, label in forecasts:
+        if not isfinite(probability) or not 0 <= probability <= 1 or label not in (0, 1):
+            raise ValueError("invalid evaluation data")
+        index = bisect_right(_DECILE_EDGES, probability, lo=1, hi=len(_DECILE_EDGES) - 1) - 1
+        grouped[index].append((probability, label))
+
     bins = []
-    for i in range(10):
-        values = [(p, y) for p, y in forecasts if min(9, int(p * 10)) == i]
+    for index, values in enumerate(grouped):
         count = len(values)
         bins.append(CalibrationBin(
-            i / 10, (i + 1) / 10, count,
+            _DECILE_EDGES[index], _DECILE_EDGES[index + 1], count,
             sum(p for p, _ in values) / count if count else None,
             sum(y for _, y in values) / count if count else None,
         ))
