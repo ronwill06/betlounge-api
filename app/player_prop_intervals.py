@@ -161,18 +161,25 @@ class PlayerIntervalWalkForwardReport:
     above_count: int = 0
 
 
+def validated_interval_windows(
+    windows: Iterable[PlayerIntervalWindow],
+) -> tuple[PlayerIntervalWindow, ...]:
+    """Validate UTC test periods that start at the model fitting cutoff."""
+    windows = tuple(windows)
+    if not windows:
+        raise ValueError("at least one interval window is required")
+    if any(_utc(a.test_end) > _utc(b.train_cutoff) for a, b in zip(windows, windows[1:])):
+        raise ValueError("interval test windows must be ordered and disjoint")
+    return windows
+
+
 def evaluate_walk_forward_intervals(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
     windows: Iterable[PlayerIntervalWindow], nominal_coverage: float = 0.8,
     include_fixtures: bool = False, lookback: int = 20,
 ) -> PlayerIntervalWalkForwardReport:
     """Fit each fold's radius and pool scores from one committed archive view."""
-    windows = tuple(windows)
-    if not windows:
-        raise ValueError("at least one interval window is required")
-    if any(_utc(a.test_end) > _utc(b.train_cutoff) for a, b in zip(windows, windows[1:])):
-        raise ValueError("interval test windows must be ordered and disjoint")
-
+    windows = validated_interval_windows(windows)
     decisions = tuple(decisions)
     folds = []
     with store.read_snapshot() as reader:

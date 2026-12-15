@@ -10,7 +10,8 @@ from .player_prop_dataset import (
 )
 from .player_prop_features import FEATURE_VERSION
 from .player_prop_intervals import (
-    PlayerInterval, interval_miss_counts, mean_interval_score, residual_radius,
+    PlayerInterval, PlayerIntervalWindow, interval_miss_counts, mean_interval_score,
+    residual_radius, validated_interval_windows,
 )
 from .player_prop_threshold_walk_forward import ThresholdCalibrationWindow, validated_calibration_windows
 from .player_snapshot_store import PlayerSnapshotStore
@@ -62,6 +63,59 @@ def compare_boosted_player_outcomes(
         mean(abs(p.actual - p.rolling) for p in predictions) if predictions else None,
         mean(abs(p.actual - p.boosted) for p in predictions) if predictions else None,
         ridge_mae=mean(abs(p.actual - p.ridge) for p in predictions) if predictions else None,
+    )
+
+
+@dataclass(frozen=True)
+class BoostedOutcomeFold:
+    window: PlayerIntervalWindow
+    comparison: BoostedPlayerReport
+
+
+@dataclass(frozen=True)
+class WalkForwardBoostedOutcomes:
+    folds: tuple[BoostedOutcomeFold, ...]
+    holdout_decisions: int
+    holdout_labeled: int
+    scored_decisions: int
+    rolling_mae: float | None
+    ridge_mae: float | None
+    boosted_mae: float | None
+
+
+def compare_walk_forward_boosted_outcomes(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    windows: Iterable[PlayerIntervalWindow], include_fixtures: bool = False,
+    lookback: int = 20, recent: int = 5, min_train: int = 30,
+) -> WalkForwardBoostedOutcomes:
+    """Refit at each cutoff and weight every scored decision equally across folds."""
+    windows = validated_interval_windows(windows)
+    decisions = tuple(decisions)
+    folds = []
+    with store.read_snapshot() as reader:
+        for window in windows:
+            try:
+                fold_decisions = walk_forward_decisions(
+                    decisions, test_start=window.train_cutoff, test_end=window.test_end,
+                )
+                comparison = compare_boosted_player_outcomes(
+                    reader, fold_decisions, train_cutoff=window.train_cutoff,
+                    labels_as_of=window.labels_as_of, include_fixtures=include_fixtures,
+                    lookback=lookback, recent=recent, min_train=min_train,
+                )
+            except ValueError as exc:
+                raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
+            folds.append(BoostedOutcomeFold(window, comparison))
+
+    rows = tuple(p for fold in folds for p in fold.comparison.predictions)
+    return WalkForwardBoostedOutcomes(
+        tuple(folds),
+        sum(f.comparison.holdout_decisions for f in folds),
+        sum(f.comparison.holdout_labeled for f in folds),
+        len(rows),
+        rolling_mae=mean(abs(p.actual - p.rolling) for p in rows) if rows else None,
+        ridge_mae=mean(abs(p.actual - p.ridge) for p in rows) if rows else None,
+        boosted_mae=mean(abs(p.actual - p.boosted) for p in rows) if rows else None,
     )
 
 

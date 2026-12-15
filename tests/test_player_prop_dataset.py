@@ -41,7 +41,7 @@ from app.player_prop_thresholds import (
 )
 from app.player_prop_xgboost import (
     compare_boosted_player_intervals, compare_boosted_player_outcomes,
-    compare_walk_forward_boosted_intervals,
+    compare_walk_forward_boosted_intervals, compare_walk_forward_boosted_outcomes,
 )
 from app.player_prop_threshold_walk_forward import (
     ThresholdCalibrationWindow, WalkForwardThresholdComparison,
@@ -519,6 +519,9 @@ def test_interval_rejects_insufficient_residuals_and_invalid_coverage(store):
 
 
 @pytest.mark.parametrize("evaluate, options", [
+    (compare_walk_forward_boosted_outcomes, dict(
+        windows=[PlayerIntervalWindow(day(8), day(11), day(12))], min_train=3,
+    )),
     (evaluate_walk_forward_intervals, dict(
         windows=[PlayerIntervalWindow(day(8), day(11), day(12))], nominal_coverage=0.5,
     )),
@@ -1064,6 +1067,54 @@ def test_ridge_fits_preprocessing_only_on_training_games(store):
     empty = compare_boosted_player_outcomes(store, decisions[:3], **options)
     assert empty.predictions == ()
     assert empty.ridge_mae is None
+
+
+def test_walk_forward_outcomes_refit_and_pool_by_scored_decision(store):
+    for i, minutes in enumerate((10, 20, 30, 40, 60, 35)):
+        append_nba(store, i, day(i), 10, version=i + 1, available=day(i + 0.2),
+                   minutes=minutes)
+    decisions = [replace(decision(i, day(i)), market="minutes") for i in range(7)]
+    windows = (
+        PlayerIntervalWindow(day(3), day(4), day(7)),
+        PlayerIntervalWindow(day(4), day(6), day(6)),
+        PlayerIntervalWindow(day(6), day(7), day(7)),
+    )
+    options = dict(include_fixtures=True, min_train=2, lookback=1, recent=1)
+    result = compare_walk_forward_boosted_outcomes(
+        store, iter(decisions), windows=iter(windows), **options,
+    )
+    first, second, empty = (fold.comparison for fold in result.folds)
+    assert [first.train_count, second.train_count, empty.train_count] == [2, 3, 5]
+    assert (result.holdout_decisions, result.holdout_labeled, result.scored_decisions) == (4, 3, 3)
+    assert empty.predictions == ()
+    rows = first.predictions + second.predictions
+    assert [p.decision for p in rows] == decisions[3:6]
+    # The second fit includes game 3, changing the intercept and both slopes.
+    assert [p.ridge for p in rows] == pytest.approx([37, 30 + 120 / 7, 30 + 240 / 7])
+    for model in ("rolling", "ridge", "boosted"):
+        expected = sum(abs(p.actual - getattr(p, model)) for p in rows) / 3
+        assert getattr(result, model + "_mae") == pytest.approx(expected)
+
+    # Only the first scoring cutoff can see its correction. No fit can see either.
+    append_nba(store, 3, day(3), 10, version=7, available=day(6.5), minutes=25)
+    append_nba(store, 5, day(5), 10, version=8, available=day(6.6), minutes=15)
+    revised = compare_walk_forward_boosted_outcomes(store, decisions, windows=windows, **options)
+    assert revised.folds[0].comparison.predictions == (replace(rows[0], actual=25),)
+    assert revised.folds[1:] == result.folds[1:]
+
+    unscored = compare_walk_forward_boosted_outcomes(store, decisions, windows=windows[-1:], **options)
+    assert unscored.scored_decisions == 0
+    assert unscored.rolling_mae is unscored.ridge_mae is unscored.boosted_mae is None
+
+
+def test_walk_forward_outcomes_reject_invalid_schedules_and_sparse_fits(store):
+    window = PlayerIntervalWindow(day(3), day(5), day(6))
+    with pytest.raises(ValueError, match="at least one"):
+        compare_walk_forward_boosted_outcomes(store, (), windows=[])
+    with pytest.raises(ValueError, match="disjoint"):
+        compare_walk_forward_boosted_outcomes(store, (), windows=[window, window])
+    with pytest.raises(ValueError, match="window starting .*insufficient labeled"):
+        compare_walk_forward_boosted_outcomes(store, (), windows=[window])
 
 
 def test_boosted_player_outcomes_require_enough_labeled_history(store):
