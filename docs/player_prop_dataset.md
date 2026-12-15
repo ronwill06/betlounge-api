@@ -139,6 +139,11 @@ when comparing the same market, coverage target and held-out decisions.
 Each scored decision has equal weight across windows. The score is null
 when there are no eligible intervals.
 
+The same reports count scored outcomes strictly below the lower bound
+(`below_count`) and strictly above the upper bound (`above_count`).
+Both endpoints count as covered. Walk-forward totals sum the counts across
+test windows. Empty cohorts have zero misses and null observed coverage.
+
 ## Empirical threshold backtest
 
 Use `app.player_prop_thresholds.evaluate_empirical_threshold` to score the

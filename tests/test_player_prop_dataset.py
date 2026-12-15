@@ -456,6 +456,7 @@ def test_interval_radius_and_coverage_use_disjoint_periods(store):
     assert initial.radius == 20
     assert (initial.holdout_decisions, initial.holdout_labeled) == (3, 2)
     assert initial.observed_coverage == 0.5
+    assert (initial.below_count, initial.above_count) == (0, 1)
     assert initial.mean_interval_score == 60
     a, b = initial.intervals
     assert (a.center, a.lower, a.upper, a.covered) == (20, 0, 40, False)
@@ -468,6 +469,7 @@ def test_interval_radius_and_coverage_use_disjoint_periods(store):
     assert revised.radius == initial.radius
     assert revised.intervals == (replace(a, actual=40), b)
     assert revised.observed_coverage == 1.0
+    assert (revised.below_count, revised.above_count) == (0, 0)
     assert revised.mean_interval_score == 40
 
 
@@ -481,6 +483,23 @@ def test_interval_abstains_when_holdout_has_no_history(store):
     assert report.intervals == ()
     assert report.observed_coverage is None
     assert report.mean_interval_score is None
+    assert (report.below_count, report.above_count) == (0, 0)
+
+
+@pytest.mark.parametrize(("actual", "below", "above"), [
+    (14, 1, 0), (15, 0, 0), (35, 0, 0), (36, 0, 1),
+])
+def test_interval_misses_exclude_both_endpoints(store, actual, below, above):
+    for game, points in enumerate([20, 30, actual]):
+        append_nba(store, game, day(game), points, version=game + 1, available=day(game + 0.2))
+    report = evaluate_rolling_intervals(
+        store, [decision(i, day(i)) for i in range(3)], train_cutoff=day(2),
+        labels_as_of=day(3), nominal_coverage=0.5, include_fixtures=True,
+    )
+    interval, = report.intervals
+    assert (interval.lower, interval.upper) == (15, 35)
+    assert (report.below_count, report.above_count) == (below, above)
+    assert report.observed_coverage == 1 - below - above
 
 
 def test_interval_rejects_insufficient_residuals_and_invalid_coverage(store):
@@ -519,6 +538,9 @@ def test_interval_walk_forward_refits_and_pools_disjoint_windows(store):
     assert first.mean_interval_score == 90
     assert second.mean_interval_score == pytest.approx(350 / 3)
     assert report.mean_interval_score == 106
+    assert (first.below_count, first.above_count) == (1, 1)
+    assert (second.below_count, second.above_count) == (0, 1)
+    assert (report.below_count, report.above_count) == (1, 2)
 
     # A late scoring correction changes labels in the first fold view,
     # without altering any earlier bound or the next fold's fitted radius.
@@ -530,6 +552,7 @@ def test_interval_walk_forward_refits_and_pools_disjoint_windows(store):
     assert revised.folds[0].report.intervals[0] == replace(first.intervals[0], actual=40)
     assert revised.folds[1] == report.folds[1]
     assert revised.observed_coverage == pytest.approx(3 / 5)
+    assert (revised.below_count, revised.above_count) == (1, 1)
 
 
 def test_interval_walk_forward_reads_one_archive_view_during_a_correction(store, monkeypatch):
@@ -998,6 +1021,8 @@ def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(s
         ]
         assert result.observed_coverage == sum(row.covered for row in result.intervals) / 2
         assert result.mean_interval_score == mean_interval_score(result.intervals, 0.5)
+        assert result.below_count == sum(row.actual < row.lower for row in result.intervals)
+        assert result.above_count == sum(row.actual > row.upper for row in result.intervals)
         assert result.intervals[0].upper - result.intervals[0].lower == pytest.approx(2 * result.radius)
 
     append_nba(store, 4, day(4), 100, version=11, available=day(11))
