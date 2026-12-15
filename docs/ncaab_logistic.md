@@ -20,8 +20,9 @@ existing FastAPI routes do not depend on these packages at runtime.
 Use `build_train_test_datasets` with the immutable game snapshot ledger,
 independently timestamped box snapshots, one explicit pregame Decision per
 game, a training cutoff, and a later label cutoff. Replay the schedule
-ledger once per distinct decision time. Each row's Elo baseline probability and Elo
-difference feature use the same pregame forecast. The training cutoff freezes
+ledger once per distinct decision time. Games in the same season at that
+cutoff share a target Elo replay. Each row's Elo baseline probability and
+Elo difference feature use the same pregame forecast. The training cutoff freezes
 training labels, and later corrections cannot retrospectively change the fit. Holdout
 labels use the later cutoff. Missing schedules, labels, and inconsistent
 identities are counted separately in each Dataset. Inspect coverage before

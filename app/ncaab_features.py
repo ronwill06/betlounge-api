@@ -142,23 +142,24 @@ def build_features(
     include_fixtures: bool = False,
 ) -> MatchupFeatures:
     """Use only same-season results and box revisions strictly before decision time."""
-    features, _ = _build_features_and_elo(
+    return _build_features(
         history, boxes, game, as_of=as_of, lookback=lookback, config=config,
         include_fixtures=include_fixtures,
     )
-    return features
 
 
-def _build_features_and_elo(
+def _build_features(
     history: Iterable[FinalResult], boxes: Iterable[BoxSnapshot], game: Game, *,
     as_of: datetime, lookback: int, config: EloConfig, include_fixtures: bool,
-) -> tuple[MatchupFeatures, WinForecast]:
+    elo: WinForecast | None = None,
+) -> MatchupFeatures:
     if type(lookback) is not int or lookback < 1:
         raise ValueError("lookback must be positive")
     cutoff, target_tipoff = _utc(as_of), _utc(game.start)
     history = tuple(history)
-    elo = forecast(history, game, as_of=cutoff, config=config,
-                   include_fixtures=include_fixtures)
+    if elo is None:
+        elo = forecast(history, game, as_of=cutoff, config=config,
+                       include_fixtures=include_fixtures)
     results = [r for r in visible_results(history, as_of=cutoff,
                                          include_fixtures=include_fixtures)
                if r.game.season == game.season and _utc(r.game.start) < cutoff
@@ -228,6 +229,5 @@ def _build_features_and_elo(
             *_box_features(matched),
         )
 
-    features = MatchupFeatures(game.game_id, as_of, team(game.home_id), team(game.away_id),
-                               elo.home_rating - elo.away_rating, game.neutral_site)
-    return features, elo
+    return MatchupFeatures(game.game_id, as_of, team(game.home_id), team(game.away_id),
+                           elo.home_rating - elo.away_rating, game.neutral_site)

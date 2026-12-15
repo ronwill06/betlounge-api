@@ -5,8 +5,8 @@ from itertools import groupby
 from math import isfinite
 from typing import Iterable
 
-from .ncaab_features import BoxSnapshot, FEATURE_VERSION, _build_features_and_elo
-from .ncaab_forecasting import EloConfig, visible_results
+from .ncaab_features import BoxSnapshot, FEATURE_VERSION, _build_features
+from .ncaab_forecasting import EloConfig, forecast_many, visible_results
 from .ncaab_ingestion import Snapshot, _aware as _utc, materialize
 from .probability_metrics import Metrics, metrics
 
@@ -84,6 +84,7 @@ def build_dataset(
             raise ValueError("duplicate game or decision at/after label cutoff")
         view = materialize(snapshots, as_of=cutoff, include_fixtures=include_fixtures)
         schedule = {game.game_id: game for game in view.games}
+        eligible = []
         for decision in batch:
             if decision.game_id in seen:
                 raise ValueError("duplicate game or decision at/after label cutoff")
@@ -99,9 +100,16 @@ def build_dataset(
             if label.game != game or _utc(label.available_at) <= cutoff:
                 conflicts += 1
                 continue
-            features, elo = _build_features_and_elo(
+            eligible.append((decision, game, label))
+
+        forecasts = forecast_many(
+            view.finals, (game for _, game, _ in eligible), as_of=cutoff, config=config,
+            include_fixtures=include_fixtures,
+        )
+        for (decision, game, label), elo in zip(eligible, forecasts, strict=True):
+            features = _build_features(
                 view.finals, boxes, game, as_of=cutoff, lookback=lookback, config=config,
-                include_fixtures=include_fixtures,
+                include_fixtures=include_fixtures, elo=elo,
             )
             rows.append(TrainingRow(
                 game.game_id, decision.as_of, label.available_at,
