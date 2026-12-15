@@ -4,7 +4,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.ncaab_forecasting import FinalResult, Game
+from app import ncaab_forecasting
+from app.ncaab_forecasting import FinalResult, Game, forecast
 from app.ncaab_features import BoxSnapshot, TeamBox, build_features
 
 BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -129,6 +130,38 @@ def test_opponent_strength_is_pregame_not_end_of_window():
     # B beat C before facing A, so B was above the starting Elo of 1500.
     assert f.home.mean_pregame_opponent_elo > 1500
     assert f.home.games == 1
+
+
+def test_opponent_strength_reuses_tipoff_replays_without_future_revisions(monkeypatch):
+    warmup = final(game(0, home="C", away="D"))
+    head_to_head = final(game(1))
+    revised = final(head_to_head.game, home=55, hours=30)
+    home_game = final(replace(game(2, home="A", away="C"), game_id="home-history"))
+    away_game = final(replace(game(2, home="D", away="B"), game_id="away-history"))
+    history = [away_game, revised, warmup, home_game, head_to_head]
+    target = game(3)
+
+    shared, home, away = (
+        forecast(history, row.game, as_of=row.game.start, include_fixtures=True)
+        for row in (head_to_head, home_game, away_game)
+    )
+    replays = []
+    replay = ncaab_forecasting._replay_ratings
+
+    def record_replay(rows, config):
+        replays.append([(row.game.game_id, row.home_score) for row in rows])
+        return replay(rows, config)
+
+    monkeypatch.setattr(ncaab_forecasting, "_replay_ratings", record_replay)
+    report = features(history, [], target, lookback=2)
+    assert report.home.games == report.away.games == 2
+    assert report.home.mean_pregame_opponent_elo == (shared.away_rating + home.away_rating) / 2
+    assert report.away.mean_pregame_opponent_elo == (shared.home_rating + away.home_rating) / 2
+    assert replays == [
+        [("g0", 70), ("g1", 55), ("away-history", 70), ("home-history", 70)],
+        [("g0", 70)],
+        [("g0", 70), ("g1", 70)],
+    ]
 
 
 def test_duplicate_and_conflicting_box_revisions():

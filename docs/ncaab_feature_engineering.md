@@ -18,7 +18,8 @@ schedule ledger, not a retrospectively corrected latest view.
 - Win rate, mean scoring margin, rest days since last known game's tipoff.
   Rest uses the scheduled target tipoff; it is a proxy, not recovery time.
 - Strength of schedule: mean of prior opponents' Elo ratings as of each
-  historical game's tipoff, not their eventual season-end ratings.
+  historical game's tipoff. The two teams' lookback windows share an Elo
+  replay for games that tip off at the same instant.
 - Estimated team possessions: FGA - ORB + TO + 0.475 * FTA.
 - Estimated game possessions: average of both teams' estimated possessions.
 - Offensive/defensive ratings: 100 * total points scored/allowed divided by
