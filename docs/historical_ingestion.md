@@ -38,6 +38,10 @@ name, or the time a current historical export claims to describe. Valid bases:
 - `fixture_declared`: synthetic test metadata, always paired with
   `is_fixture=True`.
 
+Manifest and observation validation compares times as UTC instants. Outcome
+availability must fall between game start and receipt time, inclusive, even
+when the local clock repeats an hour.
+
 Downloading old results today does not make them historically available in a
 backtest. Without an archived provider publication timestamp or a timestamped
 collection record, their earliest trustworthy availability is today.

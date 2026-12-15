@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -85,6 +86,50 @@ def test_nba_requires_explicit_aware_game_start():
 
     with pytest.raises(ValueError, match="timezone-aware"):
         NbaGameLogAdapter().normalize(snapshot, [bad])
+
+
+@pytest.mark.parametrize("record_kind", ["manifest", "observation"])
+def test_first_observed_records_compare_availability_instants(record_kind):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    fixture, source_rows = load_fixture("nba_game_logs.json")
+    snapshot = replace(
+        fixture, source_uri="https://example.test/player-stats", is_fixture=False,
+        observed_at=second, available_at=second,
+        availability_basis=AvailabilityBasis.FIRST_OBSERVED_AT,
+    )
+    record = (snapshot if record_kind == "manifest"
+              else NbaGameLogAdapter().normalize(snapshot, source_rows)[0])
+
+    with pytest.raises(ValueError, match="first-observed availability must equal observed_at"):
+        replace(record, available_at=first)
+    equivalent = replace(record, available_at=second.astimezone(timezone.utc))
+    assert equivalent.observed_at is second
+
+
+def test_player_history_rejects_availability_after_observation_during_repeated_hour():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    snapshot, source_rows = load_fixture("nba_game_logs.json")
+    observation = NbaGameLogAdapter().normalize(snapshot, source_rows)[0]
+    for record in (snapshot, observation):
+        with pytest.raises(ValueError, match="cannot be later than observed_at"):
+            replace(record, observed_at=first.replace(minute=45), available_at=second.replace(minute=15))
+
+
+def test_normalized_outcome_validates_game_start_as_an_instant():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    snapshot, source_rows = load_fixture("nba_game_logs.json")
+    observation = NbaGameLogAdapter().normalize(snapshot, source_rows)[0]
+    earlier = first.replace(minute=45)
+    with pytest.raises(ValueError, match="before game_start"):
+        replace(observation, game_start=second, observed_at=earlier, available_at=earlier)
+
+    observed_after_game = second.replace(minute=15)
+    valid = replace(observation, game_start=earlier,
+                    observed_at=observed_after_game, available_at=observed_after_game)
+    assert valid.game_start is earlier
 
 
 def test_nflverse_player_stats_exclude_explicit_nonparticipants():
