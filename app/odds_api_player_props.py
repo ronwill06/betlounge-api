@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import datetime
 
 from .historical_ingestion import _nonempty, _number, _timestamp, sha256_rows
-from .player_prop_dataset import PlayerDecision
+from .player_prop_dataset import PlayerDecision, _utc
 from .player_prop_quote_ingestion import SETTLEMENT
 
 
@@ -48,14 +48,14 @@ def map_player_prop_snapshot(
     event = _object(snapshot.get("data"))
     if event.get("id") != event_id or event.get("sport_key") != sport_key:
         raise ValueError("snapshot must match the mapped event and market sport")
-    start = _timestamp(event.get("commence_time"), "commence_time")
+    start = _utc(_timestamp(event.get("commence_time"), "commence_time"))
     if not snapshot_at <= available_at < start:
         raise ValueError("capture availability must be at or after the snapshot and pregame")
 
     target_players = {
         decision.player_id for decision in decisions
         if decision.sport == sport and decision.market == market_name
-        and decision.game_id == game_id and decision.target_start == start
+        and decision.game_id == game_id and _utc(decision.target_start) == start
     }
     mapped = {
         _nonempty(name, "Odds API player"): _nonempty(value, "mapped player ID")
