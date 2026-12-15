@@ -228,6 +228,16 @@ Sparse calibration periods raise an error instead of producing an
 unsupported interval. Width is twice the reported radius. Serial
 dependence and changes in player roles can reduce coverage.
 
+Use `app.player_prop_xgboost.compare_walk_forward_boosted_intervals` with
+the same `ThresholdCalibrationWindow` records as the threshold benchmark.
+Training cutoffs must advance and test windows must be ordered and disjoint.
+Each fold fits XGBoost before the training cutoff, calibrates both radii
+on the following period and scores decisions in `[test_cutoff, test_end)`
+using that fold's label cutoff. All folds read one archive snapshot.
+The report retains each comparison and pools coverage, width, interval
+score and directional misses by scored decision. Unlabeled decisions
+contribute to the holdout count only.
+
 ### Boosted threshold probabilities
 
 Use `compare_boosted_threshold_probabilities` for a fixed XGBoost

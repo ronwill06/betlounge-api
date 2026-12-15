@@ -36,7 +36,10 @@ from app.player_prop_thresholds import (
     compare_calibrated_threshold_probabilities, compare_empirical_shrinkage,
     evaluate_empirical_threshold,
 )
-from app.player_prop_xgboost import compare_boosted_player_intervals, compare_boosted_player_outcomes
+from app.player_prop_xgboost import (
+    compare_boosted_player_intervals, compare_boosted_player_outcomes,
+    compare_walk_forward_boosted_intervals,
+)
 from app.player_prop_threshold_walk_forward import (
     ThresholdCalibrationWindow, WalkForwardThresholdComparison,
     compare_walk_forward_threshold_calibration,
@@ -1035,6 +1038,72 @@ def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(s
 
     with pytest.raises(ValueError, match="insufficient historical residuals"):
         compare_boosted_player_intervals(store, decisions, **(options | {"nominal_coverage": 0.95}))
+
+
+def test_walk_forward_boosted_intervals_pool_by_decision_and_freeze_labels(store):
+    scores = [10, 20, 15, 34, 26, 35, 30, 40, 50, 25, 9, 18, 42, 22]
+    for i, points in enumerate(scores):
+        append_nba(store, i, day(i), points, version=i + 1, available=day(i + 0.2))
+    decisions = [decision(i, day(i)) for i in range(len(scores))]
+    windows = (
+        ThresholdCalibrationWindow(day(4), day(7), day(9), day(9)),
+        ThresholdCalibrationWindow(day(7), day(9), day(13), day(14)),
+    )
+    options = dict(nominal_coverage=0.5, include_fixtures=True, min_train=3)
+    report = compare_walk_forward_boosted_intervals(
+        store, iter(decisions), windows=iter(windows), **options,
+    )
+    first, second = (fold.comparison for fold in report.folds)
+    assert (first.train_count, second.train_count) == (3, 6)
+    assert (first.calibration_count, second.calibration_count) == (3, 2)
+    assert report.holdout_decisions == report.holdout_labeled == 6
+    for name in ("rolling", "boosted"):
+        a, b = getattr(first, name), getattr(second, name)
+        pooled = getattr(report, name)
+        rows = a.intervals + b.intervals
+        assert [row.game_id for row in rows] == [decision.game_id for decision in decisions[7:13]]
+        assert pooled.scored_intervals == 6
+        assert pooled.observed_coverage == pytest.approx(sum(row.covered for row in rows) / 6)
+        assert pooled.mean_width == pytest.approx((2 * a.radius + 4 * b.radius) * 2 / 6)
+        assert pooled.mean_interval_score == pytest.approx(
+            (2 * a.mean_interval_score + 4 * b.mean_interval_score) / 6
+        )
+        assert pooled.above_count == a.above_count + b.above_count
+        assert pooled.below_count == a.below_count + b.below_count
+
+    append_nba(store, 7, day(7), 80, version=15, available=day(13.5))
+    revised = compare_walk_forward_boosted_intervals(
+        store, decisions, windows=(replace(windows[0], labels_as_of=day(14)), windows[1]),
+        **options,
+    )
+    assert revised.folds[1] == report.folds[1]
+    for name in ("rolling", "boosted"):
+        before = getattr(first, name)
+        after = getattr(revised.folds[0].comparison, name)
+        assert after.radius == before.radius
+        assert after.intervals == (replace(before.intervals[0], actual=80), before.intervals[1])
+
+
+def test_walk_forward_boosted_intervals_keep_unlabeled_window(store):
+    for i in range(7):
+        append_nba(store, i, day(i), 10 + i, version=i + 1, available=day(i + 0.2))
+    report = compare_walk_forward_boosted_intervals(
+        store, [decision(i, day(i)) for i in range(8)],
+        windows=[ThresholdCalibrationWindow(day(4), day(7), day(8), day(9))],
+        nominal_coverage=0.5, include_fixtures=True, min_train=3,
+    )
+    assert (report.holdout_decisions, report.holdout_labeled) == (1, 0)
+    for pooled in (report.rolling, report.boosted):
+        assert pooled.scored_intervals == pooled.below_count == pooled.above_count == 0
+        assert pooled.observed_coverage is pooled.mean_width is pooled.mean_interval_score is None
+
+
+def test_walk_forward_boosted_intervals_reject_invalid_windows(store):
+    window = ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))
+    with pytest.raises(ValueError, match="disjoint"):
+        compare_walk_forward_boosted_intervals(store, (), windows=[window, window])
+    with pytest.raises(ValueError, match="window starting 2026-11-08.*insufficient"):
+        compare_walk_forward_boosted_intervals(store, (), windows=[window])
 
 
 def test_boosted_thresholds_compare_common_games_and_freeze_training(store):

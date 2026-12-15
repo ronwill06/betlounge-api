@@ -58,6 +58,20 @@ def _pool(line: float, evaluations: Iterable[ThresholdEvaluation]) -> ThresholdE
     )
 
 
+def validated_calibration_windows(
+    windows: Iterable[ThresholdCalibrationWindow],
+) -> tuple[ThresholdCalibrationWindow, ...]:
+    """Validate the shared train, calibration and test schedule in UTC."""
+    windows = tuple(windows)
+    if not windows:
+        raise ValueError("at least one calibration window is required")
+    for earlier, later in zip(windows, windows[1:]):
+        if (_utc(earlier.test_end) > _utc(later.test_cutoff)
+                or _utc(earlier.train_cutoff) >= _utc(later.train_cutoff)):
+            raise ValueError("training cutoffs must advance and test windows must be disjoint")
+    return windows
+
+
 def compare_walk_forward_threshold_calibration(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
     line: float, windows: Iterable[ThresholdCalibrationWindow],
@@ -65,13 +79,7 @@ def compare_walk_forward_threshold_calibration(
     min_train: int = 30, min_calibration: int = 20,
 ) -> WalkForwardThresholdComparison:
     """Refit before each disjoint test window using one committed archive view."""
-    windows = tuple(windows)
-    if not windows:
-        raise ValueError("at least one threshold calibration window is required")
-    for earlier, later in zip(windows, windows[1:]):
-        if (_utc(earlier.test_end) > _utc(later.test_cutoff)
-                or _utc(earlier.train_cutoff) >= _utc(later.train_cutoff)):
-            raise ValueError("training cutoffs must advance and test windows must be disjoint")
+    windows = validated_calibration_windows(windows)
     decisions = tuple(decisions)
     folds = []
     with store.read_snapshot() as reader:
