@@ -20,7 +20,7 @@ def _utc(t: datetime) -> datetime:
     return t.astimezone(timezone.utc)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class PlayerDecision:
     """Explicit pregame decision; never generated from a later final result.
 
@@ -61,6 +61,21 @@ class PlayerDecision:
     @property
     def key(self):
         return self.player_id, self.game_id
+
+    def _identity(self):
+        # Same-zone datetime equality ignores fold during the repeated local hour.
+        return (
+            self.stream, self.key, self.schedule_evidence,
+            _utc(self.target_start), _utc(self.as_of), _utc(self.schedule_available_at),
+        )
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._identity() == other._identity()
+
+    def __hash__(self):
+        return hash(self._identity())
 
 
 def select_decision_window(

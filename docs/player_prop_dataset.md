@@ -32,7 +32,12 @@ different players. No hyperparameters or model preprocessing are fitted here.
 
 Schedule checks, label cutoffs and partition boundaries compare UTC
 instants. The repeated local hour when daylight saving time ends can
-contain two different decisions with the same clock time.
+contain two different decisions with the same clock time. Player decision
+equality and dictionary keys compare the decision time, game start and
+schedule availability by UTC instant while preserving the original timestamps.
+The same instant expressed in different time zones matches. Forecast variants from
+different occurrences of the same local hour cannot be scored as one
+decision in the walk-forward market comparison.
 
 For walk-forward rolling intervals, boosted intervals and threshold calibration,
 provide the full decision schedule. Each test window must include all supplied
