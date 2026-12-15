@@ -235,8 +235,12 @@ Each fold fits XGBoost before the training cutoff, calibrates both radii
 on the following period and scores decisions in `[test_cutoff, test_end)`
 using that fold's label cutoff. All folds read one archive snapshot.
 The report retains each comparison and pools coverage, width, interval
-score and directional misses by scored decision. Unlabeled decisions
-contribute to the holdout count only.
+score and directional misses by scored decision. Each model also reports
+`mae` per fold and overall, the mean absolute distance from the forecast
+center to the outcome in the statistic's original units. The pooled MAE
+weights each scored decision equally, even when window sizes differ.
+Unlabeled decisions contribute to the holdout count only. MAE is null
+when no decisions were scored.
 
 Pass the resulting report to
 `app.player_prop_interval_uncertainty.bootstrap_interval_score_difference`

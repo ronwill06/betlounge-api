@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from statistics import mean
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets
 from .player_prop_features import FEATURE_VERSION
@@ -93,6 +93,11 @@ class PlayerIntervalScores:
     mean_interval_score: float | None = None
     below_count: int = 0
     above_count: int = 0
+    mae: float | None = None
+
+
+def _center_mae(rows: Sequence[PlayerInterval]) -> float | None:
+    return mean(abs(row.actual - row.center) for row in rows) if rows else None
 
 
 @dataclass(frozen=True)
@@ -147,7 +152,7 @@ def compare_boosted_player_intervals(
         return PlayerIntervalScores(
             radius, tuple(rows), mean(p.covered for p in rows) if rows else None,
             mean_interval_score(rows, nominal_coverage),
-            below_count=below, above_count=above,
+            below_count=below, above_count=above, mae=_center_mae(rows),
         )
 
     return BoostedPlayerIntervalComparison(
@@ -170,6 +175,7 @@ class PooledIntervalScores:
     mean_interval_score: float | None
     below_count: int
     above_count: int
+    mae: float | None = None
 
 
 def _pool_interval_scores(results: Iterable[PlayerIntervalScores], coverage: float) -> PooledIntervalScores:
@@ -178,7 +184,7 @@ def _pool_interval_scores(results: Iterable[PlayerIntervalScores], coverage: flo
     return PooledIntervalScores(
         len(rows), mean(row.covered for row in rows) if rows else None,
         mean(row.upper - row.lower for row in rows) if rows else None,
-        mean_interval_score(rows, coverage), below, above,
+        mean_interval_score(rows, coverage), below, above, mae=_center_mae(rows),
     )
 
 

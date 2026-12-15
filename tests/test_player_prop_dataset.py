@@ -1064,6 +1064,9 @@ def test_walk_forward_boosted_intervals_pool_by_decision_and_freeze_labels(store
         rows = a.intervals + b.intervals
         assert [row.game_id for row in rows] == [decision.game_id for decision in decisions[7:13]]
         assert pooled.scored_intervals == 6
+        assert a.mae == pytest.approx(sum(abs(r.actual - r.center) for r in a.intervals) / 2)
+        assert b.mae == pytest.approx(sum(abs(r.actual - r.center) for r in b.intervals) / 4)
+        assert pooled.mae == pytest.approx((2 * a.mae + 4 * b.mae) / 6)
         assert pooled.observed_coverage == pytest.approx(sum(row.covered for row in rows) / 6)
         assert pooled.mean_width == pytest.approx((2 * a.radius + 4 * b.radius) * 2 / 6)
         assert pooled.mean_interval_score == pytest.approx(
@@ -1083,6 +1086,26 @@ def test_walk_forward_boosted_intervals_pool_by_decision_and_freeze_labels(store
         after = getattr(revised.folds[0].comparison, name)
         assert after.radius == before.radius
         assert after.intervals == (replace(before.intervals[0], actual=80), before.intervals[1])
+        center = before.intervals[0].center
+        delta = abs(80 - center) - abs(40 - center)
+        assert after.mae == pytest.approx(before.mae + delta / 2)
+        assert getattr(revised, name).mae == pytest.approx(getattr(report, name).mae + delta / 6)
+
+
+def test_walk_forward_mae_weights_held_out_decisions_equally(store):
+    for i, points in enumerate([10] * 7 + [18, 11, 8]):
+        append_nba(store, i, day(i), points, version=i + 1, available=day(i + 0.2))
+    report = compare_walk_forward_boosted_intervals(
+        store, [decision(i, day(i)) for i in range(10)],
+        windows=[
+            ThresholdCalibrationWindow(day(4), day(7), day(8), day(8)),
+            ThresholdCalibrationWindow(day(5), day(8), day(10), day(10)),
+        ],
+        nominal_coverage=0.5, include_fixtures=True, min_train=3,
+    )
+    # Rolling centers 10, 11, 11 give absolute errors 8, 0, 3.
+    assert [f.comparison.rolling.mae for f in report.folds] == [8, 1.5]
+    assert report.rolling.mae == pytest.approx(11 / 3)
 
 
 def test_walk_forward_boosted_intervals_keep_unlabeled_window(store):
@@ -1094,7 +1117,10 @@ def test_walk_forward_boosted_intervals_keep_unlabeled_window(store):
         nominal_coverage=0.5, include_fixtures=True, min_train=3,
     )
     assert (report.holdout_decisions, report.holdout_labeled) == (1, 0)
+    comparison = report.folds[0].comparison
+    assert comparison.rolling.mae is comparison.boosted.mae is None
     for pooled in (report.rolling, report.boosted):
+        assert pooled.mae is None
         assert pooled.scored_intervals == pooled.below_count == pooled.above_count == 0
         assert pooled.observed_coverage is pooled.mean_width is pooled.mean_interval_score is None
 
