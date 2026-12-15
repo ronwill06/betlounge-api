@@ -16,7 +16,9 @@ from app.historical_ingestion import (
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
-from app.player_prop_interval_uncertainty import bootstrap_interval_score_difference
+from app.player_prop_interval_uncertainty import (
+    bootstrap_interval_score_difference, bootstrap_mae_difference,
+)
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
 )
@@ -1151,6 +1153,7 @@ def interval_backtest(store):
 def test_interval_bootstrap_weights_decisions_and_skips_empty_windows(interval_backtest):
     report = interval_backtest
     result = bootstrap_interval_score_difference(report, resamples=300, seed=42)
+    assert result.metric == "interval_score"
     assert result == bootstrap_interval_score_difference(report, resamples=300, seed=42)
     assert (result.window_count, result.scored_windows, result.scored_decisions) == (6, 5, 11)
     assert (result.resamples, result.seed) == (300, 42)
@@ -1167,6 +1170,49 @@ def test_interval_bootstrap_weights_decisions_and_skips_empty_windows(interval_b
     ) == replace(result, window_count=5)
 
 
+def test_mae_bootstrap_weights_decisions_and_skips_empty_windows(interval_backtest):
+    report = interval_backtest
+    result = bootstrap_mae_difference(report, resamples=300, seed=42)
+    assert result.metric == "mae"
+    assert (result.window_count, result.scored_windows, result.scored_decisions) == (6, 5, 11)
+    assert result.difference == pytest.approx(report.boosted.mae - report.rolling.mae)
+    assert result.lower < result.upper
+    assert bootstrap_mae_difference(
+        replace(report, folds=report.folds[:-1]), resamples=300, seed=42,
+    ) == replace(result, window_count=5)
+
+
+def test_mae_bootstrap_uses_paired_centers_and_ignores_width(interval_backtest):
+    folds = []
+    for index, fold in enumerate(interval_backtest.folds):
+        comparison = fold.comparison
+
+        def scores(model, error, radius):
+            rows = tuple(
+                replace(row, center=row.actual + error,
+                        lower=row.actual + error - radius, upper=row.actual + error + radius)
+                for row in model.intervals
+            )
+            return replace(model, intervals=rows, radius=radius, mae=None)
+
+        # Both errors vary by window, but every paired difference is -2.
+        rolling = scores(comparison.rolling, index + 2, 10)
+        boosted = scores(comparison.boosted, -index, 20)
+        folds.append(replace(fold, comparison=replace(comparison, rolling=rolling, boosted=boosted)))
+    result = bootstrap_mae_difference(replace(interval_backtest, folds=tuple(folds)))
+    assert result.lower == result.difference == result.upper == -2
+
+
+def test_mae_bootstrap_rejects_nonfinite_center(interval_backtest):
+    first, *rest = interval_backtest.folds
+    model = first.comparison.boosted
+    row, *others = model.intervals
+    invalid = replace(model, intervals=(replace(row, center=float("inf")), *others))
+    bad_fold = replace(first, comparison=replace(first.comparison, boosted=invalid))
+    with pytest.raises(ValueError, match="finite"):
+        bootstrap_mae_difference(replace(interval_backtest, folds=(bad_fold, *rest)))
+
+
 def test_interval_bootstrap_keeps_identical_models_paired(interval_backtest):
     folds = tuple(
         replace(f, comparison=replace(f.comparison, boosted=f.comparison.rolling))
@@ -1176,18 +1222,19 @@ def test_interval_bootstrap_keeps_identical_models_paired(interval_backtest):
     assert result.lower == result.upper == result.difference == 0
 
 
-def test_interval_bootstrap_rejects_sparse_or_misaligned_comparisons(interval_backtest):
+@pytest.mark.parametrize("bootstrap", [bootstrap_interval_score_difference, bootstrap_mae_difference])
+def test_interval_bootstrap_rejects_sparse_or_misaligned_comparisons(interval_backtest, bootstrap):
     report = interval_backtest
     with pytest.raises(ValueError, match="five scored windows"):
-        bootstrap_interval_score_difference(replace(report, folds=report.folds[1:]))
+        bootstrap(replace(report, folds=report.folds[1:]))
     with pytest.raises(ValueError, match="200 resamples"):
-        bootstrap_interval_score_difference(report, resamples=199)
+        bootstrap(report, resamples=199)
     first, *rest = report.folds
     model = first.comparison.boosted
     misaligned = replace(model, intervals=tuple(reversed(model.intervals)))
     bad_fold = replace(first, comparison=replace(first.comparison, boosted=misaligned))
     with pytest.raises(ValueError, match="paired decisions"):
-        bootstrap_interval_score_difference(replace(report, folds=(bad_fold, *rest)))
+        bootstrap(replace(report, folds=(bad_fold, *rest)))
 
 
 def test_boosted_thresholds_compare_common_games_and_freeze_training(store):

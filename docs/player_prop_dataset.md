@@ -251,7 +251,15 @@ paired and weights each scored decision equally. Empty windows count toward
 `window_count` only. At least five scored windows are required. The defaults
 are 2,000 draws and seed 0.
 
-The estimate conditions on the existing fits and scored windows. Shared
+Use `app.player_prop_interval_uncertainty.bootstrap_mae_difference` on the
+same report for the XGBoost minus rolling MAE gap. It recomputes absolute
+errors from paired forecast centers and frozen outcomes, independent of
+interval width. The same window resampling, weighting and minimum apply.
+The result identifies the metric as `mae` or `interval_score`. Negative
+MAE differences favor XGBoost. A range spanning zero leaves the direction
+of the improvement uncertain.
+
+Both estimates condition on the existing fits and scored windows. Shared
 players and overlapping training histories can make windows dependent and
 the interval too narrow.
 
