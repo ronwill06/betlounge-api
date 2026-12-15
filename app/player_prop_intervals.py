@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 from math import ceil
 from typing import Iterable
 
@@ -41,7 +42,8 @@ def residual_radius(residuals: Iterable[float], nominal_coverage: float) -> floa
     if type(nominal_coverage) not in (float, int) or not 0 < nominal_coverage < 1:
         raise ValueError("nominal coverage must be strictly between zero and one")
     ordered = sorted(residuals)
-    rank = ceil((len(ordered) + 1) * nominal_coverage)
+    # Apply ceil to the requested decimal coverage without binary rounding.
+    rank = ceil((len(ordered) + 1) * Fraction(str(nominal_coverage)))
     if rank > len(ordered):
         raise ValueError("insufficient historical residuals for requested coverage")
     return ordered[rank - 1]
