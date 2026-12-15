@@ -41,6 +41,9 @@ retries, rejects conflicting same-time snapshots and quarantines identity
 changes, cancellations or postponements. Only a schedule actually captured
 before tipoff can establish a pregame game object. A historical final-only
 download is not sufficient. Real captures and synthetic fixtures are isolated.
+Replay compares observation times and tipoffs as UTC instants. Equivalent
+timezone representations deduplicate, while observations an hour apart in
+the repeated local hour remain distinct.
 
 A materialization must be replayed at each historical decision cutoff; using
 a late materialization for all earlier decisions could retrospectively remove
