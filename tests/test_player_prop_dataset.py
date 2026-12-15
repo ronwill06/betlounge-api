@@ -16,6 +16,7 @@ from app.historical_ingestion import (
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
+from app.player_prop_interval_uncertainty import bootstrap_interval_score_difference
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
 )
@@ -1104,6 +1105,63 @@ def test_walk_forward_boosted_intervals_reject_invalid_windows(store):
         compare_walk_forward_boosted_intervals(store, (), windows=[window, window])
     with pytest.raises(ValueError, match="window starting 2026-11-08.*insufficient"):
         compare_walk_forward_boosted_intervals(store, (), windows=[window])
+
+
+@pytest.fixture
+def interval_backtest(store):
+    for i in range(18):
+        append_nba(store, i, day(i), (10, 25, 18, 42)[i % 4],
+                   version=i + 1, available=day(i + 0.2))
+    windows = [
+        ThresholdCalibrationWindow(day(start - 3), day(start), day(end), day(end))
+        for start, end in [(7, 9), (9, 12), (12, 13), (13, 16), (16, 18), (18, 19)]
+    ]
+    return compare_walk_forward_boosted_intervals(
+        store, [decision(i, day(i)) for i in range(19)], windows=windows,
+        nominal_coverage=0.5, include_fixtures=True, min_train=3,
+    )
+
+
+def test_interval_bootstrap_weights_decisions_and_skips_empty_windows(interval_backtest):
+    report = interval_backtest
+    result = bootstrap_interval_score_difference(report, resamples=300, seed=42)
+    assert result == bootstrap_interval_score_difference(report, resamples=300, seed=42)
+    assert (result.window_count, result.scored_windows, result.scored_decisions) == (6, 5, 11)
+    assert (result.resamples, result.seed) == (300, 42)
+    assert result.difference == pytest.approx(
+        report.boosted.mean_interval_score - report.rolling.mean_interval_score
+    )
+    gaps = [
+        f.comparison.boosted.mean_interval_score - f.comparison.rolling.mean_interval_score
+        for f in report.folds if f.comparison.rolling.intervals
+    ]
+    assert min(gaps) <= result.lower < result.upper <= max(gaps)
+    assert bootstrap_interval_score_difference(
+        replace(report, folds=report.folds[:-1]), resamples=300, seed=42,
+    ) == replace(result, window_count=5)
+
+
+def test_interval_bootstrap_keeps_identical_models_paired(interval_backtest):
+    folds = tuple(
+        replace(f, comparison=replace(f.comparison, boosted=f.comparison.rolling))
+        for f in interval_backtest.folds
+    )
+    result = bootstrap_interval_score_difference(replace(interval_backtest, folds=folds))
+    assert result.lower == result.upper == result.difference == 0
+
+
+def test_interval_bootstrap_rejects_sparse_or_misaligned_comparisons(interval_backtest):
+    report = interval_backtest
+    with pytest.raises(ValueError, match="five scored windows"):
+        bootstrap_interval_score_difference(replace(report, folds=report.folds[1:]))
+    with pytest.raises(ValueError, match="200 resamples"):
+        bootstrap_interval_score_difference(report, resamples=199)
+    first, *rest = report.folds
+    model = first.comparison.boosted
+    misaligned = replace(model, intervals=tuple(reversed(model.intervals)))
+    bad_fold = replace(first, comparison=replace(first.comparison, boosted=misaligned))
+    with pytest.raises(ValueError, match="paired decisions"):
+        bootstrap_interval_score_difference(replace(report, folds=(bad_fold, *rest)))
 
 
 def test_boosted_thresholds_compare_common_games_and_freeze_training(store):
