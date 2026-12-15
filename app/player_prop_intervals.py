@@ -36,6 +36,19 @@ class PlayerIntervalReport:
     intervals: tuple[PlayerInterval, ...]
     observed_coverage: float | None
     mean_interval_score: float | None = None
+    below_count: int = 0
+    above_count: int = 0
+
+
+def interval_miss_counts(intervals: Iterable[PlayerInterval]) -> tuple[int, int]:
+    """Count held-out outcomes strictly below and strictly above the bounds."""
+    below = above = 0
+    for interval in intervals:
+        if interval.actual < interval.lower:
+            below += 1
+        elif interval.actual > interval.upper:
+            above += 1
+    return below, above
 
 
 def _validate_coverage(nominal_coverage: float) -> None:
@@ -106,10 +119,12 @@ def evaluate_rolling_intervals(
             upper=center + radius,
         ))
     observed_coverage = sum(p.covered for p in intervals) / len(intervals) if intervals else None
+    below, above = interval_miss_counts(intervals)
     return PlayerIntervalReport(
         train_cutoff, nominal_coverage, radius, count, datasets.test.decisions,
         len(datasets.test.rows), tuple(intervals), observed_coverage,
         mean_interval_score(intervals, nominal_coverage),
+        below_count=below, above_count=above,
     )
 
 
@@ -140,6 +155,8 @@ class PlayerIntervalWalkForwardReport:
     observed_coverage: float | None
     mean_width: float | None
     mean_interval_score: float | None = None
+    below_count: int = 0
+    above_count: int = 0
 
 
 def evaluate_walk_forward_intervals(
@@ -184,4 +201,6 @@ def evaluate_walk_forward_intervals(
             (interval for fold in folds for interval in fold.report.intervals),
             nominal_coverage,
         ),
+        below_count=sum(fold.report.below_count for fold in folds),
+        above_count=sum(fold.report.above_count for fold in folds),
     )
