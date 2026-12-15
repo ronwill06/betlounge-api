@@ -10,6 +10,7 @@ from .player_prop_features import FEATURE_VERSION
 from .player_prop_intervals import (
     PlayerInterval, interval_miss_counts, mean_interval_score, residual_radius,
 )
+from .player_prop_threshold_walk_forward import ThresholdCalibrationWindow, validated_calibration_windows
 from .player_snapshot_store import PlayerSnapshotStore
 
 MODEL_VERSION = "player_prop_xgboost_v1"
@@ -152,4 +153,72 @@ def compare_boosted_player_intervals(
     return BoostedPlayerIntervalComparison(
         len(train), n, final.decisions, len(final.rows), nominal_coverage,
         intervals("rolling"), intervals("boosted"),
+    )
+
+
+@dataclass(frozen=True)
+class BoostedIntervalFold:
+    window: ThresholdCalibrationWindow
+    comparison: BoostedPlayerIntervalComparison
+
+
+@dataclass(frozen=True)
+class PooledIntervalScores:
+    scored_intervals: int
+    observed_coverage: float | None
+    mean_width: float | None
+    mean_interval_score: float | None
+    below_count: int
+    above_count: int
+
+
+def _pool_interval_scores(results: Iterable[PlayerIntervalScores], coverage: float) -> PooledIntervalScores:
+    rows = tuple(row for result in results for row in result.intervals)
+    below, above = interval_miss_counts(rows)
+    return PooledIntervalScores(
+        len(rows), mean(row.covered for row in rows) if rows else None,
+        mean(row.upper - row.lower for row in rows) if rows else None,
+        mean_interval_score(rows, coverage), below, above,
+    )
+
+
+@dataclass(frozen=True)
+class WalkForwardBoostedIntervals:
+    folds: tuple[BoostedIntervalFold, ...]
+    holdout_decisions: int
+    holdout_labeled: int
+    rolling: PooledIntervalScores
+    boosted: PooledIntervalScores
+
+
+def compare_walk_forward_boosted_intervals(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    windows: Iterable[ThresholdCalibrationWindow], nominal_coverage: float = 0.8,
+    include_fixtures: bool = False, lookback: int = 20, recent: int = 5, min_train: int = 30,
+) -> WalkForwardBoostedIntervals:
+    """Refit and recalibrate both interval forecasts for each disjoint test period."""
+    windows = validated_calibration_windows(windows)
+    decisions = tuple(decisions)
+    folds = []
+    with store.read_snapshot() as reader:
+        for window in windows:
+            end = _utc(window.test_end)
+            try:
+                comparison = compare_boosted_player_intervals(
+                    reader, (d for d in decisions if _utc(d.as_of) < end),
+                    train_cutoff=window.train_cutoff, test_cutoff=window.test_cutoff,
+                    labels_as_of=window.labels_as_of, nominal_coverage=nominal_coverage,
+                    include_fixtures=include_fixtures, lookback=lookback, recent=recent,
+                    min_train=min_train,
+                )
+            except ValueError as exc:
+                raise ValueError(f"window starting {window.test_cutoff.isoformat()}: {exc}") from exc
+            folds.append(BoostedIntervalFold(window, comparison))
+
+    return WalkForwardBoostedIntervals(
+        tuple(folds),
+        sum(f.comparison.holdout_decisions for f in folds),
+        sum(f.comparison.holdout_labeled for f in folds),
+        _pool_interval_scores((f.comparison.rolling for f in folds), nominal_coverage),
+        _pool_interval_scores((f.comparison.boosted for f in folds), nominal_coverage),
     )
