@@ -17,7 +17,7 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_interval_uncertainty import (
-    bootstrap_interval_score_difference, bootstrap_mae_difference,
+    bootstrap_interval_score_difference, bootstrap_mae_difference, bootstrap_outcome_mae_differences,
 )
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
@@ -1249,6 +1249,74 @@ def test_walk_forward_boosted_intervals_reject_invalid_windows(store):
         compare_walk_forward_boosted_intervals(store, (), windows=[window, window])
     with pytest.raises(ValueError, match="window starting 2026-11-08.*insufficient"):
         compare_walk_forward_boosted_intervals(store, (), windows=[window])
+
+
+@pytest.fixture
+def outcome_backtest(store):
+    for i in range(10):
+        append_nba(store, i, day(i), (10, 20, 35)[i % 3], version=i + 1, available=day(i + 0.2))
+    return compare_walk_forward_boosted_outcomes(
+        store, [decision(i, day(i)) for i in range(11)],
+        windows=[PlayerIntervalWindow(day(i), day(j), day(j))
+                 for i, j in [(3, 4), (4, 6), (6, 7), (7, 9), (9, 10), (10, 11)]],
+        include_fixtures=True, min_train=2,
+    )
+
+
+def test_outcome_bootstrap_matches_pooled_maes_and_excludes_empty_folds(outcome_backtest):
+    report = outcome_backtest
+    result = bootstrap_outcome_mae_differences(report, resamples=300, seed=42)
+    assert result == bootstrap_outcome_mae_differences(report, resamples=300, seed=42)
+    assert result.ridge_minus_rolling.difference == pytest.approx(report.ridge_mae - report.rolling_mae)
+    assert result.boosted_minus_rolling.difference == pytest.approx(report.boosted_mae - report.rolling_mae)
+    assert result.boosted_minus_ridge.difference == pytest.approx(report.boosted_mae - report.ridge_mae)
+    trimmed = bootstrap_outcome_mae_differences(
+        replace(report, folds=report.folds[:-1]), resamples=300, seed=42,
+    )
+    gap = result.boosted_minus_ridge
+    assert (gap.window_count, gap.scored_windows, gap.scored_decisions) == (6, 5, 7)
+    assert (gap.metric, gap.resamples, gap.seed) == ("mae", 300, 42)
+    assert gap.lower < gap.upper
+    assert trimmed.boosted_minus_ridge == replace(gap, window_count=5)
+
+
+def test_outcome_bootstrap_pairs_errors_from_rows_despite_stale_summaries(outcome_backtest):
+    folds = []
+    for i, fold in enumerate(outcome_backtest.folds):
+        # Opposing deviations cancel only if a two-decision window stays intact.
+        predictions = fold.comparison.predictions
+        offsets = (-1, 1) if len(predictions) == 2 else (0,) * len(predictions)
+        rows = tuple(
+            replace(p, rolling=p.actual + i + 3, ridge=p.actual - i,
+                    boosted=p.actual + i + 1 + offset)
+            for p, offset in zip(predictions, offsets, strict=True)
+        )
+        folds.append(replace(fold, comparison=replace(fold.comparison, predictions=rows)))
+    result = bootstrap_outcome_mae_differences(replace(outcome_backtest, folds=tuple(folds)))
+    for gap, expected in [(result.ridge_minus_rolling, -3), (result.boosted_minus_rolling, -2),
+                          (result.boosted_minus_ridge, 1)]:
+        assert gap.lower == gap.difference == gap.upper == expected
+
+
+def test_outcome_bootstrap_rejects_invalid_or_sparse_inputs(outcome_backtest):
+    report = outcome_backtest
+    with pytest.raises(ValueError, match="five scored windows"):
+        bootstrap_outcome_mae_differences(replace(report, folds=report.folds[1:]))
+    with pytest.raises(ValueError, match="disjoint"):
+        bootstrap_outcome_mae_differences(replace(report, folds=report.folds * 2))
+    with pytest.raises(ValueError, match="200 resamples"):
+        bootstrap_outcome_mae_differences(report, resamples=199)
+    first, *rest = report.folds
+    row, = first.comparison.predictions
+    outside = replace(row, decision=decision(4, first.window.test_end))
+    misplaced = replace(first, comparison=replace(first.comparison, predictions=(outside,)))
+    with pytest.raises(ValueError, match="outside"):
+        bootstrap_outcome_mae_differences(replace(report, folds=(misplaced, *rest)))
+    for invalid in (replace(row, ridge=None), replace(row, actual=float("nan")),
+                    replace(row, boosted=float("inf"))):
+        bad = replace(first, comparison=replace(first.comparison, predictions=(invalid,)))
+        with pytest.raises(ValueError, match="finite"):
+            bootstrap_outcome_mae_differences(replace(report, folds=(bad, *rest)))
 
 
 @pytest.fixture
