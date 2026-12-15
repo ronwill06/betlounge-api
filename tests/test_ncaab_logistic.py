@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app import ncaab_forecasting
+from app import ncaab_forecasting, ncaab_logistic
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_logistic import (
     Decision, TrainingRow, build_dataset, chronological_split, metrics,
@@ -53,6 +53,40 @@ def test_dataset_replays_each_decision_and_separates_labels(monkeypatch):
     assert dict(r.features)["home_games"] == 1
     assert r.label_available_at > r.decision_at
     assert replays == [[("fixture:cbbd:1", True)], []]
+
+
+def test_dataset_shares_schedule_replay_at_equal_decision_instants(monkeypatch):
+    first = BASE + timedelta(days=3)
+    later = BASE + timedelta(days=5)
+    label_cutoff = BASE + timedelta(days=7)
+    local = first.astimezone(timezone(timedelta(hours=-8)))
+    decisions = [
+        Decision("fixture:cbbd:4", later), Decision("fixture:cbbd:3", first),
+        Decision("fixture:cbbd:2", local), Decision("fixture:cbbd:5", first),
+    ]
+    snapshots = (
+        capture(1, 1) + capture(1, 1, final=True)
+        + capture(1, 1, final=True, home_won=False, available=first)
+        + capture(3, 2) + capture(3, 2, final=True)
+        + capture(3, 3) + capture(3, 3, final=True)
+        + capture(5, 4) + capture(5, 4, final=True)
+        + capture(4, 5, available=first) + capture(4, 5, final=True)
+    )
+    replay = ncaab_logistic.materialize
+    cutoffs = []
+
+    def record_replay(snapshots, *, as_of, **options):
+        cutoffs.append(as_of)
+        return replay(snapshots, as_of=as_of, **options)
+
+    monkeypatch.setattr(ncaab_logistic, "materialize", record_replay)
+    dataset = build_dataset(snapshots, (), decisions, labels_as_of=label_cutoff, include_fixtures=True)
+    assert cutoffs == [label_cutoff, first, later]
+    assert [row.game_id for row in dataset.rows] == [decisions[i].game_id for i in (2, 1, 0)]
+    assert dataset.rows[0].decision_at is local
+    assert dataset.missing_schedule == 1
+    assert dataset.missing_label == dataset.schedule_conflicts == 0
+    assert [dict(row.features)["home_win_rate"] for row in dataset.rows] == [1, 1, 3 / 4]
 
 
 def test_missing_pregame_schedule_or_label_is_counted():

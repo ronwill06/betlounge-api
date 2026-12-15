@@ -1,6 +1,7 @@
 """Offline chronological NCAAB matchup dataset and logistic research model."""
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import groupby
 from math import isfinite
 from typing import Iterable
 
@@ -77,31 +78,36 @@ def build_dataset(
     rows = []
     missing_schedule = missing_label = conflicts = 0
     seen = set()
-    for decision in sorted(decisions, key=lambda d: (_utc(d.as_of), d.game_id)):
-        cutoff = _utc(decision.as_of)
-        if decision.game_id in seen or cutoff >= labels_as_of:
+    ordered = sorted(decisions, key=lambda d: (_utc(d.as_of), d.game_id))
+    for cutoff, batch in groupby(ordered, key=lambda d: _utc(d.as_of)):
+        if cutoff >= labels_as_of:
             raise ValueError("duplicate game or decision at/after label cutoff")
-        seen.add(decision.game_id)
-        view = materialize(snapshots, as_of=cutoff,
-                           include_fixtures=include_fixtures)
-        game = next((g for g in view.games if g.game_id == decision.game_id), None)
-        if game is None or _utc(game.start) < cutoff:
-            missing_schedule += 1
-            continue
-        label = labels.get(game.game_id)
-        if label is None:
-            missing_label += 1
-            continue
-        if label.game != game or _utc(label.available_at) <= cutoff:
-            conflicts += 1
-            continue
-        features, elo = _build_features_and_elo(
-            view.finals, boxes, game, as_of=cutoff, lookback=lookback, config=config,
-            include_fixtures=include_fixtures,
-        )
-        rows.append(TrainingRow(game.game_id, decision.as_of, label.available_at,
-                               tuple(sorted(features.numeric().items())), int(label.home_won),
-                               elo.home_probability, include_fixtures, features.feature_version))
+        view = materialize(snapshots, as_of=cutoff, include_fixtures=include_fixtures)
+        schedule = {game.game_id: game for game in view.games}
+        for decision in batch:
+            if decision.game_id in seen:
+                raise ValueError("duplicate game or decision at/after label cutoff")
+            seen.add(decision.game_id)
+            game = schedule.get(decision.game_id)
+            if game is None or _utc(game.start) < cutoff:
+                missing_schedule += 1
+                continue
+            label = labels.get(game.game_id)
+            if label is None:
+                missing_label += 1
+                continue
+            if label.game != game or _utc(label.available_at) <= cutoff:
+                conflicts += 1
+                continue
+            features, elo = _build_features_and_elo(
+                view.finals, boxes, game, as_of=cutoff, lookback=lookback, config=config,
+                include_fixtures=include_fixtures,
+            )
+            rows.append(TrainingRow(
+                game.game_id, decision.as_of, label.available_at,
+                tuple(sorted(features.numeric().items())), int(label.home_won),
+                elo.home_probability, include_fixtures, features.feature_version,
+            ))
     return Dataset(tuple(rows), missing_schedule, missing_label, conflicts)
 
 
