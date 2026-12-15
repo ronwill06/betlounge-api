@@ -89,6 +89,33 @@ def test_dataset_shares_schedule_replay_at_equal_decision_instants(monkeypatch):
     assert [dict(row.features)["home_win_rate"] for row in dataset.rows] == [1, 1, 3 / 4]
 
 
+def test_dataset_shares_target_elo_at_the_same_cutoff(monkeypatch):
+    cutoff = BASE + timedelta(days=3)
+    snapshots = (
+        capture(1, 1) + capture(1, 1, final=True)
+        + capture(1, 1, final=True, home_won=False, available=cutoff)
+        + capture(3, 2) + capture(3, 2, final=True, home_won=False)
+        + capture(3, 3, neutral=True) + capture(3, 3, final=True, neutral=True)
+    )
+    decisions = [Decision("fixture:cbbd:3", cutoff), Decision("fixture:cbbd:2", cutoff)]
+    replay = ncaab_forecasting._replay_ratings
+    replays = []
+
+    def record_replay(history, config):
+        replays.append([(result.game.game_id, result.home_won) for result in history])
+        return replay(history, config)
+
+    monkeypatch.setattr(ncaab_forecasting, "_replay_ratings", record_replay)
+    dataset = build_dataset(snapshots, (), decisions, labels_as_of=cutoff + timedelta(days=1),
+                            include_fixtures=True)
+    first, second = dataset.rows
+    assert (first.game_id, second.game_id) == (decisions[1].game_id, decisions[0].game_id)
+    assert (first.home_won, second.home_won) == (0, 1)
+    assert first.elo_probability > second.elo_probability > 0.5
+    assert [dict(row.features)["home_win_rate"] for row in dataset.rows] == [1, 1]
+    assert [history for history in replays if history] == [[("fixture:cbbd:1", True)]]
+
+
 def test_missing_pregame_schedule_or_label_is_counted():
     snapshots = capture(1, 1, final=True) + capture(2, 2)
     decisions = [Decision("fixture:cbbd:1", BASE + timedelta(days=1)),
