@@ -39,7 +39,7 @@ The same instant expressed in different time zones matches. Forecast variants fr
 different occurrences of the same local hour cannot be scored as one
 decision in the walk-forward market comparison.
 
-For walk-forward rolling intervals, boosted intervals and threshold calibration,
+For walk-forward point forecasts, rolling intervals, boosted intervals and threshold calibration,
 provide the full decision schedule. Each test window must include all supplied
 decisions for a game or none of them. A decision exactly at the end belongs
 outside the window. If another player in that game has a decision inside,
@@ -236,6 +236,20 @@ No parameters are selected using the holdout. Point estimates are unrestricted.
 The interval comparison still uses only the rolling mean and XGBoost.
 Threshold probabilities use the separate classifier below. Real-data model
 validation remains open.
+
+Use `compare_walk_forward_boosted_outcomes` with ordered, disjoint
+`PlayerIntervalWindow(train_cutoff, test_end, labels_as_of)` periods.
+Each fold refits ridge (including preprocessing) and XGBoost using history
+available strictly before its training cutoff. All folds share one archive
+snapshot. Decisions from the cutoff up to but excluding the test end are
+scored using that fold's label cutoff. Later corrections can affect scoring
+without changing what was known at fit time.
+
+Inspect `folds` for individual comparisons. The pooled MAEs give each scored
+player-game equal weight. Unlabeled decisions and those without rolling
+history remain in the decision count. Folds with no predictions contribute
+no errors, and all three pooled MAEs are null if nothing is scored.
+Insufficient training history raises an error identifying the window.
 
 Use `compare_boosted_player_intervals` to fit XGBoost on the earliest
 period, estimate separate absolute-residual radii for the rolling and
