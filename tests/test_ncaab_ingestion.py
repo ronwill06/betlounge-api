@@ -1,4 +1,6 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -61,6 +63,48 @@ def test_canceled_or_changed_identity_quarantined_only_after_observation():
                            include_fixtures=True).games) == 1
     h = materialize(schedule + canceled, as_of=TIP, include_fixtures=True)
     assert h.quarantined_games == 1 and not h.games
+
+
+def test_replay_distinguishes_observations_in_repeated_local_hour():
+    first = datetime(2025, 11, 2, 1, 45, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    tip = second.replace(minute=55)
+    schedule, = capture(payload(startDate=tip.isoformat()), first)
+    cancelled, = capture(payload(startDate=tip.isoformat(), status="cancelled"), second)
+    history = [replace(cancelled, observed_at=second), replace(schedule, observed_at=first)]
+
+    before = materialize(history, as_of=second, include_fixtures=True)
+    game, = before.games
+    assert game.schedule_available_at.astimezone(timezone.utc) == first.astimezone(timezone.utc)
+    after = materialize(history, as_of=tip, include_fixtures=True)
+    assert after.games == () and after.quarantined_games == 1
+
+
+def test_pregame_schedule_compares_tipoff_and_observation_as_instants():
+    first = datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    early_capture = first.replace(minute=40)
+    late_capture = second.replace(minute=20)
+    valid, = capture(payload(startDate=second.isoformat()), early_capture)
+    late, = capture(payload(id=2, startDate=first.isoformat()), late_capture)
+    history = [replace(valid, start=second, observed_at=early_capture),
+               replace(late, start=first, observed_at=late_capture)]
+
+    replay = materialize(history, as_of=second, include_fixtures=True)
+    assert [game.game_id for game in replay.games] == [valid.game_id]
+    assert replay.missing_pregame_schedule == 1
+
+
+def test_replay_deduplicates_equivalent_timezone_representations():
+    first = datetime(2025, 11, 2, 1, 10, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    original, = capture(payload(startDate=second.isoformat()), first)
+    equivalent = replace(original, start=second, observed_at=first)
+    options = dict(as_of=second, include_fixtures=True)
+    replay = materialize([equivalent, original], **options)
+    assert len(replay.games) == 1
+    with pytest.raises(ValueError, match="conflicting same-time snapshot"):
+        materialize([original, replace(equivalent, digest="0" * 64)], **options)
 
 
 def test_fixture_isolation_and_d1_filter():

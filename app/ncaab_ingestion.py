@@ -3,7 +3,7 @@
 No API keys or provider payloads belong in the public repository. Availability
 is first observed, not an inferred historical publication timestamp.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -124,10 +124,17 @@ def materialize(snapshots: Iterable[Snapshot], *, as_of: datetime,
     cutoff = _aware(as_of)
     grouped: dict[str, dict[datetime, Snapshot]] = {}
     for s in snapshots:
-        if s.is_fixture != include_fixtures or s.observed_at >= cutoff:
+        if s.is_fixture != include_fixtures:
             continue
+        observed_at = _aware(s.observed_at)
+        if observed_at >= cutoff:
+            continue
+        start = _aware(s.start)
+        # Use the same instants for deduplication, identity checks and replay ordering.
+        if observed_at is not s.observed_at or start is not s.start:
+            s = replace(s, observed_at=observed_at, start=start)
         revisions = grouped.setdefault(s.game_id, {})
-        if revisions.setdefault(s.observed_at, s) != s:
+        if revisions.setdefault(observed_at, s) != s:
             raise ValueError("conflicting same-time snapshot")
     games, finals = [], []
     missing = quarantined = 0
