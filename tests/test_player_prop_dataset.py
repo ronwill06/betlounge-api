@@ -1124,6 +1124,27 @@ def test_boosted_player_outcomes_require_enough_labeled_history(store):
         )
 
 
+def test_ridge_interval_uses_its_own_calibration_errors_only(store):
+    for i, minutes in enumerate((10, 20, 30, 40, 35, 35, 12)):
+        append_nba(store, i, day(i), 10, version=i + 1, available=day(i + 0.2),
+                   minutes=minutes)
+    decisions = [replace(decision(i, day(i)), market="minutes") for i in range(7)]
+    report = compare_boosted_player_intervals(
+        store, decisions, train_cutoff=day(3), test_cutoff=day(6), labels_as_of=day(7),
+        nominal_coverage=0.5, include_fixtures=True, min_train=2, lookback=1, recent=1,
+    )
+    # The frozen ridge fit predicts 37, 45, 41 during calibration. The second
+    # smallest absolute error among 3, 10, 6 is 6. The test miss is excluded.
+    assert (report.train_count, report.calibration_count) == (2, 3)
+    assert report.rolling.radius == 5
+    assert report.ridge.radius == pytest.approx(6)
+    row, = report.ridge.intervals
+    assert row.game_id == decisions[6].game_id
+    assert (row.center, row.lower, row.upper) == pytest.approx((41, 35, 47))
+    assert report.ridge.below_count == 1
+    assert report.ridge.mean_interval_score == pytest.approx(12 + 4 * (35 - 12))
+
+
 def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(store):
     scores = [10, 20, 15, 34, 26, 35, 30, 40, 50, 25]
     for game, points in enumerate(scores):
@@ -1137,7 +1158,7 @@ def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(s
     report = compare_boosted_player_intervals(store, decisions, **options)
     assert (report.train_count, report.calibration_count) == (3, 2)
     assert report.holdout_decisions == report.holdout_labeled == 2
-    for result in (report.rolling, report.boosted):
+    for result in (report.rolling, report.ridge, report.boosted):
         assert [row.game_id for row in result.intervals] == [
             "nba:nba_stats:game:8", "nba:nba_stats:game:9",
         ]
@@ -1150,7 +1171,7 @@ def test_boosted_interval_radii_freeze_calibration_and_leave_test_outcomes_out(s
     append_nba(store, 4, day(4), 100, version=11, available=day(11))
     append_nba(store, 8, day(8), 42, version=12, available=day(11.5))
     revised = compare_boosted_player_intervals(store, decisions, **options)
-    for name in ("rolling", "boosted"):
+    for name in ("rolling", "ridge", "boosted"):
         before, after = getattr(report, name), getattr(revised, name)
         assert after.radius == before.radius
         assert after.intervals == (replace(before.intervals[0], actual=42), before.intervals[1])
@@ -1176,7 +1197,7 @@ def test_walk_forward_boosted_intervals_pool_by_decision_and_freeze_labels(store
     assert (first.train_count, second.train_count) == (3, 6)
     assert (first.calibration_count, second.calibration_count) == (3, 2)
     assert report.holdout_decisions == report.holdout_labeled == 6
-    for name in ("rolling", "boosted"):
+    for name in ("rolling", "ridge", "boosted"):
         a, b = getattr(first, name), getattr(second, name)
         pooled = getattr(report, name)
         rows = a.intervals + b.intervals
@@ -1199,7 +1220,7 @@ def test_walk_forward_boosted_intervals_pool_by_decision_and_freeze_labels(store
         **options,
     )
     assert revised.folds[1] == report.folds[1]
-    for name in ("rolling", "boosted"):
+    for name in ("rolling", "ridge", "boosted"):
         before = getattr(first, name)
         after = getattr(revised.folds[0].comparison, name)
         assert after.radius == before.radius
@@ -1236,8 +1257,8 @@ def test_walk_forward_boosted_intervals_keep_unlabeled_window(store):
     )
     assert (report.holdout_decisions, report.holdout_labeled) == (1, 0)
     comparison = report.folds[0].comparison
-    assert comparison.rolling.mae is comparison.boosted.mae is None
-    for pooled in (report.rolling, report.boosted):
+    assert comparison.rolling.mae is comparison.ridge.mae is comparison.boosted.mae is None
+    for pooled in (report.rolling, report.ridge, report.boosted):
         assert pooled.mae is None
         assert pooled.scored_intervals == pooled.below_count == pooled.above_count == 0
         assert pooled.observed_coverage is pooled.mean_width is pooled.mean_interval_score is None
