@@ -1593,17 +1593,52 @@ def test_market_comparison_uses_one_common_decisive_cohort():
     assert result.matched_quotes == tuple(quotes[:3])
     assert result.scored_quotes == (quotes[0],)
     assert result.push_count == result.no_decisive_probability_count == 1
-    for m, probability in [(result.market, 2 / 3), (result.empirical, 0.4),
-                           (result.boosted, 0.6), (result.calibrated, 0.25)]:
+    for name, probability, index in [
+        ("market", 2 / 3, 6), ("empirical", 0.4, 4), ("boosted", 0.6, 6), ("calibrated", 0.25, 2),
+    ]:
+        m = getattr(result, name)
         assert m.count == 1
         assert m.brier == pytest.approx(probability ** 2)
+        curve = getattr(result.reliability, name)
+        assert len(curve) == 10
+        assert sum(b.count for b in curve) == m.count
+        assert curve[index].mean_probability == pytest.approx(probability)
+        assert curve[index].observed_win_rate == 0
 
     no_quotes = compare_walk_forward_prop_market(report, (), **options)
     assert no_quotes.market is no_quotes.empirical is no_quotes.boosted is no_quotes.calibrated is None
+    assert no_quotes.reliability is None
+    assert compare_walk_forward_prop_market(report, quotes[1:], **options).reliability is None
     with pytest.raises(ValueError, match="same line and labeled decisions"):
         compare_walk_forward_prop_market(
             replace(report, adjusted=replace(calibrated, line=20.5)), quotes, **options,
         )
+
+
+def test_walk_forward_market_reliability_pools_decisive_over_rates():
+    predictions = tuple(
+        ThresholdPrediction(
+            decision(i, day(i)), BaselineForecast(100, 20, p, 1 - p, 0),
+            21 if over else 19, "over" if over else "under",
+        )
+        for i, p, over in [(1, 0.7, True), (2, 0.78, False), (3, 1.0, True)]
+    )
+    evaluation = ThresholdEvaluation(20, 3, 3, predictions, None, None)
+    report = WalkForwardThresholdComparison((), evaluation, evaluation, evaluation)
+    result = compare_walk_forward_prop_market(
+        report, (prop_quote(i) for i in (1, 2, 3)),
+        source="fixture-book", max_quote_age=timedelta(hours=1),
+    )
+    curve = result.reliability.empirical
+    assert curve[7].count == 2
+    assert curve[7].mean_probability == pytest.approx(0.74)
+    assert curve[7].observed_win_rate == 0.5
+    assert curve[9].count == 1
+    assert curve[9].mean_probability == curve[9].observed_win_rate == 1
+    assert curve[6].count == 0
+    assert curve[6].mean_probability is curve[6].observed_win_rate is None
+    assert result.reliability.market[6].count == 3
+    assert result.reliability.market[6].observed_win_rate == pytest.approx(2 / 3)
 
 
 @pytest.fixture

@@ -350,6 +350,17 @@ variant assigns zero probability to both decisive outcomes. It reports
 those exclusions and retains the exact matched and scored quotes. This
 keeps probability score differences from reflecting different samples.
 
+The comparison's `reliability` field summarizes the same scored decisions
+for `market`, `empirical`, `boosted` and `calibrated`. Each curve groups its
+own over probabilities into ten equal-width bins. Model probabilities
+are conditional on a decisive outcome, so the over probability is
+`P(over) / (P(over) + P(under))`. Bins include their lower edge and the
+last bin includes 1. Compare each bin's `mean_probability` with the
+observed fraction of overs (`observed_win_rate`) alongside its `count`.
+The forecasts can place different decisions in the same bin. Empty bins
+have null rates and zero count. If no decisions qualify, `reliability`
+is null. These curves describe held-out results and do not refit the models.
+
 ### Importing archived player-prop prices
 
 Use `app.player_prop_quote_ingestion.normalize_player_prop_capture` to turn one
