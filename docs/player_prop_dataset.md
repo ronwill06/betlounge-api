@@ -238,6 +238,19 @@ The report retains each comparison and pools coverage, width, interval
 score and directional misses by scored decision. Unlabeled decisions
 contribute to the holdout count only.
 
+Pass the resulting report to
+`app.player_prop_interval_uncertainty.bootstrap_interval_score_difference`
+for an exploratory 95% percentile interval on the XGBoost minus rolling
+mean interval score. A negative difference favors XGBoost. Each draw
+resamples whole scored test windows with replacement, keeps both forecasts
+paired and weights each scored decision equally. Empty windows count toward
+`window_count` only. At least five scored windows are required. The defaults
+are 2,000 draws and seed 0.
+
+The estimate conditions on the existing fits and scored windows. Shared
+players and overlapping training histories can make windows dependent and
+the interval too narrow.
+
 ### Boosted threshold probabilities
 
 Use `compare_boosted_threshold_probabilities` for a fixed XGBoost
