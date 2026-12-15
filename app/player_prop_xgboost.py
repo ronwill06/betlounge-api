@@ -56,7 +56,7 @@ def compare_boosted_player_outcomes(
     )
     train = tuple(r for r in datasets.train.rows if r.features.outcome_mean is not None)
     holdout = tuple(r for r in datasets.test.rows if r.features.outcome_mean is not None)
-    predictions = _fit_and_predict(train, holdout, min_train=min_train, include_ridge=True)
+    predictions = _fit_and_predict(train, holdout, min_train=min_train)
 
     return BoostedPlayerReport(
         len(train), datasets.test.decisions, len(datasets.test.rows), predictions,
@@ -134,7 +134,7 @@ def _ridge_predictions(x_train, y_train, x_test):
     return tuple(map(float, model.predict(x_test)))
 
 
-def _fit_and_predict(train, holdout, *, min_train, include_ridge=False):
+def _fit_and_predict(train, holdout, *, min_train):
     import numpy as np
     from xgboost import XGBRegressor
 
@@ -157,7 +157,7 @@ def _fit_and_predict(train, holdout, *, min_train, include_ridge=False):
     x_train, x_test = matrix(train), matrix(holdout)
     y_train = np.asarray([r.outcome.value for r in train])
     model.fit(x_train, y_train)
-    ridge = _ridge_predictions(x_train, y_train, x_test) if include_ridge else (None,) * len(holdout)
+    ridge = _ridge_predictions(x_train, y_train, x_test)
     return tuple(BoostedPlayerPrediction(
         row.decision, row.outcome.value, row.features.outcome_mean, float(estimate), linear,
     ) for row, estimate, linear in zip(holdout, model.predict(x_test), ridge, strict=True))
@@ -187,6 +187,7 @@ class BoostedPlayerIntervalComparison:
     nominal_coverage: float
     rolling: PlayerIntervalScores
     boosted: PlayerIntervalScores
+    ridge: PlayerIntervalScores | None = None
 
 
 def compare_boosted_player_intervals(
@@ -195,7 +196,7 @@ def compare_boosted_player_intervals(
     nominal_coverage: float = 0.8, include_fixtures: bool = False,
     lookback: int = 20, recent: int = 5, min_train: int = 30,
 ) -> BoostedPlayerIntervalComparison:
-    """Fit first, estimate residual radii in a later period, then test both."""
+    """Fit first, calibrate each model's radius on later games, then score all three."""
     if type(min_train) is not int or min_train < 2:
         raise ValueError("minimum boosted training count must be at least two")
     decisions = tuple(decisions)
@@ -235,7 +236,7 @@ def compare_boosted_player_intervals(
 
     return BoostedPlayerIntervalComparison(
         len(train), n, final.decisions, len(final.rows), nominal_coverage,
-        intervals("rolling"), intervals("boosted"),
+        intervals("rolling"), intervals("boosted"), ridge=intervals("ridge"),
     )
 
 
@@ -273,6 +274,7 @@ class WalkForwardBoostedIntervals:
     holdout_labeled: int
     rolling: PooledIntervalScores
     boosted: PooledIntervalScores
+    ridge: PooledIntervalScores | None = None
 
 
 def compare_walk_forward_boosted_intervals(
@@ -280,7 +282,7 @@ def compare_walk_forward_boosted_intervals(
     windows: Iterable[ThresholdCalibrationWindow], nominal_coverage: float = 0.8,
     include_fixtures: bool = False, lookback: int = 20, recent: int = 5, min_train: int = 30,
 ) -> WalkForwardBoostedIntervals:
-    """Refit and recalibrate both interval forecasts for each disjoint test period."""
+    """Refit and recalibrate all three interval forecasts for each disjoint test period."""
     windows = validated_calibration_windows(windows)
     decisions = tuple(decisions)
     folds = []
@@ -307,4 +309,5 @@ def compare_walk_forward_boosted_intervals(
         sum(f.comparison.holdout_labeled for f in folds),
         _pool_interval_scores((f.comparison.rolling for f in folds), nominal_coverage),
         _pool_interval_scores((f.comparison.boosted for f in folds), nominal_coverage),
+        ridge=_pool_interval_scores((f.comparison.ridge for f in folds), nominal_coverage),
     )

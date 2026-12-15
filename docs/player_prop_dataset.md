@@ -233,7 +233,6 @@ these transformations on training rows only and uses a fixed penalty
 (`alpha=1`). The report leaves `ridge_mae` unset when no games are scored.
 
 No parameters are selected using the holdout. Point estimates are unrestricted.
-The interval comparison still uses only the rolling mean and XGBoost.
 Threshold probabilities use the separate classifier below. Real-data model
 validation remains open.
 
@@ -267,12 +266,12 @@ on the existing forecasts. They do not adjust for choosing among multiple
 models. Shared players and overlapping training histories can make windows
 dependent and the ranges too narrow.
 
-Use `compare_boosted_player_intervals` to fit XGBoost on the earliest
-period, estimate separate absolute-residual radii for the rolling and
-boosted models during a later calibration period, then compare interval
-coverage on the same final games. The calibration label view is frozen
-before the test cutoff. The final outcomes cannot update either model
-or radius. Both models use the existing finite-sample residual rank.
+Use `compare_boosted_player_intervals` to fit ridge (including preprocessing)
+and XGBoost on the earliest period. The rolling mean, ridge and XGBoost
+each use their own absolute errors from the same later calibration games
+to set a radius using the finite-sample residual rank. Calibration labels
+are frozen at the test cutoff. Final test outcomes score the intervals
+without updating the fitted models or radii.
 Sparse calibration periods raise an error instead of producing an
 unsupported interval. Width is twice the reported radius. Serial
 dependence and changes in player roles can reduce coverage.
@@ -280,7 +279,7 @@ dependence and changes in player roles can reduce coverage.
 Use `app.player_prop_xgboost.compare_walk_forward_boosted_intervals` with
 the same `ThresholdCalibrationWindow` records as the threshold benchmark.
 Training cutoffs must advance and test windows must be ordered and disjoint.
-Each fold fits XGBoost before the training cutoff, calibrates both radii
+Each fold fits ridge and XGBoost before the training cutoff, calibrates all three radii
 on the following period and scores decisions in `[test_cutoff, test_end)`
 using that fold's label cutoff. All folds read one archive snapshot.
 The report retains each comparison and pools coverage, width, interval
