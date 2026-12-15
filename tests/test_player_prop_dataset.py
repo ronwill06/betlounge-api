@@ -1,5 +1,5 @@
 from dataclasses import replace
-from math import log
+from math import log, nextafter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import sqlite3
@@ -21,6 +21,7 @@ from app.player_prop_dataset import (
 )
 from app.player_prop_intervals import (
     PlayerIntervalWindow, evaluate_rolling_intervals, evaluate_walk_forward_intervals,
+    residual_radius,
 )
 from app.paper_execution import PaperExecutionCosts
 from app.player_prop_paper_value import evaluate_paper_player_props
@@ -427,6 +428,15 @@ def intervals(store, decisions, *, coverage=0.5):
         store, decisions, train_cutoff=day(3), labels_as_of=day(9),
         nominal_coverage=coverage, include_fixtures=True,
     )
+
+
+@pytest.mark.parametrize(("coverage", "rank"), [
+    (nextafter(0.28, 0.0), 7),
+    (0.28, 7),
+    (nextafter(0.28, 1.0), 8),
+])
+def test_interval_residual_rank_at_decimal_coverage_boundary(coverage, rank):
+    assert residual_radius(reversed(range(1, 25)), coverage) == rank
 
 
 def test_interval_radius_and_coverage_use_disjoint_periods(store):
