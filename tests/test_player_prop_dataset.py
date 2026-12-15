@@ -518,6 +518,46 @@ def test_interval_rejects_insufficient_residuals_and_invalid_coverage(store):
         intervals(store, decisions, coverage=float("nan"))
 
 
+@pytest.mark.parametrize("evaluate, options", [
+    (evaluate_walk_forward_intervals, dict(
+        windows=[PlayerIntervalWindow(day(8), day(11), day(12))], nominal_coverage=0.5,
+    )),
+    (compare_walk_forward_boosted_intervals, dict(
+        windows=[ThresholdCalibrationWindow(day(4), day(8), day(11), day(12))],
+        nominal_coverage=0.5, min_train=3,
+    )),
+    (compare_walk_forward_threshold_calibration, dict(
+        windows=[ThresholdCalibrationWindow(day(4), day(8), day(11), day(12))],
+        line=20, min_samples=1, min_train=3, min_calibration=3,
+    )),
+])
+def test_walk_forward_rejects_game_split_at_exclusive_end(store, evaluate, options):
+    for i in range(12):
+        append_nba(store, i, day(i), (10, 20, 30)[i % 3], version=i + 1, available=day(i + 0.2))
+    decisions = [decision(i, day(i)) for i in range(11)]
+    # One player's decision just inside the window, another at the excluded end.
+    early = decision(11, day(11), as_of=day(11) - timedelta(minutes=5))
+    late = replace(decision(11, day(11)), player_id="nba:nba_stats:player:2")
+    with pytest.raises(ValueError, match="window starting .*splits decisions for the same game"):
+        evaluate(store, iter([late, *decisions, early]), include_fixtures=True, **options)
+
+
+def test_walk_forward_keeps_whole_games_and_history_across_repeated_hour():
+    start = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"), fold=0)
+    end = start.replace(fold=1)
+    history = decision(1, day(-1))
+    first = decision(2, day(1), as_of=start)
+    second = replace(first, player_id="nba:nba_stats:player:2", as_of=start.replace(minute=55))
+    later = decision(3, day(1), as_of=end)
+    assert player_prop_dataset.walk_forward_decisions(
+        (later, first, history, second), test_start=start, test_end=end,
+    ) == (history, first, second)
+    with pytest.raises(player_prop_dataset.SplitDecisionWindowError):
+        player_prop_dataset.walk_forward_decisions(
+            (first, replace(second, as_of=end)), test_start=start, test_end=end,
+        )
+
+
 def test_interval_walk_forward_refits_and_pools_disjoint_windows(store):
     scores = [10, 30, 20, 60, 5, 25, 100, 25]
     for game, points in enumerate(scores):

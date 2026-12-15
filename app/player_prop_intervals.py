@@ -6,7 +6,9 @@ from fractions import Fraction
 from math import ceil
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets
+from .player_prop_dataset import (
+    PlayerDecision, _utc, build_chronological_datasets, walk_forward_decisions,
+)
 from .player_snapshot_store import PlayerSnapshotStore
 
 
@@ -175,10 +177,12 @@ def evaluate_walk_forward_intervals(
     folds = []
     with store.read_snapshot() as reader:
         for window in windows:
-            end = _utc(window.test_end)
             try:
+                fold_decisions = walk_forward_decisions(
+                    decisions, test_start=window.train_cutoff, test_end=window.test_end,
+                )
                 report = evaluate_rolling_intervals(
-                    reader, (d for d in decisions if _utc(d.as_of) < end),
+                    reader, fold_decisions,
                     train_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
                     nominal_coverage=nominal_coverage, include_fixtures=include_fixtures,
                     lookback=lookback,
