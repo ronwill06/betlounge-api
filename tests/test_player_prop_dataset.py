@@ -1031,6 +1031,10 @@ def test_boosted_player_outcomes_score_common_holdout_and_freeze_training_labels
     assert report.boosted_mae == pytest.approx(
         sum(abs(p.actual - p.boosted) for p in report.predictions) / 2
     )
+    assert report.ridge_model_version == "player_prop_ridge_v1"
+    assert report.ridge_mae == pytest.approx(
+        sum(abs(p.actual - p.ridge) for p in report.predictions) / 2
+    )
 
     # The correction changes the scoring label but arrives after both
     # forecasts. It also cannot replace the earlier training outcome.
@@ -1039,6 +1043,27 @@ def test_boosted_player_outcomes_score_common_holdout_and_freeze_training_labels
     revised = compare_boosted_player_outcomes(store, decisions, **options)
     first, second = report.predictions
     assert revised.predictions == (replace(first, actual=70), second)
+
+
+def test_ridge_fits_preprocessing_only_on_training_games(store):
+    for i, minutes in enumerate((10, 20, 30, 40, 60)):
+        append_nba(store, i, day(i), 10, version=i + 1, available=day(i + 0.2),
+                   minutes=minutes)
+    decisions = [replace(decision(i, day(i)), market="minutes") for i in range(5)]
+    options = dict(train_cutoff=day(3), labels_as_of=day(6), include_fixtures=True,
+                   lookback=1, recent=1, min_train=2)
+    report = compare_boosted_player_outcomes(store, decisions, **options)
+
+    # Both means standardize [10, 20] to [-1, 1]. Other inputs are constant
+    # or missing. With labels [20, 30] and alpha=1, each weight is 2.
+    assert report.train_count == 2
+    assert [p.ridge for p in report.predictions] == pytest.approx([25 + 4 * 3, 25 + 4 * 5])
+    assert report.ridge_mae == pytest.approx(9)
+    shorter = compare_boosted_player_outcomes(store, decisions[:-1], **options)
+    assert shorter.predictions[0].ridge == pytest.approx(report.predictions[0].ridge)
+    empty = compare_boosted_player_outcomes(store, decisions[:3], **options)
+    assert empty.predictions == ()
+    assert empty.ridge_mae is None
 
 
 def test_boosted_player_outcomes_require_enough_labeled_history(store):
