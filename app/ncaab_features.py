@@ -6,7 +6,8 @@ from statistics import mean
 from typing import Iterable
 
 from .ncaab_forecasting import (
-    Game, FinalResult, EloConfig, _same_schedule, _utc, forecast, forecast_many, visible_results,
+    Game, FinalResult, EloConfig, WinForecast, _same_schedule, _utc, forecast, forecast_many,
+    visible_results,
 )
 
 FEATURE_VERSION = "ncaab_team_features_v1"
@@ -141,6 +142,17 @@ def build_features(
     include_fixtures: bool = False,
 ) -> MatchupFeatures:
     """Use only same-season results and box revisions strictly before decision time."""
+    features, _ = _build_features_and_elo(
+        history, boxes, game, as_of=as_of, lookback=lookback, config=config,
+        include_fixtures=include_fixtures,
+    )
+    return features
+
+
+def _build_features_and_elo(
+    history: Iterable[FinalResult], boxes: Iterable[BoxSnapshot], game: Game, *,
+    as_of: datetime, lookback: int, config: EloConfig, include_fixtures: bool,
+) -> tuple[MatchupFeatures, WinForecast]:
     if type(lookback) is not int or lookback < 1:
         raise ValueError("lookback must be positive")
     cutoff, target_tipoff = _utc(as_of), _utc(game.start)
@@ -216,5 +228,6 @@ def build_features(
             *_box_features(matched),
         )
 
-    return MatchupFeatures(game.game_id, as_of, team(game.home_id), team(game.away_id),
-                           elo.home_rating - elo.away_rating, game.neutral_site)
+    features = MatchupFeatures(game.game_id, as_of, team(game.home_id), team(game.away_id),
+                               elo.home_rating - elo.away_rating, game.neutral_site)
+    return features, elo

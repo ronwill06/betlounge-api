@@ -4,8 +4,8 @@ from datetime import datetime
 from math import isfinite
 from typing import Iterable
 
-from .ncaab_features import BoxSnapshot, FEATURE_VERSION, build_features
-from .ncaab_forecasting import EloConfig, forecast, visible_results
+from .ncaab_features import BoxSnapshot, FEATURE_VERSION, _build_features_and_elo
+from .ncaab_forecasting import EloConfig, visible_results
 from .ncaab_ingestion import Snapshot, _aware as _utc, materialize
 from .probability_metrics import Metrics, metrics
 
@@ -95,14 +95,13 @@ def build_dataset(
         if label.game != game or _utc(label.available_at) <= cutoff:
             conflicts += 1
             continue
-        f = build_features(view.finals, boxes, game, as_of=cutoff,
-                           lookback=lookback, config=config,
-                           include_fixtures=include_fixtures)
-        elo = forecast(view.finals, game, as_of=cutoff, config=config,
-                       include_fixtures=include_fixtures)
+        features, elo = _build_features_and_elo(
+            view.finals, boxes, game, as_of=cutoff, lookback=lookback, config=config,
+            include_fixtures=include_fixtures,
+        )
         rows.append(TrainingRow(game.game_id, decision.as_of, label.available_at,
-                               tuple(sorted(f.numeric().items())), int(label.home_won),
-                               elo.home_probability, include_fixtures, f.feature_version))
+                               tuple(sorted(features.numeric().items())), int(label.home_won),
+                               elo.home_probability, include_fixtures, features.feature_version))
     return Dataset(tuple(rows), missing_schedule, missing_label, conflicts)
 
 

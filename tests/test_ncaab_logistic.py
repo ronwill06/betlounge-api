@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app import ncaab_forecasting
 from app.ncaab_ingestion import normalize_games
 from app.ncaab_logistic import (
     Decision, TrainingRow, build_dataset, chronological_split, metrics,
@@ -26,13 +27,21 @@ def capture(day, game_id, *, final=False, available=None, neutral=False,
                            is_fixture=True)
 
 
-def test_dataset_replays_each_decision_and_separates_labels():
+def test_dataset_replays_each_decision_and_separates_labels(monkeypatch):
     earlier = capture(1, 1) + capture(1, 1, final=True)
     target = capture(3, 2) + capture(3, 2, final=True, home_won=False)
     future = capture(5, 3) + capture(5, 3, final=True)
     correction = capture(1, 1, final=True, home_won=False,
                          available=BASE + timedelta(days=4))
     d = Decision("fixture:cbbd:2", BASE + timedelta(days=3))
+    replay = ncaab_forecasting._replay_ratings
+    replays = []
+
+    def record_replay(rows, config):
+        replays.append([(r.game.game_id, r.home_won) for r in rows])
+        return replay(rows, config)
+
+    monkeypatch.setattr(ncaab_forecasting, "_replay_ratings", record_replay)
     dataset = build_dataset(earlier + target + future + correction, [], [d],
                             labels_as_of=BASE + timedelta(days=7),
                             include_fixtures=True)
@@ -43,6 +52,7 @@ def test_dataset_replays_each_decision_and_separates_labels():
     assert dict(r.features)["home_win_rate"] == 1
     assert dict(r.features)["home_games"] == 1
     assert r.label_available_at > r.decision_at
+    assert replays == [[("fixture:cbbd:1", True)], []]
 
 
 def test_missing_pregame_schedule_or_label_is_counted():
