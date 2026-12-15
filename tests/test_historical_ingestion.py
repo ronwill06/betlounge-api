@@ -249,6 +249,59 @@ def test_ledger_rejects_observation_provenance_mismatch():
         SnapshotLedger().append(snapshot, [tampered])
 
 
+def test_ledger_orders_versions_by_availability_instant():
+    first = datetime(2026, 11, 1, 1, 45, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1, minute=30)
+    fixture, source_rows = load_fixture("nba_game_logs.json")
+    adapter = NbaGameLogAdapter()
+    original = replace(fixture, observed_at=first, available_at=first)
+    revised = replace(original, version=original.version + 1, observed_at=second, available_at=second)
+    ledger = SnapshotLedger()
+    assert ledger.append(original, adapter.normalize(original, source_rows))
+    assert ledger.append(revised, adapter.normalize(revised, source_rows))
+    before = ledger.point_in_time(as_of=second, provider=original.provider,
+                                  dataset=original.dataset, include_fixtures=True)
+    assert {row.snapshot_version for row in before} == {original.version}
+
+    backwards = replace(original, version=revised.version + 1)
+    with pytest.raises(ValueError, match="availability cannot move backwards"):
+        ledger.append(backwards, adapter.normalize(backwards, source_rows))
+
+
+def test_ledger_distinguishes_conflicting_and_equivalent_retry_timestamps():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    fixture, source_rows = load_fixture("nba_game_logs.json")
+    adapter = NbaGameLogAdapter()
+    original = replace(fixture, observed_at=first, available_at=first)
+    ledger = SnapshotLedger()
+    original_rows = adapter.normalize(original, source_rows)
+    assert ledger.append(original, original_rows)
+
+    equivalent = replace(original, observed_at=first.astimezone(timezone.utc),
+                         available_at=first.astimezone(timezone.utc))
+    assert not ledger.append(equivalent, adapter.normalize(equivalent, source_rows))
+    assert ledger.entries[0].manifest is original
+
+    changed = replace(original, observed_at=second, available_at=second)
+    with pytest.raises(ValueError, match="versions are immutable"):
+        ledger.append(changed, adapter.normalize(changed, source_rows))
+
+
+def test_ledger_requires_observation_and_manifest_times_to_match_by_instant():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    fixture, source_rows = load_fixture("nba_game_logs.json")
+    snapshot = replace(fixture, observed_at=second, available_at=second)
+    point = NbaGameLogAdapter().normalize(snapshot, source_rows)[0]
+    earlier = replace(point, observed_at=first, available_at=first)
+    with pytest.raises(ValueError, match="snapshot provenance"):
+        SnapshotLedger().append(snapshot, [earlier])
+
+    utc = second.astimezone(timezone.utc)
+    assert SnapshotLedger().append(snapshot, [replace(point, observed_at=utc, available_at=utc)])
+
+
 def test_ledger_selects_latest_strictly_available_revision():
     snapshot_one, source_rows_one = load_fixture("nba_game_logs.json")
     rows_one = NbaGameLogAdapter().normalize(snapshot_one, source_rows_one)

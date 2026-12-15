@@ -640,6 +640,13 @@ class IngestedSnapshot:
     observations: tuple[NormalizedObservation, ...]
 
 
+def _ledger_record(record: SourceSnapshot | NormalizedObservation) -> dict[str, object]:
+    return {
+        name: value.astimezone(timezone.utc) if isinstance(value, datetime) else value
+        for name, value in vars(record).items()
+    }
+
+
 class SnapshotLedger:
     """Small append-only ledger suitable for tests and a future storage port."""
 
@@ -656,6 +663,20 @@ class SnapshotLedger:
         observations: Iterable[NormalizedObservation],
     ) -> bool:
         batch = tuple(sorted(observations, key=lambda item: item.observation_id))
+        available_at = snapshot.available_at.astimezone(timezone.utc)
+        manifest_provenance = (
+            snapshot.snapshot_id,
+            snapshot.version,
+            snapshot.provider,
+            snapshot.dataset,
+            snapshot.source_uri,
+            snapshot.terms_uri,
+            snapshot.content_sha256,
+            snapshot.observed_at.astimezone(timezone.utc),
+            available_at,
+            snapshot.availability_basis,
+            snapshot.is_fixture,
+        )
         for row in batch:
             provenance = (
                 row.snapshot_id,
@@ -665,23 +686,10 @@ class SnapshotLedger:
                 row.source_uri,
                 row.terms_uri,
                 row.content_sha256,
-                row.observed_at,
-                row.available_at,
+                row.observed_at.astimezone(timezone.utc),
+                row.available_at.astimezone(timezone.utc),
                 row.availability_basis,
                 row.is_fixture,
-            )
-            manifest_provenance = (
-                snapshot.snapshot_id,
-                snapshot.version,
-                snapshot.provider,
-                snapshot.dataset,
-                snapshot.source_uri,
-                snapshot.terms_uri,
-                snapshot.content_sha256,
-                snapshot.observed_at,
-                snapshot.available_at,
-                snapshot.availability_basis,
-                snapshot.is_fixture,
             )
             if provenance != manifest_provenance:
                 raise ValueError(
@@ -705,14 +713,15 @@ class SnapshotLedger:
         ]
         if same_version:
             existing = same_version[0]
-            if existing.manifest == snapshot and existing.observations == batch:
+            if (_ledger_record(existing.manifest) == _ledger_record(snapshot)
+                    and tuple(map(_ledger_record, existing.observations)) == tuple(map(_ledger_record, batch))):
                 return False
             raise ValueError("snapshot versions are immutable")
         if stream:
             latest = max(stream, key=lambda entry: entry.manifest.version).manifest
             if snapshot.version <= latest.version:
                 raise ValueError("snapshot versions must append in increasing order")
-            if snapshot.available_at < latest.available_at:
+            if available_at < latest.available_at.astimezone(timezone.utc):
                 raise ValueError("new snapshot availability cannot move backwards")
 
         self._entries.append(IngestedSnapshot(snapshot, batch))
