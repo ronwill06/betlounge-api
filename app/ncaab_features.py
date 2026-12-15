@@ -1,11 +1,12 @@
 """Point-in-time team features for NCAAB moneyline research (no API calls)."""
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from statistics import mean
 from typing import Iterable
 
 from .ncaab_forecasting import (
-    Game, FinalResult, EloConfig, _same_schedule, _utc, forecast, visible_results,
+    Game, FinalResult, EloConfig, _same_schedule, _utc, forecast, forecast_many, visible_results,
 )
 
 FEATURE_VERSION = "ncaab_team_features_v1"
@@ -175,17 +176,32 @@ def build_features(
         if previous is None or available_at > previous[0]:
             latest[g.game_id] = (available_at, box)
 
-    # Opponent strength is evaluated at each historical tipoff, not at season end.
+    team_history = {
+        team_id: [r for r in results if team_id in (r.game.home_id, r.game.away_id)][-lookback:]
+        for team_id in (game.home_id, game.away_id)
+    }
+    # Share each historical tipoff replay across both teams' lookback windows.
+    games_by_tipoff: dict[datetime, dict[str, Game]] = defaultdict(dict)
+    for rows in team_history.values():
+        for result in rows:
+            past_game = result.game
+            games_by_tipoff[_utc(past_game.start)][past_game.game_id] = past_game
+    pregame_ratings = {
+        prediction.game_id: prediction
+        for tipoff, games in games_by_tipoff.items()
+        for prediction in forecast_many(history, games.values(), as_of=tipoff, config=config,
+                                        include_fixtures=include_fixtures)
+    }
+
     def team(team_id):
-        rows = [r for r in results if team_id in (r.game.home_id, r.game.away_id)][-lookback:]
+        rows = team_history[team_id]
         n = len(rows)
         margins, opponent_ratings, matched = [], [], []
         for r in rows:
             g = r.game
             home = team_id == g.home_id
             margins.append((r.home_score - r.away_score) * (1 if home else -1))
-            prior = forecast(history, g, as_of=g.start, config=config,
-                             include_fixtures=include_fixtures)
+            prior = pregame_ratings[g.game_id]
             opponent_ratings.append(prior.away_rating if home else prior.home_rating)
             entry = latest.get(g.game_id)
             b = entry[1] if entry is not None else None
