@@ -251,6 +251,22 @@ history remain in the decision count. Folds with no predictions contribute
 no errors, and all three pooled MAEs are null if nothing is scored.
 Insufficient training history raises an error identifying the window.
 
+Pass this point forecast report to
+`app.player_prop_interval_uncertainty.bootstrap_outcome_mae_differences`
+to estimate `ridge_minus_rolling`, `boosted_minus_rolling` and
+`boosted_minus_ridge`. Each difference uses absolute errors recomputed
+from the same frozen player-game rows. Negative values favor the first
+model. Each draw samples whole scored windows with replacement, using the
+same windows for all three comparisons and weighting by scored decisions.
+At least five scored windows and 200 draws are required. Empty windows
+count only toward the total number of windows. Defaults are 2,000 draws
+and seed 0.
+
+The 95% percentile ranges describe each comparison separately, conditional
+on the existing forecasts. They do not adjust for choosing among multiple
+models. Shared players and overlapping training histories can make windows
+dependent and the ranges too narrow.
+
 Use `compare_boosted_player_intervals` to fit XGBoost on the earliest
 period, estimate separate absolute-residual radii for the rolling and
 boosted models during a later calibration period, then compare interval
