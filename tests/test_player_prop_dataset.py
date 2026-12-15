@@ -1569,6 +1569,53 @@ def test_walk_forward_threshold_calibration_rejects_overlap_and_identifies_spars
         compare_walk_forward_threshold_calibration(store, (), line=20, windows=windows[:1])
 
 
+@pytest.mark.parametrize("field", ["as_of", "target_start", "schedule_available_at"])
+def test_player_decision_keys_distinguish_repeated_hour_instants(field):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    second = first.replace(fold=1)
+    # Keep the other timestamps fixed and valid for both occurrences.
+    cutoff = day(0.5) if field == "schedule_available_at" else day(0)
+    base = decision(1, day(1), as_of=cutoff)
+    early = replace(base, **{field: first})
+    late = replace(base, **{field: second})
+    lines = {early: 20, late: 21}
+    assert len(lines) == 2
+    assert lines[replace(early, **{field: first.astimezone(timezone.utc)})] == 20
+    assert lines[replace(late, **{field: second.astimezone(timezone.utc)})] == 21
+
+
+def test_player_decision_identity_retains_source_player_game_and_evidence():
+    base = decision(1, day(1))
+    variants = [
+        replace(base, market="minutes"), replace(base, provider="other"),
+        replace(base, dataset="other"), replace(base, player_id="other"),
+        replace(base, game_id="other"), replace(base, schedule_evidence="fixture://other"),
+    ]
+    assert len({base, *variants}) == 1 + len(variants)
+
+
+def test_market_comparison_rejects_later_forecast_with_same_local_time():
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    base = decision(1, day(1), as_of=first)
+    forecast = BaselineForecast(10, 20, 0.6, 0.4, 0)
+    prediction = ThresholdPrediction(base, forecast, 21, "over")
+    raw = ThresholdEvaluation(20, 1, 1, (prediction,), None, None)
+
+    def compare(at):
+        variant = replace(prediction, decision=replace(base, as_of=at))
+        boosted = replace(raw, predictions=(variant,))
+        report = WalkForwardThresholdComparison((), raw, boosted, raw)
+        quote = prop_quote(1, quoted_at=first - timedelta(minutes=10),
+                           available_at=first - timedelta(minutes=5))
+        return compare_walk_forward_prop_market(
+            report, [quote], source="fixture-book", max_quote_age=timedelta(hours=1),
+        )
+
+    with pytest.raises(ValueError, match="same line and labeled decisions"):
+        compare(first.replace(fold=1))
+    assert compare(first.astimezone(timezone.utc)) == compare(first)
+
+
 def test_market_comparison_uses_one_common_decisive_cohort():
     empirical = BaselineForecast(10, 20, 0.2, 0.3, 0.5)
     boosted = BaselineForecast(10, 20, 0.3, 0.2, 0.5)
