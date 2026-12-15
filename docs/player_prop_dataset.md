@@ -354,6 +354,10 @@ Keep the original authorized payload, mapping work and evidence privately.
 The importer verifies internal consistency and timing. It cannot establish
 source rights, identity mapping, timestamp authenticity or settlement rules.
 
+The Odds API and EndzoneAPI adapters match the provider's game start to the
+audited decision as a UTC instant. Different offsets may describe the same
+start, while the two occurrences of a repeated local time are distinct.
+
 ### Importing a saved Odds API player-prop snapshot
 
 Use one saved [historical event odds response](https://the-odds-api.com/liveapi/guides/v4/#get-historical-event-odds)

@@ -1,15 +1,20 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from math import log
 import sqlite3
 from stat import S_IMODE
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app import player_prop_readiness
+from app.endzone_player_props import map_endzone_yardage
 from app.historical_ingestion import (
     AvailabilityBasis, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot, sha256_rows,
 )
+from app.odds_api_player_props import map_player_prop_snapshot
+from app.player_decision_file import parse_decision
 from app.player_prop_capture import main
 from app.player_snapshot_store import PlayerSnapshotStore
 
@@ -157,6 +162,41 @@ def endzone_arguments(tmp_path, data):
     path.write_text(json.dumps(data))
     db = tmp_path / "private" / "players.sqlite3"
     return db, ["--db", str(db), "import-endzone", "--file", str(path)]
+
+
+@pytest.mark.parametrize("provider", ["odds_api", "endzone"])
+def test_provider_quote_mapping_compares_game_start_instants(provider):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    start = first.replace(fold=1)
+    provider_start = start.astimezone(timezone.utc)
+    capture_time = first.astimezone(timezone.utc) - timedelta(minutes=10)
+    quoted_at = (capture_time - timedelta(minutes=1)).isoformat()
+    if provider == "odds_api":
+        data = odds_api_data()
+        snapshot = data["snapshot"]
+        snapshot["timestamp"] = capture_time.isoformat()
+        snapshot["data"]["commence_time"] = provider_start.isoformat()
+        snapshot["data"]["bookmakers"][0]["markets"][0]["last_update"] = quoted_at
+        mapper = map_player_prop_snapshot
+        options = dict(event_id=data["event_id"], players=data["players"], market_key="player_points")
+    else:
+        data = endzone_data()
+        snapshot = data["snapshot"]
+        for prop in snapshot["data"]["props"]:
+            prop.update(scheduled_start=provider_start.isoformat(), captured_at=quoted_at)
+        mapper = map_endzone_yardage
+        options = {}
+
+    original = parse_decision(data["decisions"][0])
+    mapped = replace(original, as_of=start, target_start=start, schedule_available_at=capture_time)
+    options.update(snapshot_sha256=sha256_rows([snapshot]), bookmaker=data["bookmaker"],
+                   game_id=data["game_id"], available_at=capture_time)
+    row, = mapper(snapshot, decisions=(mapped,), **options)
+    assert (row["player_id"], row["quoted_at"]) == (mapped.player_id, quoted_at)
+
+    different_start = replace(mapped, as_of=first, target_start=first)
+    with pytest.raises(ValueError, match="schedule"):
+        mapper(snapshot, decisions=(different_start,), **options)
 
 
 def endzone_inspection_arguments(tmp_path, snapshot, digest=None):

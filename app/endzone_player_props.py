@@ -6,7 +6,7 @@ import re
 from .historical_ingestion import (
     NflverseAdapter, _nonempty, _number, _source_id, _timestamp, sha256_rows,
 )
-from .player_prop_dataset import PlayerDecision
+from .player_prop_dataset import PlayerDecision, _utc
 from .player_prop_quote_ingestion import SETTLEMENT
 
 
@@ -82,7 +82,7 @@ def map_endzone_yardage(
     provider = NflverseAdapter.PROVIDER
     game = _source_id("nfl", provider, "game", game_id)
     targets = {
-        (decision.player_id, decision.target_start) for decision in decisions
+        (decision.player_id, _utc(decision.target_start)) for decision in decisions
         if decision.sport == "NFL" and decision.provider == provider
         and decision.dataset == NflverseAdapter.PLAYER_STATS
         and decision.game_id == game and decision.market == market
@@ -100,7 +100,7 @@ def map_endzone_yardage(
         player = _source_id("nfl", provider, "player", gsis_id)
         if player not in player_ids:
             continue
-        start = _timestamp(row.get("scheduled_start"), "scheduled start")
+        start = _utc(_timestamp(row.get("scheduled_start"), "scheduled start"))
         quoted_at = _timestamp(row.get("captured_at"), "captured at")
         if (player, start) not in targets:
             raise ValueError("EndzoneAPI schedule does not match the audited decision")
