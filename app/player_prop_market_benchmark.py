@@ -10,7 +10,7 @@ from .market_quotes import latest_visible_quote, normalized_two_way_probability
 from .player_prop_dataset import PlayerDecision, _utc
 from .player_prop_thresholds import ThresholdEvaluation, ThresholdPrediction
 from .player_prop_threshold_walk_forward import WalkForwardThresholdComparison
-from .probability_metrics import Metrics, metrics
+from .probability_metrics import CalibrationBin, Metrics, calibration_bins, metrics
 
 
 @dataclass(frozen=True)
@@ -220,6 +220,15 @@ def benchmark_player_prop_market(
 
 
 @dataclass(frozen=True)
+class PropMarketReliability:
+    """Over probability deciles on the shared set of scored, non-push decisions."""
+    market: tuple[CalibrationBin, ...]
+    empirical: tuple[CalibrationBin, ...]
+    boosted: tuple[CalibrationBin, ...]
+    calibrated: tuple[CalibrationBin, ...]
+
+
+@dataclass(frozen=True)
 class PropMarketComparison:
     forecast_count: int
     matched_quotes: tuple[PlayerPropQuote, ...]
@@ -230,6 +239,7 @@ class PropMarketComparison:
     empirical: Metrics | None
     boosted: Metrics | None
     calibrated: Metrics | None
+    reliability: PropMarketReliability | None = None
 
 
 def compare_walk_forward_prop_market(
@@ -276,8 +286,21 @@ def compare_walk_forward_prop_market(
     def score(probabilities):
         return metrics(probabilities, labels) if labels else None
 
+    def curve(probabilities):
+        return calibration_bins(zip(probabilities, labels, strict=True))
+
+    reliability = None
+    if labels:
+        reliability = PropMarketReliability(
+            market=curve(market_probabilities),
+            empirical=curve(empirical_probabilities),
+            boosted=curve(boosted_probabilities),
+            calibrated=curve(calibrated_probabilities),
+        )
+
     return PropMarketComparison(
         len(cohort), tuple(matched), tuple(scored), pushes, no_decisive_probability,
         score(market_probabilities), score(empirical_probabilities),
         score(boosted_probabilities), score(calibrated_probabilities),
+        reliability=reliability,
     )
