@@ -7,12 +7,14 @@ from statistics import mean
 from typing import Literal
 
 from .player_prop_dataset import _utc
-from .player_prop_intervals import PlayerInterval, mean_interval_score, validated_interval_windows
+from .player_prop_intervals import (
+    PlayerInterval, _validate_coverage, mean_interval_score, validated_interval_windows,
+)
 from .player_prop_threshold_walk_forward import validated_calibration_windows
 from .player_prop_xgboost import WalkForwardBoostedIntervals, WalkForwardBoostedOutcomes, _center_mae
 from .probability_metrics import percentile_95
 
-Metric = Literal["interval_score", "mae"]
+Metric = Literal["interval_score", "mae", "coverage_gap"]
 Model = Literal["rolling", "ridge", "boosted"]
 
 
@@ -109,31 +111,69 @@ def bootstrap_mae_difference(
     return _bootstrap_difference(report, "mae", resamples, seed)
 
 
-def _bootstrap_difference(
-    report: WalkForwardBoostedIntervals, metric: Metric, resamples: int, seed: int,
-    model_name: Model = "boosted", reference_name: Model = "rolling",
-) -> IntervalScoreUncertainty:
+def _paired_windows(report: WalkForwardBoostedIntervals, *models: Model):
+    """Keep all requested models aligned on the same held-out decisions."""
     validated_calibration_windows(fold.window for fold in report.folds)
     coverage = report.folds[0].comparison.nominal_coverage
-    blocks = []
+    _validate_coverage(coverage)
     for fold in report.folds:
         comparison = fold.comparison
         if comparison.nominal_coverage != coverage:
             raise ValueError("all windows must use the same nominal coverage")
-        candidate = getattr(comparison, model_name)
-        baseline = getattr(comparison, reference_name)
-        if candidate is None or baseline is None:
+        scores = tuple(getattr(comparison, name) for name in models)
+        if any(score is None for score in scores):
             raise ValueError("ridge intervals required for every window")
-        left, right = candidate.intervals, baseline.intervals
-        if len(left) != len(right) or any(
-            _outcome(a) != _outcome(b) for a, b in zip(left, right, strict=True)
-        ):
-            raise ValueError("intervals must have paired decisions and outcomes")
-        if not left:
+        groups = tuple(score.intervals for score in scores)
+        first = groups[0]
+        for other in groups[1:]:
+            if len(first) != len(other) or any(
+                _outcome(a) != _outcome(b) for a, b in zip(first, other, strict=True)
+            ):
+                raise ValueError("intervals must have paired decisions and outcomes")
+        if not first:
             continue
         start, end = _utc(fold.window.test_cutoff), _utc(fold.window.test_end)
-        if any(not start <= _utc(row.as_of) < end for row in left):
+        if any(not start <= _utc(row.as_of) < end for row in first):
             raise ValueError("interval outside its test window")
+        yield coverage, groups
+
+
+@dataclass(frozen=True)
+class IntervalCoverageGaps:
+    nominal_coverage: float
+    rolling: IntervalScoreUncertainty
+    ridge: IntervalScoreUncertainty
+    boosted: IntervalScoreUncertainty
+
+
+def bootstrap_interval_coverage_gaps(
+    report: WalkForwardBoostedIntervals, *, resamples: int = 2000, seed: int = 0,
+) -> IntervalCoverageGaps:
+    """Estimate observed minus nominal coverage for each model on shared windows."""
+    rolling, ridge, boosted = [], [], []
+    for target, groups in _paired_windows(report, "rolling", "ridge", "boosted"):
+        for blocks, rows in zip((rolling, ridge, boosted), groups, strict=True):
+            for row in rows:
+                if not all(map(isfinite, (row.lower, row.upper, row.actual))) or row.lower > row.upper:
+                    raise ValueError("finite outcomes and ordered finite bounds required")
+            blocks.append((len(rows), mean(row.covered for row in rows) - target))
+
+    def estimate(blocks):
+        return _bootstrap_blocks(blocks, len(report.folds), "coverage_gap", resamples, seed)
+
+    return IntervalCoverageGaps(
+        report.folds[0].comparison.nominal_coverage,
+        estimate(rolling), estimate(ridge), estimate(boosted),
+    )
+
+
+def _bootstrap_difference(
+    report: WalkForwardBoostedIntervals, metric: Literal["interval_score", "mae"],
+    resamples: int, seed: int,
+    model_name: Model = "boosted", reference_name: Model = "rolling",
+) -> IntervalScoreUncertainty:
+    blocks = []
+    for coverage, (left, right) in _paired_windows(report, model_name, reference_name):
         if metric == "mae":
             model = _center_mae(left)
             reference = _center_mae(right)
