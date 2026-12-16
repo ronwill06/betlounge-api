@@ -17,6 +17,7 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_interval_uncertainty import (
+    bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
     bootstrap_mae_difference, bootstrap_outcome_mae_differences,
 )
@@ -1356,6 +1357,58 @@ def interval_backtest(store):
     )
 
 
+def test_interval_bootstrap_coverage_gaps_weight_decisions_and_include_endpoints(interval_backtest):
+    folds = []
+    for fold in interval_backtest.folds:
+        comparison = fold.comparison
+
+        def bounds(model, offset):
+            rows = tuple(
+                replace(row, lower=row.actual + offset, upper=row.actual + offset + 2,
+                        center=row.actual + offset + 1) for row in model.intervals
+            )
+            return replace(model, intervals=rows, observed_coverage=None)
+
+        # Ridge covers only the two three-decision periods. The other
+        # periods miss, except for the empty period which contributes nothing.
+        paired = replace(
+            comparison, nominal_coverage=0.8,
+            rolling=bounds(comparison.rolling, 1),
+            ridge=bounds(comparison.ridge, 0 if len(comparison.ridge.intervals) == 3 else -3),
+            boosted=bounds(comparison.boosted, -2),
+        )
+        folds.append(replace(fold, comparison=paired))
+    report = replace(interval_backtest, folds=tuple(folds))
+    result = bootstrap_interval_coverage_gaps(report, resamples=300, seed=42)
+    assert result == bootstrap_interval_coverage_gaps(report, resamples=300, seed=42)
+    assert result.nominal_coverage == 0.8
+    assert result.rolling.difference == pytest.approx(-0.8)
+    assert result.boosted.difference == pytest.approx(0.2)
+    gap = result.ridge
+    assert (gap.window_count, gap.scored_windows, gap.scored_decisions) == (6, 5, 11)
+    assert (gap.metric, gap.resamples, gap.seed) == ("coverage_gap", 300, 42)
+    assert gap.difference == pytest.approx(6 / 11 - 0.8)
+    assert gap.lower < gap.difference < gap.upper
+    assert bootstrap_interval_coverage_gaps(
+        replace(report, folds=report.folds[:-1]), resamples=300, seed=42,
+    ).ridge == replace(gap, window_count=5)
+
+
+def test_interval_bootstrap_coverage_rejects_invalid_bounds_or_targets(interval_backtest):
+    first, *rest = interval_backtest.folds
+    ridge = first.comparison.ridge
+    row, *others = ridge.intervals
+    for invalid in (replace(row, lower=row.upper + 1), replace(row, upper=float("nan"))):
+        bad = replace(ridge, intervals=(invalid, *others))
+        fold = replace(first, comparison=replace(first.comparison, ridge=bad))
+        with pytest.raises(ValueError, match="bounds"):
+            bootstrap_interval_coverage_gaps(replace(interval_backtest, folds=(fold, *rest)))
+    for target in (0.6, 1.0):
+        fold = replace(first, comparison=replace(first.comparison, nominal_coverage=target))
+        with pytest.raises(ValueError, match="coverage"):
+            bootstrap_interval_coverage_gaps(replace(interval_backtest, folds=(fold, *rest)))
+
+
 def test_interval_bootstrap_weights_decisions_and_skips_empty_windows(interval_backtest):
     report = interval_backtest
     result = bootstrap_interval_score_difference(report, resamples=300, seed=42)
@@ -1507,6 +1560,7 @@ def test_interval_bootstrap_keeps_identical_models_paired(interval_backtest):
 
 
 @pytest.mark.parametrize("bootstrap", [
+    bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences, bootstrap_mae_difference,
 ])
 def test_interval_bootstrap_rejects_sparse_or_misaligned_comparisons(interval_backtest, bootstrap):

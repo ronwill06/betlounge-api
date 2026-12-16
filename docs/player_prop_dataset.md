@@ -317,6 +317,16 @@ The result identifies the metric as `mae` or `interval_score`. Negative
 MAE differences favor XGBoost. A range spanning zero leaves the direction
 of the improvement uncertain.
 
+Use `app.player_prop_interval_uncertainty.bootstrap_interval_coverage_gaps`
+to compare each model with the common nominal coverage target. For
+`rolling`, `ridge` and `boosted`, `difference` is the fraction of scored
+outcomes inside the bounds (including either endpoint) minus the target.
+Multiply by 100 for percentage points. Negative values indicate undercoverage.
+Each estimate uses the same paired windows, decision weights and five-window
+minimum as the score comparisons. A 95% range spanning zero leaves the
+direction uncertain. Check width and interval score alongside coverage
+because wider intervals can cover more outcomes without improving precision.
+
 These estimates condition on the existing fits and scored windows. Shared
 players and overlapping training histories can make windows dependent and
 the interval too narrow.
