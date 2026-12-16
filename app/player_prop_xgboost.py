@@ -1,14 +1,12 @@
 """Compare fixed boosted and ridge player-outcome models with the rolling mean."""
 
-from bisect import bisect_right
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from statistics import mean
 from typing import Iterable, Sequence
 
 from .player_prop_dataset import (
-    PlayerDecision, SplitDecisionWindowError, _utc, build_chronological_datasets,
+    PlayerDecision, _utc, build_chronological_datasets,
     walk_forward_decisions,
 )
 from .player_prop_features import FEATURE_VERSION
@@ -16,7 +14,9 @@ from .player_prop_intervals import (
     PlayerInterval, PlayerIntervalWindow, interval_miss_counts, mean_interval_score,
     residual_radius, validated_interval_windows,
 )
-from .player_prop_threshold_walk_forward import ThresholdCalibrationWindow, validated_calibration_windows
+from .player_prop_threshold_walk_forward import (
+    ThresholdCalibrationWindow, group_market_decisions, validated_calibration_windows,
+)
 from .player_snapshot_store import PlayerSnapshotStore
 
 MODEL_VERSION = "player_prop_xgboost_v1"
@@ -333,26 +333,7 @@ def compare_walk_forward_intervals_by_market(
 ) -> tuple[MarketIntervalReport, ...]:
     """Evaluate independent market streams on one archive snapshot and schedule."""
     windows = validated_calibration_windows(windows)
-    boundaries = sorted({
-        _utc(t) for w in windows for t in (w.train_cutoff, w.test_cutoff, w.test_end)
-    })
-    groups = defaultdict(list)
-    starts, partitions = {}, {}
-    for decision in decisions:
-        if decision.is_fixture is not include_fixtures:
-            raise ValueError("all decisions must match the requested fixture mode")
-        game = decision.sport, decision.game_id
-        start = _utc(decision.target_start)
-        if starts.setdefault(game, start) != start:
-            raise ValueError("conflicting target schedules across markets")
-        # A decision exactly at a cutoff belongs to the later period.
-        partition = bisect_right(boundaries, _utc(decision.as_of))
-        if partitions.setdefault(game, partition) != partition:
-            raise SplitDecisionWindowError("A cutoff splits decisions for the same game across markets.")
-        groups[decision.stream].append(decision)
-    if not groups:
-        raise ValueError("at least one decision required")
-
+    groups = group_market_decisions(decisions, windows, include_fixtures=include_fixtures)
     results = []
     with store.read_snapshot() as reader:
         for stream, group in sorted(groups.items()):

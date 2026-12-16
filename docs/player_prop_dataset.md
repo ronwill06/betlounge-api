@@ -420,6 +420,23 @@ training or calibration data raises an error identifying its test start.
 The pooled forecasts can feed the existing market benchmark or paper
 replay using the same prespecified line and settlement mapping.
 
+For multiple markets, call
+`app.player_prop_threshold_walk_forward.compare_walk_forward_thresholds_by_market`
+with the same options, replacing `line` with a `lines` mapping from
+`(sport, market)` to one finite numeric threshold per requested market.
+Choose thresholds before examining holdout outcomes. Missing and extra
+keys are rejected. Providers for the same sport and market use the same
+line but fit and calibrate independently.
+
+The result is a tuple of `MarketThresholdReport` entries sorted by sport,
+provider, dataset and market. Each entry's `report` contains empirical,
+boosted and temperature-adjusted predictions, Brier scores and log losses.
+Use `entry.report.adjusted.line` and `len(entry.report.adjusted.predictions)`
+to check the threshold and scored count. Equality is a separate outcome.
+All entries share one archive snapshot, fixture mode and UTC schedule.
+The same whole-game checks apply as for grouped intervals. Insufficient
+training or calibration data fails the batch with stream and window context.
+
 Use `compare_walk_forward_prop_market` to benchmark empirical, boosted,
 temperature-adjusted and market probabilities together. It uses one
 prespecified quote source and the same quote for all variants.

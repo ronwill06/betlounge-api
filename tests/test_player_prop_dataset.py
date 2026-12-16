@@ -48,7 +48,7 @@ from app.player_prop_xgboost import (
 )
 from app.player_prop_threshold_walk_forward import (
     ThresholdCalibrationWindow, WalkForwardThresholdComparison,
-    compare_walk_forward_threshold_calibration,
+    compare_walk_forward_threshold_calibration, compare_walk_forward_thresholds_by_market,
 )
 from app.player_snapshot_store import PlayerSnapshotStore
 from app.prop_forecasting import BaselineForecast
@@ -1854,6 +1854,83 @@ def test_paper_player_props_rejects_duplicate_decisions():
         evaluate_paper_player_props(
             report, [prop_quote(5)], source="fixture-book",
             max_quote_age=timedelta(hours=1), minimum_expected_units=Decimal(0),
+        )
+
+
+def test_thresholds_by_market_preserve_lines_and_snapshot(store, monkeypatch):
+    for i in range(15):
+        append_nba(store, i, day(i), (10, 20, 30)[i % 3], minutes=(25, 35)[i % 2],
+                   version=i + 1, available=day(i + 0.2))
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    points = [decision(i, day(i)) for i in range(15)]
+    minutes = [replace(d, market="minutes") for d in points[:-1]]
+    windows = (
+        ThresholdCalibrationWindow(day(4), day(8), day(11), day(11)),
+        ThresholdCalibrationWindow(day(7), day(11), day(15), day(16)),
+    )
+    options = dict(include_fixtures=True, min_samples=1, min_train=3, min_calibration=3)
+    lines = {("NBA", "points"): 20, ("NBA", "minutes"): 30.5}
+    expected = [
+        compare_walk_forward_threshold_calibration(
+            store, group, line=line, windows=windows, **options,
+        )
+        for group, line in ((minutes, 30.5), (points, 20))
+    ]
+
+    def correct_after_minutes(reader, group, **kwargs):
+        report = compare_walk_forward_threshold_calibration(reader, group, **kwargs)
+        if group[0].market == "minutes":
+            append_nba(store, 14, day(14), 12, minutes=25, version=16, available=day(15.5))
+        return report
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            player_prop_threshold_walk_forward, "compare_walk_forward_threshold_calibration",
+            correct_after_minutes,
+        )
+        results = compare_walk_forward_thresholds_by_market(
+            store, iter(points + minutes), windows=iter(windows), lines=lines, **options,
+        )
+    assert [(r.sport, r.provider, r.dataset, r.market, r.is_fixture) for r in results] == [
+        minutes[0].stream, points[0].stream,
+    ]
+    assert [r.report for r in results] == expected
+    assert [len(r.report.adjusted.predictions) for r in results] == [6, 7]
+    assert any(p.outcome == "equal" for p in results[1].report.adjusted.predictions)
+    assert results[1].report.adjusted.predictions[-1].actual == 30
+    revised = compare_walk_forward_threshold_calibration(
+        store, points, line=20, windows=windows, **options,
+    )
+    assert revised.adjusted.predictions[-1].actual == 12
+
+
+@pytest.mark.parametrize("lines", [
+    {}, {("NFL", "points"): 20}, {("NBA", "points"): 20, ("NBA", "minutes"): 30},
+    {("NBA", "points"): float("nan")}, {("NBA", "points"): True},
+    [(("NBA", "points"), 15), (("NBA", "points"), 20)],
+])
+def test_thresholds_by_market_require_exact_finite_lines(store, lines):
+    with pytest.raises(ValueError, match="line"):
+        compare_walk_forward_thresholds_by_market(
+            store, [decision(1, day(1))], include_fixtures=True, lines=lines,
+            windows=[ThresholdCalibrationWindow(day(4), day(8), day(11), day(11))],
+        )
+
+
+def test_thresholds_by_market_reject_cross_market_split_and_sparse_training(store):
+    options = dict(
+        include_fixtures=True, windows=[ThresholdCalibrationWindow(day(4), day(8), day(11), day(11))],
+    )
+    early = decision(8, day(8), as_of=day(7.9))
+    late = replace(decision(8, day(8)), market="minutes")
+    with pytest.raises(ValueError, match="splits decisions for the same game"):
+        compare_walk_forward_thresholds_by_market(
+            store, [early, late], lines={("NBA", "points"): 20, ("NBA", "minutes"): 30}, **options,
+        )
+    with pytest.raises(ValueError, match="NBA.*points.*window starting.*insufficient"):
+        compare_walk_forward_thresholds_by_market(
+            store, [early], lines={("NBA", "points"): 20}, **options,
         )
 
 
