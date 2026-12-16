@@ -17,7 +17,8 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_interval_uncertainty import (
-    bootstrap_interval_score_difference, bootstrap_mae_difference, bootstrap_outcome_mae_differences,
+    bootstrap_interval_score_difference, bootstrap_interval_score_differences,
+    bootstrap_mae_difference, bootstrap_outcome_mae_differences,
 )
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
@@ -1375,6 +1376,84 @@ def test_interval_bootstrap_weights_decisions_and_skips_empty_windows(interval_b
     ) == replace(result, window_count=5)
 
 
+def test_interval_bootstrap_all_pairs_match_pooled_scores(interval_backtest):
+    report = interval_backtest
+    options = dict(resamples=300, seed=42)
+    result = bootstrap_interval_score_differences(report, **options)
+    assert result.boosted_minus_rolling == bootstrap_interval_score_difference(report, **options)
+    assert result.ridge_minus_rolling.difference == pytest.approx(
+        report.ridge.mean_interval_score - report.rolling.mean_interval_score
+    )
+    assert result.boosted_minus_ridge.difference == pytest.approx(
+        report.boosted.mean_interval_score - report.ridge.mean_interval_score
+    )
+    gap = result.boosted_minus_ridge
+    assert (gap.window_count, gap.scored_windows, gap.scored_decisions) == (6, 5, 11)
+    assert (gap.metric, gap.resamples, gap.seed) == ("interval_score", 300, 42)
+    assert result == bootstrap_interval_score_differences(report, **options)
+
+
+def test_interval_bootstrap_keeps_ridge_misses_paired_with_widths(interval_backtest):
+    folds = []
+    for i, fold in enumerate(interval_backtest.folds):
+        comparison = fold.comparison
+
+        def bounds(model, low, high):
+            rows = tuple(
+                replace(row, lower=row.actual + low, upper=row.actual + high,
+                        center=row.actual + (low + high) / 2)
+                for row in model.intervals
+            )
+            return replace(model, intervals=rows, mean_interval_score=None)
+
+        # At 50% coverage the one-unit ridge miss costs four. All scores
+        # vary by window, but the paired gaps are constant: 6-8, 4-8, 4-6.
+        paired = replace(comparison, rolling=bounds(comparison.rolling, -4, 4 + i),
+                         ridge=bounds(comparison.ridge, 1, 3 + i),
+                         boosted=bounds(comparison.boosted, -2, 2 + i))
+        folds.append(replace(fold, comparison=paired))
+    result = bootstrap_interval_score_differences(replace(interval_backtest, folds=tuple(folds)))
+    for gap, expected in [(result.ridge_minus_rolling, -2), (result.boosted_minus_rolling, -4),
+                          (result.boosted_minus_ridge, -2)]:
+        assert gap.lower == gap.difference == gap.upper == expected
+
+
+def test_interval_bootstrap_requires_matching_ridge_rows_only_for_all_pairs(interval_backtest):
+    first, *rest = interval_backtest.folds
+    ridge = first.comparison.ridge
+    row, *others = ridge.intervals
+
+    def report_with(model):
+        fold = replace(first, comparison=replace(first.comparison, ridge=model))
+        return replace(interval_backtest, folds=(fold, *rest))
+
+    assert bootstrap_interval_score_difference(report_with(None)) == bootstrap_interval_score_difference(
+        interval_backtest
+    )
+    with pytest.raises(ValueError, match="ridge"):
+        bootstrap_interval_score_differences(report_with(None))
+    with pytest.raises(ValueError, match="paired decisions"):
+        bootstrap_interval_score_differences(report_with(replace(ridge, intervals=tuple(others))))
+    for invalid in (replace(row, actual=row.actual + 1), replace(row, as_of=first.window.test_end)):
+        with pytest.raises(ValueError, match="paired decisions"):
+            bootstrap_interval_score_differences(report_with(replace(ridge, intervals=(invalid, *others))))
+
+
+def test_interval_bootstrap_rejects_aligned_rows_at_exclusive_end(interval_backtest):
+    first, *rest = interval_backtest.folds
+
+    def move_first(model):
+        row, *others = model.intervals
+        return replace(model, intervals=(replace(row, as_of=first.window.test_end), *others))
+
+    comparison = first.comparison
+    shifted = replace(comparison, rolling=move_first(comparison.rolling),
+                      ridge=move_first(comparison.ridge), boosted=move_first(comparison.boosted))
+    report = replace(interval_backtest, folds=(replace(first, comparison=shifted), *rest))
+    with pytest.raises(ValueError, match="outside its test window"):
+        bootstrap_interval_score_differences(report)
+
+
 def test_mae_bootstrap_weights_decisions_and_skips_empty_windows(interval_backtest):
     report = interval_backtest
     result = bootstrap_mae_difference(report, resamples=300, seed=42)
@@ -1427,7 +1506,9 @@ def test_interval_bootstrap_keeps_identical_models_paired(interval_backtest):
     assert result.lower == result.upper == result.difference == 0
 
 
-@pytest.mark.parametrize("bootstrap", [bootstrap_interval_score_difference, bootstrap_mae_difference])
+@pytest.mark.parametrize("bootstrap", [
+    bootstrap_interval_score_difference, bootstrap_interval_score_differences, bootstrap_mae_difference,
+])
 def test_interval_bootstrap_rejects_sparse_or_misaligned_comparisons(interval_backtest, bootstrap):
     report = interval_backtest
     with pytest.raises(ValueError, match="five scored windows"):
