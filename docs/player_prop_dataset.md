@@ -290,6 +290,24 @@ weights each scored decision equally, even when window sizes differ.
 Unlabeled decisions contribute to the holdout count only. MAE is null
 when no decisions were scored.
 
+For multiple sports or markets, use
+`app.player_prop_xgboost.compare_walk_forward_intervals_by_market` with
+the same arguments. It returns a tuple of `MarketIntervalReport` entries
+sorted by sport, provider, dataset and market. Each entry identifies the
+fixture mode and carries an independent walk-forward `report` with its
+own fits, calibration radii, sample counts and scores. All entries use
+one archive snapshot and the same UTC windows. Compare coverage against
+the target within each stream. Keep errors in their original units
+(for example, points and yards) separate.
+
+Use one fixture mode per call. Decisions for the same sport and game ID
+must agree on scheduled start and stay together across training,
+calibration and test boundaries, including the exclusive test end.
+Use stable namespaced IDs. The evaluator cannot reconcile different IDs
+for the same game. Insufficient training or calibration history fails
+the batch with the affected stream and window. For sports with different
+season schedules, use separate calls with appropriate windows.
+
 Pass the resulting report to
 `app.player_prop_interval_uncertainty.bootstrap_interval_score_difference`
 for an exploratory 95% percentile interval on the XGBoost minus rolling

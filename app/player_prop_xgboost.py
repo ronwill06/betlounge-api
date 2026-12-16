@@ -1,12 +1,15 @@
 """Compare fixed boosted and ridge player-outcome models with the rolling mean."""
 
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from statistics import mean
 from typing import Iterable, Sequence
 
 from .player_prop_dataset import (
-    PlayerDecision, _utc, build_chronological_datasets, walk_forward_decisions,
+    PlayerDecision, SplitDecisionWindowError, _utc, build_chronological_datasets,
+    walk_forward_decisions,
 )
 from .player_prop_features import FEATURE_VERSION
 from .player_prop_intervals import (
@@ -311,3 +314,55 @@ def compare_walk_forward_boosted_intervals(
         _pool_interval_scores((f.comparison.boosted for f in folds), nominal_coverage),
         ridge=_pool_interval_scores((f.comparison.ridge for f in folds), nominal_coverage),
     )
+
+
+@dataclass(frozen=True)
+class MarketIntervalReport:
+    sport: str
+    provider: str
+    dataset: str
+    market: str
+    is_fixture: bool
+    report: WalkForwardBoostedIntervals
+
+
+def compare_walk_forward_intervals_by_market(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    windows: Iterable[ThresholdCalibrationWindow], nominal_coverage: float = 0.8,
+    include_fixtures: bool = False, lookback: int = 20, recent: int = 5, min_train: int = 30,
+) -> tuple[MarketIntervalReport, ...]:
+    """Evaluate independent market streams on one archive snapshot and schedule."""
+    windows = validated_calibration_windows(windows)
+    boundaries = sorted({
+        _utc(t) for w in windows for t in (w.train_cutoff, w.test_cutoff, w.test_end)
+    })
+    groups = defaultdict(list)
+    starts, partitions = {}, {}
+    for decision in decisions:
+        if decision.is_fixture is not include_fixtures:
+            raise ValueError("all decisions must match the requested fixture mode")
+        game = decision.sport, decision.game_id
+        start = _utc(decision.target_start)
+        if starts.setdefault(game, start) != start:
+            raise ValueError("conflicting target schedules across markets")
+        # A decision exactly at a cutoff belongs to the later period.
+        partition = bisect_right(boundaries, _utc(decision.as_of))
+        if partitions.setdefault(game, partition) != partition:
+            raise SplitDecisionWindowError("A cutoff splits decisions for the same game across markets.")
+        groups[decision.stream].append(decision)
+    if not groups:
+        raise ValueError("at least one decision required")
+
+    results = []
+    with store.read_snapshot() as reader:
+        for stream, group in sorted(groups.items()):
+            try:
+                report = compare_walk_forward_boosted_intervals(
+                    reader, group, windows=windows, nominal_coverage=nominal_coverage,
+                    include_fixtures=include_fixtures, lookback=lookback, recent=recent,
+                    min_train=min_train,
+                )
+            except ValueError as exc:
+                raise ValueError(f"{'/'.join(stream[:4])}: {exc}") from exc
+            results.append(MarketIntervalReport(*stream, report))
+    return tuple(results)

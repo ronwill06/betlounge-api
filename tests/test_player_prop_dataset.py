@@ -44,6 +44,7 @@ from app.player_prop_thresholds import (
 from app.player_prop_xgboost import (
     compare_boosted_player_intervals, compare_boosted_player_outcomes,
     compare_walk_forward_boosted_intervals, compare_walk_forward_boosted_outcomes,
+    compare_walk_forward_intervals_by_market,
 )
 from app.player_prop_threshold_walk_forward import (
     ThresholdCalibrationWindow, WalkForwardThresholdComparison,
@@ -1264,6 +1265,109 @@ def test_walk_forward_boosted_intervals_keep_unlabeled_window(store):
         assert pooled.mae is None
         assert pooled.scored_intervals == pooled.below_count == pooled.above_count == 0
         assert pooled.observed_coverage is pooled.mean_width is pooled.mean_interval_score is None
+
+
+def test_intervals_by_market_match_independent_runs_during_correction(store, monkeypatch):
+    points, minutes, yards = [], [], []
+    for i in range(9):
+        available = day(i + 0.2)
+        append_nba(store, i, day(i), i + 10, version=i + 1, available=available)
+        points.append(decision(i, day(i)))
+        minutes.append(replace(points[-1], market="minutes"))
+        rows = [dict(game_id=str(i), player_id="p", game_start=day(i).isoformat(),
+                     receiving_yards=50 + i, targets=7, played=True)]
+        source = SourceSnapshot(
+            "nflverse", "player_stats", i + 1, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+        yards.append(PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        ))
+    yards.pop()  # One fewer NFL decision in the test period.
+    windows = [ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))]
+    options = dict(nominal_coverage=0.5, include_fixtures=True, min_train=3)
+    expected = [
+        compare_walk_forward_boosted_intervals(store, group, windows=windows, **options)
+        for group in (minutes, points, yards)
+    ]
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+
+    def correct_after_minutes(reader, group, **kwargs):
+        report = compare_walk_forward_boosted_intervals(reader, group, **kwargs)
+        if group[0].market == "minutes":
+            append_nba(store, 8, day(8), 42, version=10, available=day(8.5))
+        return report
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            player_prop_xgboost, "compare_walk_forward_boosted_intervals", correct_after_minutes,
+        )
+        results = compare_walk_forward_intervals_by_market(
+            store, iter(yards + points + minutes), windows=iter(windows), **options,
+        )
+    assert [(r.sport, r.provider, r.dataset, r.market, r.is_fixture) for r in results] == [
+        minutes[0].stream, points[0].stream, yards[0].stream,
+    ]
+    assert [r.report for r in results] == expected
+    assert [r.report.rolling.scored_intervals for r in results] == [2, 2, 1]
+    later = compare_walk_forward_boosted_intervals(store, points, windows=windows, **options)
+    assert later.folds[0].comparison.rolling.intervals[-1].actual == 42
+    assert expected[1].folds[0].comparison.rolling.intervals[-1].actual == 18
+
+
+def test_intervals_by_market_keep_mlb_providers_separate(store):
+    decisions = []
+    adapter = MlbGameTotalsAdapter()
+    for provider, hits in (("fixture_b", 2), ("fixture_a", 1)):
+        for i in range(8):
+            rows = [dict(game_id=str(i), player_id="p", game_start=day(i).isoformat(),
+                         is_final=True, played=True, plate_appearances=4, hits=hits)]
+            source = SourceSnapshot(
+                provider, adapter.DATASET, i + 1, "fixture://mlb", "fixture://terms",
+                day(i + 0.2), day(i + 0.2), AvailabilityBasis.FIXTURE_DECLARED,
+                sha256_rows(rows), True,
+            )
+            store.append(source, adapter.normalize(source, rows))
+            decisions.append(PlayerDecision(
+                "MLB", provider, adapter.DATASET, f"mlb:{provider}:player:p",
+                f"mlb:{provider}:game:{i}", "hits", day(i), day(i),
+                day(i - 0.1), "fixture://schedule", True,
+            ))
+    reports = compare_walk_forward_intervals_by_market(
+        store, decisions, include_fixtures=True, nominal_coverage=0.5, min_train=3,
+        windows=[ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))],
+    )
+    assert [(r.provider, r.report.folds[0].comparison.rolling.intervals[0].center)
+            for r in reports] == [("fixture_a", 1), ("fixture_b", 2)]
+
+
+@pytest.mark.parametrize("boundary", [4, 7, 9])
+def test_intervals_by_market_reject_game_split_across_markets(store, boundary):
+    early = decision(boundary, day(boundary), as_of=day(boundary - 0.1))
+    late = replace(decision(boundary, day(boundary)), market="minutes")
+    with pytest.raises(ValueError, match="splits decisions for the same game"):
+        compare_walk_forward_intervals_by_market(
+            store, [early, late], include_fixtures=True,
+            windows=[ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))],
+        )
+
+
+def test_intervals_by_market_reject_invalid_or_sparse_groups(store):
+    options = dict(windows=[ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))])
+    row = decision(0, day(0))
+    with pytest.raises(ValueError, match="at least one decision"):
+        compare_walk_forward_intervals_by_market(store, [], **options)
+    with pytest.raises(ValueError, match="fixture mode"):
+        compare_walk_forward_intervals_by_market(store, [row], **options)
+    conflict = replace(row, market="minutes", target_start=day(1))
+    with pytest.raises(ValueError, match="conflicting target schedules"):
+        compare_walk_forward_intervals_by_market(store, [row, conflict], include_fixtures=True, **options)
+    with pytest.raises(ValueError, match="NBA.*points.*window starting.*insufficient"):
+        compare_walk_forward_intervals_by_market(store, [row], include_fixtures=True, **options)
 
 
 def test_walk_forward_boosted_intervals_reject_invalid_windows(store):
