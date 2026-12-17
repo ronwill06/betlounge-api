@@ -132,6 +132,27 @@ metrics remain unavailable. Keep the cutoff and candidate set fixed when
 reviewing holdout performance. A validation win alone does not establish
 improvement on future games.
 
+### Walk-forward joint comparison
+
+Call `app.player_prop_joint.compare_walk_forward_joint_shrinkage` with
+the same decisions and fixed lines. Replace the two cutoff arguments with
+`windows`, an ordered sequence of disjoint `PlayerIntervalWindow` test
+periods. Set the schedule before examining results.
+
+Each window selects a weight from all supplied earlier decisions with
+labels available strictly before `train_cutoff`. It scores decisions in
+`[train_cutoff, test_end)` using that window's `labels_as_of`. An earlier
+test game can inform later selections only as known at their cutoffs.
+All windows read one archive snapshot. A window without test decisions
+or enough scored validation games raises an error.
+
+Inspect `folds[i].comparison` for that period's weight and scores. The
+pooled `empirical` and `selected` summaries count decisions, forecasts,
+labeled games and scored games. Each scored game contributes equally to
+`paired_brier` and `paired_log_loss`. Both metrics are `None` if no games
+can be scored. These results evaluate the selection procedure across
+periods and do not assign a single weight for future use.
+
 ### Reliability by ordered outcome
 
 Read `report.reliability` on the result of `evaluate_joint_thresholds`.

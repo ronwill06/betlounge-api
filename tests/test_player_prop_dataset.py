@@ -17,7 +17,8 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_joint import (
-    compare_joint_shrinkage, evaluate_joint_thresholds, shrink_joint_thresholds, simulate_joint_thresholds,
+    compare_joint_shrinkage, compare_walk_forward_joint_shrinkage, evaluate_joint_thresholds,
+    shrink_joint_thresholds, simulate_joint_thresholds,
 )
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
@@ -399,6 +400,70 @@ def test_joint_weight_selection_rejects_split_games_and_mixed_streams(store):
         compare_joint_shrinkage(store, (*prior, (a, b)), **(options | {"labels_as_of": day(4)}))
     with pytest.raises(ValueError, match="minimum validation"):
         compare_joint_shrinkage(store, (*prior, (a, b)), **(options | {"min_validation": True}))
+
+
+def test_joint_walk_forward_refreezes_labels_and_pools_by_scored_game(store):
+    values = [(10, 10), (30, 30), (10, 10), (30, 30), (10, 30), (30, 10), (30, 30)]
+    for i, (points, minutes) in enumerate(values):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    windows = (PlayerIntervalWindow(day(4), day(5), day(8)),
+               PlayerIntervalWindow(day(5), day(7), day(8)))
+
+    def replay():
+        return compare_walk_forward_joint_shrinkage(
+            store, _joint_pairs(7, 3, 6, 4, 2, 5), windows=iter(windows),
+            first_line=20, second_line=20, lookback=2, min_samples=2,
+            min_validation=2, include_fixtures=True,
+        )
+
+    result = replay()
+    first, second = (fold.comparison for fold in result.folds)
+    assert (first.validation_scored, second.validation_scored) == (2, 3)
+    assert (first.selected.independence_weight, second.selected.independence_weight) == (0, 5)
+    assert [s.first.as_of for s in first.selected.scores] == [day(4)]
+    assert [s.first.as_of for s in second.selected.scores] == [day(5), day(6)]
+    for name in ("empirical", "selected"):
+        pool = getattr(result, name)
+        left, right = getattr(first, name), getattr(second, name)
+        assert (pool.decisions, pool.forecasted, pool.labeled, pool.scored_games) == (3, 3, 3, 3)
+        assert pool.paired_brier == pytest.approx((left.paired_brier + 2 * right.paired_brier) / 3)
+        assert pool.paired_log_loss == pytest.approx((left.log_loss.paired + 2 * right.log_loss.paired) / 3)
+
+    # The first window's scoring date is later than the second window's selection date.
+    append_nba(store, 4, day(4), 30, minutes=30, version=8, available=day(7))
+    revised = replay()
+    assert revised.folds[0].comparison.selected.paired_brier < first.selected.paired_brier
+    assert revised.folds[1].comparison == second
+
+
+def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
+    for i in range(5):
+        append_nba(store, i, day(i), 30, version=i + 1, available=day(i + 0.2))
+    options = dict(first_line=20, second_line=20, min_samples=2, min_validation=2,
+                   include_fixtures=True)
+    early = PlayerIntervalWindow(day(4), day(5), day(5))
+    late = PlayerIntervalWindow(day(5), day(6), day(6))
+    pairs = tuple(_joint_pairs(2, 3, 4, 5))
+    empty = compare_walk_forward_joint_shrinkage(store, pairs, windows=[late], **options)
+    assert empty.selected.scored_games == 0
+    assert empty.selected.paired_brier is empty.selected.paired_log_loss is None
+    mixed = compare_walk_forward_joint_shrinkage(store, pairs, windows=[early, late], **options)
+    assert (mixed.selected.decisions, mixed.selected.forecasted, mixed.selected.labeled) == (2, 2, 1)
+    assert mixed.selected.scored_games == 1
+    assert mixed.selected.paired_brier == mixed.selected.paired_log_loss == 0
+
+
+def test_joint_walk_forward_rejects_overlap_split_games_and_insufficient_history(store):
+    window = PlayerIntervalWindow(day(4), day(5), day(6))
+    options = dict(first_line=20, second_line=20, min_validation=2, include_fixtures=True)
+    pairs = tuple(_joint_pairs(2, 3, 4, 5))
+    with pytest.raises(ValueError, match="ordered and disjoint"):
+        compare_walk_forward_joint_shrinkage(store, pairs, windows=[window, window], **options)
+    earlier = tuple(replace(d, as_of=day(5) - timedelta(minutes=30)) for d in pairs[-1])
+    with pytest.raises(ValueError, match="one pair per game"):
+        compare_walk_forward_joint_shrinkage(store, (*pairs, earlier), windows=[window], **options)
+    with pytest.raises(ValueError, match="window starting .*insufficient scored"):
+        compare_walk_forward_joint_shrinkage(store, pairs, windows=[window], **options)
 
 
 def test_joint_reliability_compares_models_on_all_ordered_pairs(joint_backtest):
