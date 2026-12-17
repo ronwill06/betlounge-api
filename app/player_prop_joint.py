@@ -10,6 +10,7 @@ from statistics import mean
 from typing import Iterable
 
 from .player_prop_dataset import PlayerDecision, _utc, audit_player_outcome_coverage
+from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_prop_thresholds import OUTCOMES, PRIOR_WEIGHT, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
 from .probability_metrics import CalibrationBin, calibration_bins
@@ -315,6 +316,19 @@ class JointShrinkageComparison:
     selected: JointThresholdEvaluation
 
 
+def _consistent_pairs(decisions):
+    streams = None
+    seen = set()
+    for a, b in decisions:
+        if streams is not None and streams != (a.stream, b.stream):
+            raise ValueError("consistent market streams required across periods")
+        streams = a.stream, b.stream
+        if a.game_id in seen:
+            raise ValueError("one pair per game across validation and holdout")
+        seen.add(a.game_id)
+        yield a, b
+
+
 def compare_joint_shrinkage(
     store: PlayerSnapshotStore, decisions: Iterable[tuple[PlayerDecision, PlayerDecision]], *,
     first_line: float, second_line: float, test_cutoff: datetime, labels_as_of: datetime,
@@ -328,15 +342,7 @@ def compare_joint_shrinkage(
     if type(min_validation) is not int or min_validation < 2:
         raise ValueError("minimum validation size must be at least two")
     validation, holdout = [], []
-    streams = None
-    seen = set()
-    for a, b in decisions:
-        if streams is not None and streams != (a.stream, b.stream):
-            raise ValueError("consistent market streams required across periods")
-        streams = a.stream, b.stream
-        if a.game_id in seen:
-            raise ValueError("one pair per game across validation and holdout")
-        seen.add(a.game_id)
+    for a, b in _consistent_pairs(decisions):
         period = validation if _utc(a.as_of) < boundary else holdout
         period.append((a, b))
     if not validation or not holdout:
@@ -361,4 +367,79 @@ def compare_joint_shrinkage(
         empirical = evaluate_joint_thresholds(reader, holdout, labels_as_of=labels_as_of, **options)
     return JointShrinkageComparison(
         boundary, earlier.decisions, len(earlier.scores), losses, empirical, apply_weight(empirical, best),
+    )
+
+
+@dataclass(frozen=True)
+class JointShrinkageFold:
+    window: PlayerIntervalWindow
+    comparison: JointShrinkageComparison
+
+
+@dataclass(frozen=True)
+class JointHoldoutMetrics:
+    decisions: int
+    forecasted: int
+    labeled: int
+    scored_games: int
+    paired_brier: float | None
+    paired_log_loss: float | None
+
+
+@dataclass(frozen=True)
+class WalkForwardJointShrinkage:
+    folds: tuple[JointShrinkageFold, ...]
+    empirical: JointHoldoutMetrics
+    selected: JointHoldoutMetrics
+
+
+def _pool_holdouts(reports: Iterable[JointThresholdEvaluation]) -> JointHoldoutMetrics:
+    reports = tuple(reports)
+    scored = 0
+    total_loss = 0.0
+    for report in reports:
+        loss = report.log_loss
+        if loss is not None:
+            scored += loss.scored_games
+            total_loss += loss.paired * loss.scored_games
+    return JointHoldoutMetrics(
+        sum(r.decisions for r in reports), sum(r.forecasted for r in reports),
+        sum(r.labeled for r in reports), scored,
+        mean(row.paired_brier for r in reports for row in r.scores) if scored else None,
+        total_loss / scored if scored else None,
+    )
+
+
+def compare_walk_forward_joint_shrinkage(
+    store: PlayerSnapshotStore, decisions: Iterable[tuple[PlayerDecision, PlayerDecision]], *,
+    windows: Iterable[PlayerIntervalWindow], first_line: float, second_line: float,
+    lookback: int = 30, min_samples: int = 10, min_validation: int = 20,
+    include_fixtures: bool = False,
+) -> WalkForwardJointShrinkage:
+    """Reselect on expanding history before each disjoint holdout in one archive snapshot."""
+    windows = validated_interval_windows(windows)
+    # Check whole games before filtering by the first decision's timestamp.
+    pairs = tuple(_consistent_pairs(decisions))
+    for a, b in pairs:
+        _validate_pair(a, b, first_line, second_line, lookback, min_samples, include_fixtures)
+
+    folds = []
+    with store.read_snapshot() as reader:
+        for window in windows:
+            end = _utc(window.test_end)
+            try:
+                comparison = compare_joint_shrinkage(
+                    reader, ((a, b) for a, b in pairs if _utc(a.as_of) < end),
+                    first_line=first_line, second_line=second_line,
+                    test_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
+                    lookback=lookback, min_samples=min_samples, min_validation=min_validation,
+                    include_fixtures=include_fixtures,
+                )
+            except ValueError as exc:
+                raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
+            folds.append(JointShrinkageFold(window, comparison))
+    return WalkForwardJointShrinkage(
+        tuple(folds),
+        _pool_holdouts(f.comparison.empirical for f in folds),
+        _pool_holdouts(f.comparison.selected for f in folds),
     )
