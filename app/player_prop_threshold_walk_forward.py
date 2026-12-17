@@ -1,10 +1,15 @@
 """Evaluate fixed-line probability calibration across chronological windows."""
 
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable
+from math import isfinite
+from typing import Iterable, Mapping
 
-from .player_prop_dataset import PlayerDecision, _utc, walk_forward_decisions
+from .player_prop_dataset import (
+    PlayerDecision, SplitDecisionWindowError, _utc, walk_forward_decisions,
+)
 from .player_prop_thresholds import (
     ThresholdCalibrationComparison, ThresholdEvaluation,
     compare_calibrated_threshold_probabilities,
@@ -104,3 +109,74 @@ def compare_walk_forward_threshold_calibration(
         _pool(line, (fold.comparison.boosted for fold in folds)),
         _pool(line, (fold.comparison.adjusted for fold in folds)),
     )
+
+
+def group_market_decisions(
+    decisions: Iterable[PlayerDecision], windows: tuple[ThresholdCalibrationWindow, ...], *,
+    include_fixtures: bool,
+) -> dict[tuple[str, str, str, str, bool], list[PlayerDecision]]:
+    """Keep games together across markets for a validated walk-forward schedule."""
+    boundaries = sorted({
+        _utc(t) for w in windows for t in (w.train_cutoff, w.test_cutoff, w.test_end)
+    })
+    groups = defaultdict(list)
+    starts, partitions = {}, {}
+    for decision in decisions:
+        if decision.is_fixture is not include_fixtures:
+            raise ValueError("all decisions must match the requested fixture mode")
+        game = decision.sport, decision.game_id
+        start = _utc(decision.target_start)
+        if starts.setdefault(game, start) != start:
+            raise ValueError("conflicting target schedules across markets")
+        # A decision exactly at a cutoff belongs to the later period.
+        partition = bisect_right(boundaries, _utc(decision.as_of))
+        if partitions.setdefault(game, partition) != partition:
+            raise SplitDecisionWindowError("A cutoff splits decisions for the same game across markets.")
+        groups[decision.stream].append(decision)
+    if not groups:
+        raise ValueError("at least one decision required")
+    return groups
+
+
+@dataclass(frozen=True)
+class MarketThresholdReport:
+    sport: str
+    provider: str
+    dataset: str
+    market: str
+    is_fixture: bool
+    report: WalkForwardThresholdComparison
+
+
+def compare_walk_forward_thresholds_by_market(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    lines: Mapping[tuple[str, str], float], windows: Iterable[ThresholdCalibrationWindow],
+    include_fixtures: bool = False, lookback: int = 30, min_samples: int = 10,
+    min_train: int = 30, min_calibration: int = 20,
+) -> tuple[MarketThresholdReport, ...]:
+    """Score each stream independently at a fixed line per (sport, market)."""
+    windows = validated_calibration_windows(windows)
+    groups = group_market_decisions(decisions, windows, include_fixtures=include_fixtures)
+    if not isinstance(lines, Mapping):
+        raise ValueError("lines must map each (sport, market) to a fixed threshold")
+    lines = dict(lines)
+    if set(lines) != {(sport, market) for sport, _, _, market, _ in groups}:
+        raise ValueError("provide exactly one line per sport and market")
+    for key, line in lines.items():
+        if type(line) not in (int, float) or not isfinite(line):
+            raise ValueError(f"finite numeric line required for {key}")
+
+    results = []
+    with store.read_snapshot() as reader:
+        for stream, group in sorted(groups.items()):
+            sport, _, _, market, _ = stream
+            try:
+                report = compare_walk_forward_threshold_calibration(
+                    reader, group, line=lines[sport, market], windows=windows,
+                    include_fixtures=include_fixtures, lookback=lookback, min_samples=min_samples,
+                    min_train=min_train, min_calibration=min_calibration,
+                )
+            except ValueError as exc:
+                raise ValueError(f"{'/'.join(stream[:4])}: {exc}") from exc
+            results.append(MarketThresholdReport(*stream, report))
+    return tuple(results)
