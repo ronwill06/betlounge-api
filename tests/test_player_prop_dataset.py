@@ -194,6 +194,18 @@ def test_joint_threshold_backtest_freezes_predictions_and_scores_later_revisions
     assert unchanged == three
     # A revised result can change the observed rate, never the pregame bin.
     assert original.probabilities == two.probabilities
+    # Game 3's equality pair was unseen by both models. Only the paired model
+    # assigned zero probability to the corrected game 2 result.
+    penalty = -log(1e-15)
+    assert earlier.log_loss.scored_games == report.log_loss.scored_games == 2
+    assert earlier.log_loss.paired == pytest.approx((log(2) + penalty) / 2)
+    assert report.log_loss.paired == pytest.approx(penalty)
+    assert earlier.log_loss.paired_zero_count == 1
+    assert report.log_loss.paired_zero_count == 2
+    assert earlier.log_loss.independent == report.log_loss.independent == pytest.approx(
+        (log(4) + penalty) / 2
+    )
+    assert report.log_loss.independent_zero_count == 1
     before = {cell.outcome: cell for cell in earlier.reliability}
     after = {cell.outcome: cell for cell in report.reliability}
     assert before["over", "over"].paired[5].observed_win_rate == 1
@@ -218,6 +230,7 @@ def test_joint_threshold_backtest_requires_both_labels(store):
     assert (report.forecasted, report.labeled, report.scores) == (1, 0, ())
     assert report.paired_brier is report.independent_brier is None
     assert report.reliability is None
+    assert report.log_loss is None
 
 
 def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(store):
@@ -278,7 +291,32 @@ def test_joint_reliability_compares_models_on_all_ordered_pairs(joint_backtest):
     assert aligned.paired[5].observed_win_rate == aligned.independent[2].observed_win_rate == 2 / 6
 
 
-def test_joint_reliability_rejects_incomplete_or_invalid_cells(joint_backtest):
+def test_joint_log_loss_scores_only_the_realized_pair_and_keeps_forecasts(joint_backtest):
+    report, _ = joint_backtest
+    curves = report.reliability
+    result = report.log_loss
+    assert result.scored_games == 6
+    assert result.paired == pytest.approx((5 * log(2) - log(1e-15)) / 6)
+    assert result.independent == pytest.approx(log(4))
+    assert (result.paired_zero_count, result.independent_zero_count) == (1, 0)
+    assert report.reliability == curves
+
+
+def test_joint_log_loss_distinguishes_tiny_probabilities_from_zeros(joint_backtest):
+    report, _ = joint_backtest
+    row = report.scores[-1]
+    assert row.actual == ("under", "over")
+    cells = tuple(
+        replace(cell, paired=1e-18) if cell.outcome == row.actual else cell
+        for cell in row.probabilities
+    )
+    result = replace(report, scores=(replace(row, probabilities=cells),)).log_loss
+    assert result.paired == pytest.approx(-log(1e-15))
+    assert result.paired_zero_count == 0
+    assert result.independent == pytest.approx(log(4))
+
+
+def test_joint_reliability_and_log_loss_reject_incomplete_or_invalid_cells(joint_backtest):
     report, _ = joint_backtest
     row = report.scores[0]
     a, b, *rest = row.probabilities
@@ -292,6 +330,8 @@ def test_joint_reliability_rejects_incomplete_or_invalid_cells(joint_backtest):
     ):
         with pytest.raises(ValueError):
             _ = replace(report, scores=(invalid,)).reliability
+        with pytest.raises(ValueError):
+            _ = replace(report, scores=(invalid,)).log_loss
 
 
 def test_joint_brier_bootstrap_weights_games_and_skips_empty_windows(joint_backtest):

@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import product
-from math import isclose, isfinite
+from math import isclose, isfinite, log
 from random import Random
 from statistics import mean
 from typing import Iterable
@@ -135,6 +135,26 @@ class JointThresholdScore:
     independent_brier: float
     probabilities: tuple[JointCellProbability, ...] = ()
 
+    def _validate_probabilities(self) -> None:
+        if self.actual not in _PAIRS:
+            raise ValueError("unknown joint outcome")
+        if tuple(cell.outcome for cell in self.probabilities) != _PAIRS:
+            raise ValueError("all nine ordered joint probabilities required")
+        if any(not 0 <= p <= 1 for cell in self.probabilities for p in (cell.paired, cell.independent)):
+            raise ValueError("joint probabilities must be in [0, 1]")
+        if (not isclose(sum(c.paired for c in self.probabilities), 1.0)
+                or not isclose(sum(c.independent for c in self.probabilities), 1.0)):
+            raise ValueError("each joint distribution must sum to one")
+
+
+@dataclass(frozen=True)
+class JointLogLoss:
+    scored_games: int
+    paired: float
+    independent: float
+    paired_zero_count: int
+    independent_zero_count: int
+
 
 @dataclass(frozen=True)
 class JointThresholdEvaluation:
@@ -155,18 +175,32 @@ class JointThresholdEvaluation:
         return mean(row.independent_brier for row in self.scores) if self.scores else None
 
     @property
+    def log_loss(self) -> JointLogLoss | None:
+        """Average negative log probability of the realized pair over scored games."""
+        if not self.scores:
+            return None
+        paired, independent = [], []
+        for row in self.scores:
+            row._validate_probabilities()
+            cell = row.probabilities[_PAIRS.index(row.actual)]
+            paired.append(cell.paired)
+            independent.append(cell.independent)
+
+        def loss(values):
+            # Match the single-threshold scoring floor without changing the forecast.
+            return mean(-log(max(1e-15, p)) for p in values)
+
+        return JointLogLoss(
+            len(self.scores), loss(paired), loss(independent), paired.count(0), independent.count(0),
+        )
+
+    @property
     def reliability(self) -> tuple[JointCellReliability, ...] | None:
         """Compare each ordered pair against all other outcomes on scored games."""
         if not self.scores:
             return None
         for row in self.scores:
-            if row.actual not in _PAIRS:
-                raise ValueError("unknown joint outcome")
-            if tuple(cell.outcome for cell in row.probabilities) != _PAIRS:
-                raise ValueError("all nine ordered joint probabilities required")
-            if (not isclose(sum(c.paired for c in row.probabilities), 1.0)
-                    or not isclose(sum(c.independent for c in row.probabilities), 1.0)):
-                raise ValueError("each joint distribution must sum to one")
+            row._validate_probabilities()
 
         curves = []
         for index, outcome in enumerate(_PAIRS):
