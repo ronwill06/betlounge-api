@@ -1,20 +1,23 @@
-"""Paired window bootstrap for held-out player-prop interval and point errors."""
+"""Paired window bootstrap for held-out player-prop scores."""
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from math import isfinite
 from random import Random
 from statistics import mean
-from typing import Literal
+from typing import Iterable, Literal
 
 from .player_prop_dataset import _utc
 from .player_prop_intervals import (
-    PlayerInterval, _validate_coverage, mean_interval_score, validated_interval_windows,
+    PlayerInterval, PlayerIntervalWindow, _validate_coverage, mean_interval_score,
+    validated_interval_windows,
 )
+from .player_prop_joint import JointThresholdEvaluation
 from .player_prop_threshold_walk_forward import validated_calibration_windows
 from .player_prop_xgboost import WalkForwardBoostedIntervals, WalkForwardBoostedOutcomes, _center_mae
 from .probability_metrics import percentile_95
 
-Metric = Literal["interval_score", "mae", "coverage_gap"]
+Metric = Literal["interval_score", "mae", "coverage_gap", "joint_brier"]
 Model = Literal["rolling", "ridge", "boosted"]
 
 
@@ -29,6 +32,45 @@ class IntervalScoreUncertainty:
     lower: float
     upper: float
     metric: Metric = "interval_score"
+
+
+def bootstrap_joint_brier_difference(
+    report: JointThresholdEvaluation, *, windows: Iterable[PlayerIntervalWindow],
+    resamples: int = 2000, seed: int = 0,
+) -> IntervalScoreUncertainty:
+    """Resample whole decision windows for the paired-minus-independent Brier gap."""
+    periods = validated_interval_windows(windows)
+    cutoff = _utc(report.labels_as_of)
+    if any(_utc(w.labels_as_of) != cutoff for w in periods):
+        raise ValueError("all windows must use the report's label cutoff")
+    starts = [_utc(w.train_cutoff) for w in periods]
+    gaps = [[] for _ in periods]
+    seen = set()
+    streams = None
+    for row in report.scores:
+        first, second = row.first, row.second
+        if (first.stream[:3] != second.stream[:3] or first.is_fixture != second.is_fixture
+                or (first.player_id, first.market) == (second.player_id, second.market)
+                or (streams is not None and streams != (first.stream, second.stream))):
+            raise ValueError("consistent streams and distinct player markets required")
+        streams = first.stream, second.stream
+        instant = _utc(first.as_of)
+        if (first.game_id != second.game_id or instant != _utc(second.as_of)
+                or _utc(first.target_start) != _utc(second.target_start)
+                or first.game_id in seen):
+            raise ValueError("one aligned pair per scored game required")
+        seen.add(first.game_id)
+        # Assign each score exactly once, including decisions on a shared boundary.
+        index = bisect_right(starts, instant) - 1
+        if index < 0 or instant >= _utc(periods[index].test_end):
+            raise ValueError("scored decision outside the supplied windows")
+        if any(type(score) not in (int, float) or not 0 <= score <= 2
+               for score in (row.paired_brier, row.independent_brier)):
+            raise ValueError("joint Brier scores must be in [0, 2]")
+        gaps[index].append(row.paired_brier - row.independent_brier)
+
+    blocks = [(len(group), mean(group)) for group in gaps if group]
+    return _bootstrap_blocks(blocks, len(periods), "joint_brier", resamples, seed)
 
 
 @dataclass(frozen=True)
