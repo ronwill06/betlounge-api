@@ -16,7 +16,9 @@ from app.historical_ingestion import (
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
-from app.player_prop_joint import evaluate_joint_thresholds, simulate_joint_thresholds
+from app.player_prop_joint import (
+    evaluate_joint_thresholds, shrink_joint_thresholds, simulate_joint_thresholds,
+)
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
@@ -206,6 +208,13 @@ def test_joint_threshold_backtest_freezes_predictions_and_scores_later_revisions
         (log(4) + penalty) / 2
     )
     assert report.log_loss.independent_zero_count == 1
+    # Changing the label cutoff can change losses, never the blend or its inputs.
+    prior = shrink_joint_thresholds(earlier)
+    revised = shrink_joint_thresholds(report)
+    assert prior.scores[0].probabilities == revised.scores[0].probabilities
+    assert prior.scores[0].paired_brier != revised.scores[0].paired_brier
+    assert revised.log_loss.paired_zero_count == 1  # Equality was absent in both marginals.
+    assert revised.scores[1] == three
     before = {cell.outcome: cell for cell in earlier.reliability}
     after = {cell.outcome: cell for cell in report.reliability}
     assert before["over", "over"].paired[5].observed_win_rate == 1
@@ -231,6 +240,7 @@ def test_joint_threshold_backtest_requires_both_labels(store):
     assert report.paired_brier is report.independent_brier is None
     assert report.reliability is None
     assert report.log_loss is None
+    assert shrink_joint_thresholds(report).log_loss is None
 
 
 def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(store):
@@ -265,6 +275,63 @@ def joint_backtest(store):
         PlayerIntervalWindow(day(i), day(i + 1), day(10)) for i in range(4, 9)
     )
     return report, windows
+
+
+def test_joint_shrinkage_rescores_same_games_and_preserves_marginals(joint_backtest):
+    report, _ = joint_backtest
+    shrunk = shrink_joint_thresholds(report, independence_weight=2)
+    assert report.independence_weight == 0 and shrunk.independence_weight == 2
+    assert replace(shrunk, scores=report.scores, independence_weight=0) == report
+    for raw, new in zip(report.scores, shrunk.scores, strict=True):
+        assert replace(new, probabilities=raw.probabilities, paired_brier=raw.paired_brier) == raw
+        assert sum(c.paired for c in new.probabilities) == pytest.approx(1)
+        for side in (0, 1):
+            for outcome in ("over", "under", "equal"):
+                assert sum(c.paired for c in new.probabilities if c.outcome[side] == outcome) == (
+                    sum(c.paired for c in raw.probabilities if c.outcome[side] == outcome)
+                )
+    # Two shared games and weight two blend the estimates equally.
+    cells = {c.outcome: c for c in shrunk.scores[-1].probabilities}
+    assert cells["under", "over"].paired == 0.125
+    assert cells["over", "over"].paired == 0.375
+    assert shrunk.paired_brier == pytest.approx((5 * 0.5625 + 1.0625) / 6)
+    assert shrunk.log_loss.paired == pytest.approx(-(5 * log(0.375) + log(0.125)) / 6)
+    assert shrunk.log_loss.independent == report.log_loss.independent
+    assert (report.log_loss.paired_zero_count, shrunk.log_loss.paired_zero_count) == (1, 0)
+    curves = {c.outcome: c for c in shrunk.reliability}
+    assert curves["under", "over"].paired[1].mean_probability == 0.125
+
+
+def test_joint_shrinkage_uses_each_pregame_sample_size(store):
+    pairs = []
+    for i, value in enumerate((10, 30, 10, 30, 20)):
+        append_nba(store, i, day(i), value, minutes=value, version=i + 1, available=day(i + 0.2))
+        if i in (2, 4):
+            points = decision(i, day(i))
+            pairs.append((points, replace(points, market="minutes")))
+    report = evaluate_joint_thresholds(
+        store, pairs, first_line=20, second_line=20, labels_as_of=day(5),
+        min_samples=2, include_fixtures=True,
+    )
+    shrunk = shrink_joint_thresholds(report)
+    assert shrunk.independence_weight == 5
+    assert [r.sample_size for r in shrunk.scores] == [2, 4]
+    assert [r.probabilities[0].paired for r in shrunk.scores] == pytest.approx([
+        (2 * 0.5 + 5 * 0.25) / 7, (4 * 0.5 + 5 * 0.25) / 9,
+    ])
+
+
+def test_joint_shrinkage_rejects_invalid_or_repeated_blending(joint_backtest):
+    report, _ = joint_backtest
+    for weight in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="independence weight"):
+            shrink_joint_thresholds(report, independence_weight=weight)
+    with pytest.raises(ValueError, match="unmodified"):
+        shrink_joint_thresholds(shrink_joint_thresholds(report))
+    with pytest.raises(ValueError, match="history size"):
+        shrink_joint_thresholds(replace(report, scores=(replace(report.scores[0], sample_size=0),)))
+    with pytest.raises(ValueError, match="nine"):
+        shrink_joint_thresholds(replace(report, scores=(replace(report.scores[0], probabilities=()),)))
 
 
 def test_joint_reliability_compares_models_on_all_ordered_pairs(joint_backtest):

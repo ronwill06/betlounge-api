@@ -87,6 +87,29 @@ same finite penalty without counting as zero. Sparse shared histories can
 produce many unseen pairs, making the mean sensitive to the floor. Rerun
 backtests that lack the nine stored probabilities per model.
 
+### Shrinkage toward independence
+
+Pass the original `evaluate_joint_thresholds` report to
+`app.player_prop_joint.shrink_joint_thresholds(report, independence_weight=5)`.
+Keep both reports. The returned report uses the same games, frozen outcomes
+and independent baseline. Its paired probabilities are now
+`(n * paired + w * independent) / (n + w)` for each ordered outcome, where
+`n` is the number of shared historical games visible at that decision and
+`w` is the fixed independence weight. No new observations are added.
+
+The blend preserves each statistic's individual probabilities and reduces
+the effect of historical dependence most for small samples. It can give
+an unseen pair positive probability if both individual outcomes occurred.
+An outcome missing from either marginal still gives the pair zero probability.
+Strong genuine dependence can also be diluted.
+
+Compare paired Brier scores, log losses, zero counts and reliability across
+the two reports. A raw report has `independence_weight=0`. The function
+requires a positive integer weight and rejects repeated shrinkage. The
+default follows the single-threshold weight of five. Prespecify the weight
+or select it on earlier validation games before scoring a later holdout.
+This offline comparison leaves the simulator and live forecasts unchanged.
+
 ### Reliability by ordered outcome
 
 Read `report.reliability` on the result of `evaluate_joint_thresholds`.
