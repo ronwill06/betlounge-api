@@ -16,6 +16,7 @@ from app.historical_ingestion import (
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
+from app.player_prop_joint import simulate_joint_thresholds
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
@@ -87,6 +88,83 @@ def split(store, decisions, **kwargs):
     options = dict(train_cutoff=day(3), labels_as_of=day(9), include_fixtures=True)
     options.update(kwargs)
     return build_chronological_datasets(store, decisions, **options)
+
+
+def test_joint_thresholds_preserve_pairs_and_freeze_visible_revisions(store):
+    for i, value in enumerate((10, 20, 30)):
+        append_nba(store, i, day(i), value, minutes=value, version=i + 1, available=day(i + 0.2))
+    # A correction on the boundary and a stale record for the target cannot enter.
+    append_nba(store, 6, day(3), 5, minutes=30, version=4, available=day(3.2))
+    append_nba(store, 2, day(2), 5, minutes=30, version=5, available=day(5))
+    points = decision(6, day(6), as_of=day(5))
+    minutes = replace(points, market="minutes")
+    options = dict(first_line=20, second_line=20, draws=500, seed=17,
+                   min_samples=3, include_fixtures=True)
+    report = simulate_joint_thresholds(store, points, minutes, **options)
+    assert report == simulate_joint_thresholds(store, points, minutes, **options)
+    other = simulate_joint_thresholds(store, points, minutes, **(options | {"seed": 18}))
+    assert other.cells != report.cells
+    assert (report.sample_size, report.draws, report.seed) == (3, 500, 17)
+    assert len(report.cells) == 9
+    assert sum(cell.draw_count for cell in report.cells) == 500
+    for cell in report.cells:
+        if cell.first == cell.second:
+            assert cell.game_count == 1 and cell.draw_count > 0
+        else:
+            assert cell.game_count == cell.draw_count == 0
+    later = decision(6, day(6), as_of=day(5.1))
+    revised = simulate_joint_thresholds(store, later, replace(later, market="minutes"), **options)
+    assert any(c.first == "under" and c.second == "over" and c.game_count == 1
+               for c in revised.cells)
+
+
+def test_joint_thresholds_join_players_before_lookback_and_abstain(store):
+    for i in range(4):
+        append_nba(store, i, day(i), 10 + i, version=2 * i + 1, available=day(i + 0.2))
+        if i < 3:
+            append_nba(store, i, day(i), 35, player="2", version=2 * i + 2, available=day(i + 0.3))
+    first = decision(5, day(5))
+    second = replace(first, player_id="nba:nba_stats:player:2")
+    options = dict(first_line=10.5, second_line=40, include_fixtures=True, seed=0, draws=50)
+    assert simulate_joint_thresholds(store, first, second, min_samples=4, **options) is None
+    report = simulate_joint_thresholds(store, first, second, lookback=2, min_samples=2, **options)
+    assert (report.sample_size, report.lookback, report.min_samples) == (2, 2, 2)
+    assert [(c.first, c.second, c.draw_count) for c in report.cells if c.draw_count] == [
+        ("over", "under", 50),
+    ]
+
+
+def test_joint_thresholds_reject_conflicting_historical_starts(store):
+    append_nba(store, 1, day(1), 20, version=1, available=day(2))
+    append_nba(store, 1, day(1.5), 30, player="2", version=2, available=day(3))
+    first = decision(5, day(5))
+    second = replace(first, player_id="nba:nba_stats:player:2")
+    with pytest.raises(ValueError, match="conflicting game starts"):
+        simulate_joint_thresholds(store, first, second, first_line=20, second_line=25,
+                                  seed=1, include_fixtures=True)
+
+
+@pytest.mark.parametrize("change", [
+    {"game_id": "other"}, {"provider": "other"}, {"target_start": day(6)},
+    {"as_of": day(5) - timedelta(minutes=5)}, {"market": "points"},
+])
+def test_joint_thresholds_reject_incompatible_decisions(store, change):
+    first = decision(5, day(5))
+    second = replace(replace(first, market="minutes"), **change)
+    with pytest.raises(ValueError):
+        simulate_joint_thresholds(store, first, second, first_line=20, second_line=25,
+                                  seed=1, include_fixtures=True)
+
+
+@pytest.mark.parametrize("change", [
+    {"draws": 0}, {"seed": True}, {"min_samples": 0}, {"lookback": 1},
+    {"second_line": float("nan")}, {"include_fixtures": False},
+])
+def test_joint_thresholds_reject_invalid_settings(store, change):
+    first = decision(5, day(5))
+    options = dict(first_line=20, second_line=25, seed=1, include_fixtures=True)
+    with pytest.raises(ValueError):
+        simulate_joint_thresholds(store, first, replace(first, market="minutes"), **(options | change))
 
 
 def test_training_label_revisions_frozen_and_future_features_excluded(store):

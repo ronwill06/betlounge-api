@@ -22,6 +22,33 @@ strict over/under/equality probabilities and sample size, and abstains when
 there is insufficient history. It is explicitly uncalibrated and is not
 automatically routed to the production market-edge endpoint.
 
+## Paired threshold simulation
+
+Call `app.player_prop_joint.simulate_joint_thresholds` with a snapshot store,
+two pregame `PlayerDecision` records, prespecified `first_line` and
+`second_line`, and an integer `seed`. Both decisions must share a sport,
+provider, dataset, fixture mode, target game, scheduled start and UTC decision
+instant. Use distinct player/market combinations. Fixtures require explicit
+`include_fixtures=True`.
+
+The baseline uses the latest revisions available strictly before the cutoff.
+It excludes the target game, joins both statistics by historical game ID,
+checks matching starts and then keeps the latest `lookback` complete games
+(default 30). Fewer than `min_samples` shared games (default 10) returns
+`None`. Each draw samples one whole pair with replacement. Reuse the same
+archive, inputs and seed to reproduce the counts.
+
+Each of the nine ordered over/under/equal combinations reports its exact
+historical frequency (`game_count / sample_size`) and simulated frequency
+(`draw_count / draws`, default 10,000 draws). More draws reduce sampling
+noise without adding historical evidence. Unseen pairs get zero draws.
+
+This uncalibrated baseline is conditional on both statistics being recorded.
+Use verified participation data. Missing games are excluded and can bias the
+sample. It does not predict participation, adjust for changing roles, assign
+voids, settle equality or calculate prices. Keep it offline pending
+chronological validation and explicit settlement rules.
+
 ## Next milestones
 
 1. Port the [historical ingestion foundation](historical_ingestion.md) to a
@@ -40,8 +67,8 @@ automatically routed to the production market-edge endpoint.
    calibration curves, sample sizes and interval coverage by sport and market.
    Separate calibration from held-out evaluation; benchmark against simple
    historical and market baselines when timestamped quotes exist.
-5. Build a joint simulation layer with reproducible seeds and shared game
-   context. Handle equality, voids, nonparticipants and settlement rules
+5. Validate the paired baseline and extend shared game context beyond
+   historical pairs. Handle equality, voids, nonparticipants and settlement rules
    explicitly. Require validated probabilities, model version, timestamps
    and executable quote/fee inputs before fee-aware pricing comparisons.
 6. Use paper evaluation only during research; no automated orders.
