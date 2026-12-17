@@ -49,6 +49,28 @@ sample. It does not predict participation, adjust for changing roles, assign
 voids, settle equality or calculate prices. Keep it offline pending
 chronological validation and explicit settlement rules.
 
+### Comparing joint probabilities with independence
+
+Use `app.player_prop_joint.evaluate_joint_thresholds` with one ordered pair of
+pregame decisions per target game and one market per side. Choose both lines,
+the sample limits and the evaluation games before inspecting results. The
+replay uses one archive snapshot, rebuilding history at each decision time.
+Only the outcome audits use the later `labels_as_of` cutoff. Revisions at
+either cutoff are excluded from that read.
+
+The paired estimate counts how often each combination occurred. The
+independence estimate multiplies the two individual frequencies from the
+same complete games. Both use exact counts. For each scored game, sum the
+squared errors over all nine cells against a 1 for the observed pair and
+0 elsewhere. The report averages these Brier scores across games (lower
+is better, range 0 to 2).
+
+Report `decisions`, `forecasted` (sufficient history), `labeled` (two matching
+outcomes) and `len(scores)` (both conditions). With no scored games, both
+means are `None`. Inspect coverage alongside the comparison, since missing
+outcomes or sparse history can select a different population. This offline
+comparison does not establish calibration, settlement behavior or returns.
+
 ## Next milestones
 
 1. Port the [historical ingestion foundation](historical_ingestion.md) to a
