@@ -71,6 +71,25 @@ means are `None`. Inspect coverage alongside the comparison, since missing
 outcomes or sparse history can select a different population. This offline
 comparison does not establish calibration, settlement behavior or returns.
 
+### Reliability by ordered outcome
+
+Read `report.reliability` on the result of `evaluate_joint_thresholds`.
+Each of the nine ordered outcomes has separate `paired` and `independent`
+curves. Each scored game contributes once per curve. The event is whether
+both statistics matched that exact outcome, including equality. Each
+model uses the same frozen probabilities used to compute its Brier score.
+No history is reread and no probabilities are adjusted.
+
+Each curve contains ten fixed probability bins. Boundaries are inclusive
+on the left, with 1 included in the final bin. Compare `mean_probability`
+with `observed_win_rate` (the fraction matching the outcome) alongside
+`count`. The models may assign different games to the same bin. Empty bins
+have zero counts and undefined rates. A report with no scored games returns
+`None` for reliability. Rerun older backtests that lack cell probabilities.
+
+Small counts and missing outcomes can distort these estimates. Evaluate
+any subsequent calibration adjustment on a separate, later period.
+
 ### Uncertainty in the joint Brier score gap
 
 Pass the evaluation to
