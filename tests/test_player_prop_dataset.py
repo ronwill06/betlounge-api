@@ -700,6 +700,57 @@ def test_threshold_backtest_scores_three_outcomes_using_visible_history(store):
     append_nba(store, 5, day(5), 10, version=7, available=day(8))
     revised = evaluate_empirical_threshold(store, decisions, **options)
     assert revised.predictions == (replace(prediction, actual=10, outcome="under"),)
+    assert result.reliability.equal[3].observed_win_rate == 1
+    assert revised.reliability.equal[3].observed_win_rate == 0
+    assert revised.reliability.under[3].observed_win_rate == 1
+
+
+def test_threshold_reliability_keeps_equal_outcomes_and_unconditional_probabilities():
+    rows = (
+        (0.60, 0.20, 0.20, 25, "over"),
+        (0.68, 0.12, 0.20, 20, "equal"),
+        (0.00, 1.00, 0.00, 14, "under"),
+    )
+    predictions = tuple(
+        ThresholdPrediction(
+            decision(i, day(i)), BaselineForecast(25, 20, over, under, equal), actual, outcome,
+        )
+        for i, (over, under, equal, actual, outcome) in enumerate(rows)
+    )
+    curves = ThresholdEvaluation(20, 5, 4, predictions, None, None).reliability
+    for bins in (curves.over, curves.under, curves.equal):
+        assert len(bins) == 10
+        assert sum(b.count for b in bins) == 3
+    assert curves.over[6].count == 2
+    assert curves.over[6].mean_probability == pytest.approx(0.64)
+    assert curves.over[6].observed_win_rate == 0.5
+    assert curves.equal[2].observed_win_rate == 0.5
+    assert curves.under[-1].observed_win_rate == 1
+    assert curves.over[0].observed_win_rate == 0
+    assert curves.over[7].mean_probability is curves.over[7].observed_win_rate is None
+
+
+def test_threshold_reliability_keeps_original_decile_despite_classifier_rounding():
+    forecast = player_prop_thresholds.BoostedThresholdForecast(0.6, 0.30000004, 0.1)
+    prediction = ThresholdPrediction(decision(1, day(1)), forecast, 21, "over")
+    curves = ThresholdEvaluation(20, 1, 1, (prediction,), None, None).reliability
+    assert curves.over[6].mean_probability == 0.6
+    assert curves.over[5].count == 0
+
+
+@pytest.mark.parametrize("probabilities, outcome", [
+    ((0.5, 0.3, 0.3), "equal"),
+    ((-0.1, 0.9, 0.2), "equal"),
+    ((float("nan"), 0, 1), "equal"),
+    ((0.5, 0.3, 0.2), "over"),
+])
+def test_threshold_reliability_rejects_invalid_forecasts_or_labels(probabilities, outcome):
+    prediction = ThresholdPrediction(
+        decision(1, day(1)), BaselineForecast(10, 20, *probabilities), 20, outcome,
+    )
+    evaluation = ThresholdEvaluation(20, 1, 1, (prediction,), None, None)
+    with pytest.raises(ValueError):
+        _ = evaluation.reliability
 
 
 def test_threshold_backtest_keeps_zero_probability_events_and_abstains(store):
@@ -714,6 +765,7 @@ def test_threshold_backtest_keeps_zero_probability_events_and_abstains(store):
     assert empty.holdout_labeled == 1
     assert empty.predictions == ()
     assert empty.brier is empty.log_loss is None
+    assert empty.reliability is None
 
 
 def test_threshold_backtest_replays_distinct_utc_cutoffs_in_one_batch(store, monkeypatch):
@@ -1897,6 +1949,11 @@ def test_thresholds_by_market_preserve_lines_and_snapshot(store, monkeypatch):
     ]
     assert [r.report for r in results] == expected
     assert [len(r.report.adjusted.predictions) for r in results] == [6, 7]
+    for result, count in zip(results, (6, 7), strict=True):
+        for model in (result.report.empirical, result.report.boosted, result.report.adjusted):
+            curves = model.reliability
+            for bins in (curves.over, curves.under, curves.equal):
+                assert sum(b.count for b in bins) == count
     assert any(p.outcome == "equal" for p in results[1].report.adjusted.predictions)
     assert results[1].report.adjusted.predictions[-1].actual == 30
     revised = compare_walk_forward_threshold_calibration(
