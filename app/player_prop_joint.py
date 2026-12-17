@@ -1,7 +1,7 @@
 """Offline simulation and chronological evaluation of paired player thresholds."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import product
 from math import isclose, isfinite, log
@@ -10,7 +10,7 @@ from statistics import mean
 from typing import Iterable
 
 from .player_prop_dataset import PlayerDecision, _utc, audit_player_outcome_coverage
-from .player_prop_thresholds import OUTCOMES, _outcome
+from .player_prop_thresholds import OUTCOMES, PRIOR_WEIGHT, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
 from .probability_metrics import CalibrationBin, calibration_bins
 
@@ -165,6 +165,7 @@ class JointThresholdEvaluation:
     forecasted: int
     labeled: int
     scores: tuple[JointThresholdScore, ...]
+    independence_weight: int = 0
 
     @property
     def paired_brier(self) -> float | None:
@@ -216,6 +217,41 @@ class JointThresholdEvaluation:
         return tuple(curves)
 
 
+def _score_probabilities(first, second, n, actual, probabilities):
+    paired = independent = 0.0
+    for cell in probabilities:
+        observed = int(cell.outcome == actual)
+        paired += (cell.paired - observed) ** 2
+        independent += (cell.independent - observed) ** 2
+    return JointThresholdScore(first, second, n, actual, paired, independent, probabilities)
+
+
+def shrink_joint_thresholds(
+    report: JointThresholdEvaluation, *, independence_weight: int = PRIOR_WEIGHT,
+) -> JointThresholdEvaluation:
+    """Rescore frozen pairs with a prespecified weight on their independent baseline."""
+    if type(independence_weight) is not int or independence_weight < 1:
+        raise ValueError("positive integer independence weight required")
+    if report.independence_weight != 0:
+        raise ValueError("shrinkage requires an unmodified empirical report")
+
+    scores = []
+    for row in report.scores:
+        row._validate_probabilities()
+        n = row.sample_size
+        if type(n) is not int or n < 1:
+            raise ValueError("positive integer history size required")
+        # Both distributions use the same pregame history. Only their dependence changes.
+        raw_share = n / (n + independence_weight)
+        independent_share = independence_weight / (n + independence_weight)
+        probabilities = tuple(
+            replace(cell, paired=raw_share * cell.paired + independent_share * cell.independent)
+            for cell in row.probabilities
+        )
+        scores.append(_score_probabilities(row.first, row.second, n, row.actual, probabilities))
+    return replace(report, scores=tuple(scores), independence_weight=independence_weight)
+
+
 def _score_pair(first, second, history, actual):
     # Compare exact probabilities on identical games without Monte Carlo noise.
     n = len(history)
@@ -226,12 +262,7 @@ def _score_pair(first, second, history, actual):
         JointCellProbability((a, b), joint[a, b] / n, left[a] * right[b] / (n * n))
         for a, b in _PAIRS
     )
-    paired = independent = 0.0
-    for cell in probabilities:
-        observed = int(cell.outcome == actual)
-        paired += (cell.paired - observed) ** 2
-        independent += (cell.independent - observed) ** 2
-    return JointThresholdScore(first, second, n, actual, paired, independent, probabilities)
+    return _score_probabilities(first, second, n, actual, probabilities)
 
 
 def evaluate_joint_thresholds(
