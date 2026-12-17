@@ -4,12 +4,13 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import groupby
-from math import isfinite, log
+from math import isclose, isfinite, log
 from statistics import mean
 from typing import Iterable
 
 from .player_prop_dataset import PlayerDataset, PlayerDecision, _utc, build_chronological_datasets
 from .player_snapshot_store import PlayerSnapshotStore
+from .probability_metrics import CalibrationBin, calibration_bins
 from .prop_forecasting import BaselineForecast, empirical_forecast
 
 
@@ -31,6 +32,13 @@ class ThresholdPrediction:
 
 
 @dataclass(frozen=True)
+class ThresholdReliability:
+    over: tuple[CalibrationBin, ...]
+    under: tuple[CalibrationBin, ...]
+    equal: tuple[CalibrationBin, ...]
+
+
+@dataclass(frozen=True)
 class ThresholdEvaluation:
     line: float
     holdout_decisions: int
@@ -39,6 +47,27 @@ class ThresholdEvaluation:
     brier: float | None
     log_loss: float | None
 
+    @property
+    def reliability(self) -> ThresholdReliability | None:
+        """Summarize each outcome against all other outcomes on scored rows only."""
+        if not self.predictions:
+            return None
+        if not isfinite(self.line):
+            raise ValueError("finite threshold required")
+        for row in self.predictions:
+            if not isfinite(row.actual) or row.outcome != _outcome(row.actual, self.line):
+                raise ValueError("outcome inconsistent with threshold and actual value")
+            # Allow float32 rounding in classifier outputs without rescaling the bins.
+            if not isclose(sum(_probabilities(row.forecast)), 1.0, abs_tol=1e-6):
+                raise ValueError("threshold probabilities must sum to one")
+
+        def curve(side: str) -> tuple[CalibrationBin, ...]:
+            return calibration_bins(
+                (getattr(row.forecast, f"probability_{side}"), int(row.outcome == side))
+                for row in self.predictions
+            )
+
+        return ThresholdReliability(over=curve("over"), under=curve("under"), equal=curve("equal"))
 
 
 def _predict(store, rows, *, line, include_fixtures, lookback, min_samples):

@@ -437,6 +437,20 @@ All entries share one archive snapshot, fixture mode and UTC schedule.
 The same whole-game checks apply as for grouped intervals. Insufficient
 training or calibration data fails the batch with stream and window context.
 
+Read `entry.report.adjusted.reliability` for the pooled calibration curves
+or use the same property on any empirical, boosted or per-window
+`ThresholdEvaluation`. It returns `None` when there are no scored forecasts.
+Otherwise, `over`, `under` and `equal` each contain ten probability bins.
+Every scored prediction contributes once to each curve. For example, an
+exact-line result counts as a hit for equality and a miss for both other
+outcomes. No quotes are required and no probabilities are conditioned on
+a decisive outcome.
+
+Compare `mean_probability` with `observed_win_rate` (the fraction matching
+that outcome) alongside `count`. Bins include their lower edge and the last
+includes 1. Empty bins have zero count and null rates. The property uses
+only the evaluation's saved predictions and labels and never refits a model.
+
 Use `compare_walk_forward_prop_market` to benchmark empirical, boosted,
 temperature-adjusted and market probabilities together. It uses one
 prespecified quote source and the same quote for all variants.
