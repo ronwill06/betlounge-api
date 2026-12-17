@@ -17,7 +17,7 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_joint import (
-    evaluate_joint_thresholds, shrink_joint_thresholds, simulate_joint_thresholds,
+    compare_joint_shrinkage, evaluate_joint_thresholds, shrink_joint_thresholds, simulate_joint_thresholds,
 )
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
@@ -332,6 +332,73 @@ def test_joint_shrinkage_rejects_invalid_or_repeated_blending(joint_backtest):
         shrink_joint_thresholds(replace(report, scores=(replace(report.scores[0], sample_size=0),)))
     with pytest.raises(ValueError, match="nine"):
         shrink_joint_thresholds(replace(report, scores=(replace(report.scores[0], probabilities=()),)))
+
+
+def _joint_pairs(*games):
+    for game in games:
+        first = decision(game, day(game))
+        yield first, replace(first, market="minutes")
+
+
+def test_joint_weight_selection_freezes_validation_before_scoring_holdout(store):
+    for i, (points, minutes) in enumerate(((10, 10), (30, 30), (10, 10), (10, 30))):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    # Including this correction at the boundary would make the raw estimate win.
+    append_nba(store, 3, day(3), 30, minutes=30, version=5, available=day(4))
+    append_nba(store, 4, day(4), 10, minutes=10, version=6, available=day(4.2))
+    append_nba(store, 4, day(4), 30, minutes=30, version=7, available=day(5))
+    options = dict(first_line=20, second_line=20, lookback=2, min_samples=2,
+                   min_validation=2, test_cutoff=day(4), include_fixtures=True)
+    result = compare_joint_shrinkage(store, _joint_pairs(4, 2, 3), labels_as_of=day(5), **options)
+    assert (result.validation_decisions, result.validation_scored) == (2, 2)
+    losses = dict(result.validation_losses)
+    assert tuple(losses) == (0, 1, 5, 10, 20)
+    assert losses[0] == pytest.approx((-log(0.5) - log(1e-15)) / 2)
+    assert losses[20] == pytest.approx((-log(6 / 22) - log(5 / 22)) / 2)
+    assert result.empirical.decisions == 1
+    assert result.empirical.scores[0].first.as_of == day(4)
+    assert result.selected == shrink_joint_thresholds(result.empirical, independence_weight=20)
+
+    revised = compare_joint_shrinkage(store, _joint_pairs(2, 3, 4), labels_as_of=day(6), **options)
+    assert revised.validation_losses == result.validation_losses
+    assert revised.selected.independence_weight == 20
+    assert revised.selected.scores[0].probabilities == result.selected.scores[0].probabilities
+    assert result.selected.paired_brier == 0.5
+    assert revised.selected.paired_brier == 1.5
+
+
+def test_joint_weight_selection_prefers_raw_on_ties_and_requires_scored_games(store):
+    for i in range(4):
+        append_nba(store, i, day(i), 30, version=i + 1, available=day(i + 0.2))
+    options = dict(first_line=20, second_line=20, min_samples=2, include_fixtures=True,
+                   test_cutoff=day(4), labels_as_of=day(6))
+    pairs = tuple(_joint_pairs(1, 2, 3, 4))
+    with pytest.raises(ValueError, match="insufficient scored"):
+        compare_joint_shrinkage(store, pairs, min_validation=3, **options)
+    result = compare_joint_shrinkage(store, pairs, min_validation=2, **options)
+    assert (result.validation_decisions, result.validation_scored) == (3, 2)
+    assert all(loss == 0 for _, loss in result.validation_losses)
+    assert result.selected.independence_weight == 0
+    assert result.selected == result.empirical
+    assert result.selected.log_loss is None
+
+
+def test_joint_weight_selection_rejects_split_games_and_mixed_streams(store):
+    options = dict(first_line=20, second_line=20, test_cutoff=day(4), labels_as_of=day(6),
+                   min_validation=2, include_fixtures=True)
+    a, b = next(_joint_pairs(4))
+    prior = tuple(_joint_pairs(2, 3))
+    earlier = tuple(replace(d, as_of=day(3.99)) for d in (a, b))
+    with pytest.raises(ValueError, match="one pair per game"):
+        compare_joint_shrinkage(store, (*prior, earlier, (a, b)), **options)
+    with pytest.raises(ValueError, match="consistent market"):
+        compare_joint_shrinkage(store, (*prior, (b, a)), **options)
+    with pytest.raises(ValueError, match="holdout decisions"):
+        compare_joint_shrinkage(store, prior, **options)
+    with pytest.raises(ValueError, match="test cutoff"):
+        compare_joint_shrinkage(store, (*prior, (a, b)), **(options | {"labels_as_of": day(4)}))
+    with pytest.raises(ValueError, match="minimum validation"):
+        compare_joint_shrinkage(store, (*prior, (a, b)), **(options | {"min_validation": True}))
 
 
 def test_joint_reliability_compares_models_on_all_ordered_pairs(joint_backtest):
