@@ -71,6 +71,27 @@ means are `None`. Inspect coverage alongside the comparison, since missing
 outcomes or sparse history can select a different population. This offline
 comparison does not establish calibration, settlement behavior or returns.
 
+### Uncertainty in the joint Brier score gap
+
+Pass the evaluation to
+`app.player_prop_interval_uncertainty.bootstrap_joint_brier_difference(report, windows=windows)`.
+Choose ordered, disjoint `PlayerIntervalWindow` periods before examining
+scores. Each period groups UTC decision times from `train_cutoff` inclusive
+to `test_end` exclusive and must share the report's `labels_as_of`. Here
+`train_cutoff` marks the block start. Forecasts and labels stay frozen.
+Every scored game must appear in exactly one period.
+
+`difference` is mean paired Brier minus mean independent Brier. Negative
+values favor pairing. Each draw samples whole scored periods with replacement,
+keeping both models together and weighting each game equally. Empty periods
+count only toward `window_count`. At least five scored periods and 200 draws
+are required. Defaults are 2,000 draws and seed 0.
+
+`lower` and `upper` give the exploratory 2.5th and 97.5th percentiles.
+Report the number of scored periods and games alongside the interval.
+Overlapping player histories and repeated players across periods may make
+the range too narrow. Check stability on later games before drawing conclusions.
+
 ## Next milestones
 
 1. Port the [historical ingestion foundation](historical_ingestion.md) to a

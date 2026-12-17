@@ -20,7 +20,7 @@ from app.player_prop_joint import evaluate_joint_thresholds, simulate_joint_thre
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
-    bootstrap_mae_difference, bootstrap_outcome_mae_differences,
+    bootstrap_joint_brier_difference, bootstrap_mae_difference, bootstrap_outcome_mae_differences,
 )
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
@@ -220,6 +220,83 @@ def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(st
         evaluate_joint_thresholds(
             store, [(first, replace(second, as_of=day(0.99)))], labels_as_of=day(2), **options,
         )
+
+
+@pytest.fixture
+def joint_backtest(store):
+    pairs = []
+    for i in range(8):
+        minutes = 30 if i % 2 else 10
+        append_nba(store, i, day(i), minutes if i < 7 else 10, minutes=minutes,
+                   version=i + 1, available=day(i + 0.2))
+        if i >= 2:
+            points = decision(i, day(i))
+            pairs.append((points, replace(points, market="minutes")))
+    report = evaluate_joint_thresholds(
+        store, pairs, first_line=20, second_line=20, labels_as_of=day(10),
+        min_samples=2, lookback=2, include_fixtures=True,
+    )
+    windows = (PlayerIntervalWindow(day(2), day(4), day(10)),) + tuple(
+        PlayerIntervalWindow(day(i), day(i + 1), day(10)) for i in range(4, 9)
+    )
+    return report, windows
+
+
+def test_joint_brier_bootstrap_weights_games_and_skips_empty_windows(joint_backtest):
+    report, windows = joint_backtest
+    options = dict(resamples=500, seed=17)
+    result = bootstrap_joint_brier_difference(report, windows=iter(windows), **options)
+    assert result == bootstrap_joint_brier_difference(report, windows=windows, **options)
+    assert (result.metric, result.resamples, result.seed) == ("joint_brier", 500, 17)
+    assert (result.window_count, result.scored_windows, result.scored_decisions) == (6, 5, 6)
+    # Five aligned outcomes favor pairing, the last mixed outcome favors independence.
+    assert result.difference == pytest.approx((5 * -0.25 + 0.75) / 6)
+    assert result.difference == pytest.approx(report.paired_brier - report.independent_brier)
+    assert result.lower < 0 < result.upper
+    assert bootstrap_joint_brier_difference(
+        report, windows=windows[:-1], **options,
+    ) == replace(result, window_count=5)
+    pacific = ZoneInfo("America/Los_Angeles")
+    local = tuple(PlayerIntervalWindow(
+        w.train_cutoff.astimezone(pacific), w.test_end.astimezone(pacific),
+        w.labels_as_of.astimezone(pacific),
+    ) for w in windows)
+    assert bootstrap_joint_brier_difference(report, windows=local, **options) == result
+
+
+def test_joint_brier_bootstrap_keeps_opposite_gaps_in_one_window(joint_backtest):
+    report, windows = joint_backtest
+    # If days 2 and 3 are ever sampled separately the interval will widen.
+    scores = tuple(
+        replace(row, paired_brier=1 + gap, independent_brier=1)
+        for row, gap in zip(report.scores, (0.5, -0.5, 0, 0, 0, 0), strict=True)
+    )
+    result = bootstrap_joint_brier_difference(replace(report, scores=scores), windows=windows)
+    assert result.lower == result.difference == result.upper == 0
+
+
+def test_joint_brier_bootstrap_rejects_invalid_periods_and_scores(joint_backtest):
+    report, windows = joint_backtest
+    first, *rest = report.scores
+    for invalid, error in [
+        (windows[1:], "outside"),
+        (windows[:1] + windows[2:], "outside"),
+        ((windows[0], *windows), "disjoint"),
+        ((replace(windows[0], labels_as_of=day(9)), *windows[1:]), "label cutoff"),
+        ((replace(windows[0], test_end=day(5)), *windows[2:]), "five scored"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            bootstrap_joint_brier_difference(report, windows=invalid)
+    for invalid, error in [
+        (replace(first, paired_brier=float("nan")), "Brier"),
+        (replace(first, independent_brier=2.1), "Brier"),
+        (replace(first, second=replace(first.second, provider="other")), "streams"),
+        (replace(first, second=first.first), "distinct"),
+        (replace(first, second=rest[0].second), "aligned pair"),
+        (rest[0], "aligned pair"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            bootstrap_joint_brier_difference(replace(report, scores=(invalid, *rest)), windows=windows)
 
 
 def test_training_label_revisions_frozen_and_future_features_excluded(store):
