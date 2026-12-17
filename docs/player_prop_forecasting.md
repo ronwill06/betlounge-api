@@ -71,6 +71,22 @@ means are `None`. Inspect coverage alongside the comparison, since missing
 outcomes or sparse history can select a different population. This offline
 comparison does not establish calibration, settlement behavior or returns.
 
+### Joint log loss
+
+Read `report.log_loss` for mean `paired` and `independent` log losses on the
+same `scored_games` used for Brier scores. With no scored games this returns
+`None`. Each game contributes `-ln(max(p, 1e-15))`, where `p` is the frozen
+pregame probability of the exact observed pair, including equality. Lower
+is better. This uses the single-threshold scoring floor and leaves the
+probabilities used in reliability curves unchanged.
+
+Inspect `paired_zero_count` and `independent_zero_count` alongside the means.
+These count games where the model assigned exactly zero probability to the
+pair that occurred. A tiny positive probability below the floor incurs the
+same finite penalty without counting as zero. Sparse shared histories can
+produce many unseen pairs, making the mean sensitive to the floor. Rerun
+backtests that lack the nine stored probabilities per model.
+
 ### Reliability by ordered outcome
 
 Read `report.reliability` on the result of `evaluate_joint_thresholds`.
