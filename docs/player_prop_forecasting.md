@@ -153,6 +153,19 @@ labeled games and scored games. Each scored game contributes equally to
 can be scored. These results evaluate the selection procedure across
 periods and do not assign a single weight for future use.
 
+Read `report.empirical_reliability` and `report.selected_reliability` on
+the walk-forward result for pooled curves across all nine ordered outcomes.
+The first uses raw forecasts. The second preserves the weight selected
+before each window. Both include the same independent baseline.
+
+Each curve bins individual scored holdout games using the probabilities
+and outcomes frozen in their own windows. A bin's observed rate counts
+matches divided by games in that bin across all windows. This gives each
+game equal weight even when window sizes differ. Validation scores and
+unscored games contribute nothing. Both properties return `None` if no
+games were scored. Check `folds[i].comparison.selected.reliability` as well,
+since a pooled rate can hide changes in calibration over time.
+
 ### Reliability by ordered outcome
 
 Read `report.reliability` on the result of `evaluate_joint_thresholds`.
