@@ -303,3 +303,62 @@ def evaluate_joint_thresholds(
     return JointThresholdEvaluation(
         first_line, second_line, labels_as_of, len(pairs), forecasted, labeled, tuple(scores),
     )
+
+
+@dataclass(frozen=True)
+class JointShrinkageComparison:
+    test_cutoff: datetime
+    validation_decisions: int
+    validation_scored: int
+    validation_losses: tuple[tuple[int, float], ...]
+    empirical: JointThresholdEvaluation
+    selected: JointThresholdEvaluation
+
+
+def compare_joint_shrinkage(
+    store: PlayerSnapshotStore, decisions: Iterable[tuple[PlayerDecision, PlayerDecision]], *,
+    first_line: float, second_line: float, test_cutoff: datetime, labels_as_of: datetime,
+    lookback: int = 30, min_samples: int = 10, min_validation: int = 20,
+    include_fixtures: bool = False,
+) -> JointShrinkageComparison:
+    """Choose a weight on pre-cutoff results, then score the later decisions once."""
+    boundary = _utc(test_cutoff)
+    if boundary >= _utc(labels_as_of):
+        raise ValueError("test cutoff must precede label cutoff")
+    if type(min_validation) is not int or min_validation < 2:
+        raise ValueError("minimum validation size must be at least two")
+    validation, holdout = [], []
+    streams = None
+    seen = set()
+    for a, b in decisions:
+        if streams is not None and streams != (a.stream, b.stream):
+            raise ValueError("consistent market streams required across periods")
+        streams = a.stream, b.stream
+        if a.game_id in seen:
+            raise ValueError("one pair per game across validation and holdout")
+        seen.add(a.game_id)
+        period = validation if _utc(a.as_of) < boundary else holdout
+        period.append((a, b))
+    if not validation or not holdout:
+        raise ValueError("validation and holdout decisions required")
+
+    options = dict(first_line=first_line, second_line=second_line, lookback=lookback,
+                   min_samples=min_samples, include_fixtures=include_fixtures)
+
+    def apply_weight(report, weight):
+        return shrink_joint_thresholds(report, independence_weight=weight) if weight else report
+
+    with store.read_snapshot() as reader:
+        # Freeze labels here. Splitting a report scored at labels_as_of would leak revisions.
+        earlier = evaluate_joint_thresholds(reader, validation, labels_as_of=boundary, **options)
+        if len(earlier.scores) < min_validation:
+            raise ValueError("insufficient scored validation games")
+        losses = tuple(
+            (weight, apply_weight(earlier, weight).log_loss.paired)
+            for weight in (0, 1, 5, 10, 20)
+        )
+        best, _ = min(losses, key=lambda item: (item[1], item[0]))
+        empirical = evaluate_joint_thresholds(reader, holdout, labels_as_of=labels_as_of, **options)
+    return JointShrinkageComparison(
+        boundary, earlier.decisions, len(earlier.scores), losses, empirical, apply_weight(empirical, best),
+    )

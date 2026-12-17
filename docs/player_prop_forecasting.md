@@ -110,6 +110,28 @@ default follows the single-threshold weight of five. Prespecify the weight
 or select it on earlier validation games before scoring a later holdout.
 This offline comparison leaves the simulator and live forecasts unchanged.
 
+### Selecting the independence weight chronologically
+
+Use `app.player_prop_joint.compare_joint_shrinkage` with the same inputs as
+`evaluate_joint_thresholds` and a prespecified `test_cutoff`. Supply one
+pair per game across both periods and keep each side's market stream fixed.
+The comparison reads one archive snapshot. Each forecast still uses only
+history available before its decision.
+
+Decisions strictly before the cutoff form the validation set. Only results
+and revisions visible before that cutoff can influence selection. Require
+at least `min_validation` scored games (default 20, minimum 2). The fixed
+weights are 0, 1, 5, 10 and 20. Zero keeps the empirical forecast. Choose
+the lowest mean validation log loss, breaking ties toward smaller weights.
+
+`validation_losses` lists the weight and loss for each candidate.
+Use `selected.independence_weight` to inspect the choice. Compare
+`empirical` and `selected` on the same decisions at or after the cutoff
+using labels frozen at `labels_as_of`. With no scored holdout games the
+metrics remain unavailable. Keep the cutoff and candidate set fixed when
+reviewing holdout performance. A validation win alone does not establish
+improvement on future games.
+
 ### Reliability by ordered outcome
 
 Read `report.reliability` on the result of `evaluate_joint_thresholds`.
