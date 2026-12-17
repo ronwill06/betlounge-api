@@ -1,12 +1,15 @@
-"""Offline empirical simulation of two player thresholds in one target game."""
+"""Offline simulation and chronological evaluation of paired player thresholds."""
 
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import product
 from math import isfinite
 from random import Random
+from statistics import mean
+from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, _utc
+from .player_prop_dataset import PlayerDecision, _utc, audit_player_outcome_coverage
 from .player_prop_thresholds import OUTCOMES, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -35,15 +38,10 @@ class JointThresholdSimulation:
     calibrated: bool = False
 
 
-def simulate_joint_thresholds(
-    store: PlayerSnapshotStore, first: PlayerDecision, second: PlayerDecision, *,
-    first_line: float, second_line: float, seed: int, draws: int = 10_000,
-    lookback: int = 30, min_samples: int = 10, include_fixtures: bool = False,
-) -> JointThresholdSimulation | None:
-    """Resample complete historical game pairs, conditional on both statistics being recorded."""
-    if (any(type(n) is not int for n in (seed, draws, lookback, min_samples))
-            or draws < 1 or not 1 <= min_samples <= lookback):
-        raise ValueError("integer seed, positive draws and valid sample limits required")
+def _validate_pair(first, second, first_line, second_line, lookback, min_samples, include_fixtures):
+    if (any(type(n) is not int for n in (lookback, min_samples))
+            or not 1 <= min_samples <= lookback):
+        raise ValueError("valid integer sample limits required")
     if any(type(x) not in (float, int) or not isfinite(x) for x in (first_line, second_line)):
         raise ValueError("finite numeric lines required")
     cutoff = _utc(first.as_of)
@@ -56,10 +54,11 @@ def simulate_joint_thresholds(
     if left == right:
         raise ValueError("two distinct player and market combinations required")
 
-    # One read selects the latest visible revision of each player statistic.
-    rows = store.point_in_time(
-        provider=first.provider, dataset=first.dataset, as_of=cutoff, include_fixtures=include_fixtures,
-    )
+
+def _paired_history(rows, first, second, first_line, second_line, lookback, min_samples):
+    cutoff = _utc(first.as_of)
+    left = first.player_id, first.market
+    right = second.player_id, second.market
     starts, games = {}, {}
     for row in rows:
         key = row.player_id, row.market
@@ -76,10 +75,27 @@ def simulate_joint_thresholds(
     shared.sort(key=lambda game: (starts[game], game))
     if len(shared) < min_samples:
         return None
-    pairs = [
+    return [
         (_outcome(games[game][left], first_line), _outcome(games[game][right], second_line))
         for game in shared[-lookback:]
     ]
+
+
+def simulate_joint_thresholds(
+    store: PlayerSnapshotStore, first: PlayerDecision, second: PlayerDecision, *,
+    first_line: float, second_line: float, seed: int, draws: int = 10_000,
+    lookback: int = 30, min_samples: int = 10, include_fixtures: bool = False,
+) -> JointThresholdSimulation | None:
+    """Resample complete historical game pairs, conditional on both statistics being recorded."""
+    if type(seed) is not int or type(draws) is not int or draws < 1:
+        raise ValueError("integer seed and positive integer draws required")
+    _validate_pair(first, second, first_line, second_line, lookback, min_samples, include_fixtures)
+    rows = store.point_in_time(
+        provider=first.provider, dataset=first.dataset, as_of=first.as_of, include_fixtures=include_fixtures,
+    )
+    pairs = _paired_history(rows, first, second, first_line, second_line, lookback, min_samples)
+    if pairs is None:
+        return None
     history = Counter(pairs)
     rng = Random(seed)
     sampled = Counter(rng.choice(pairs) for _ in range(draws))
@@ -89,4 +105,87 @@ def simulate_joint_thresholds(
     return JointThresholdSimulation(
         first, second, first_line, second_line, lookback=lookback, min_samples=min_samples,
         sample_size=len(pairs), draws=draws, seed=seed, cells=cells,
+    )
+
+
+@dataclass(frozen=True)
+class JointThresholdScore:
+    first: PlayerDecision
+    second: PlayerDecision
+    sample_size: int
+    actual: tuple[str, str]
+    paired_brier: float
+    independent_brier: float
+
+
+@dataclass(frozen=True)
+class JointThresholdEvaluation:
+    first_line: float
+    second_line: float
+    labels_as_of: datetime
+    decisions: int
+    forecasted: int
+    labeled: int
+    scores: tuple[JointThresholdScore, ...]
+
+    @property
+    def paired_brier(self) -> float | None:
+        return mean(row.paired_brier for row in self.scores) if self.scores else None
+
+    @property
+    def independent_brier(self) -> float | None:
+        return mean(row.independent_brier for row in self.scores) if self.scores else None
+
+
+def _score_pair(first, second, history, actual):
+    # Compare exact probabilities on identical games without Monte Carlo noise.
+    n = len(history)
+    joint = Counter(history)
+    left = Counter(a for a, _ in history)
+    right = Counter(b for _, b in history)
+    paired = independent = 0.0
+    for a, b in product(OUTCOMES, repeat=2):
+        observed = int((a, b) == actual)
+        paired += (joint[a, b] / n - observed) ** 2
+        independent += (left[a] * right[b] / (n * n) - observed) ** 2
+    return JointThresholdScore(first, second, n, actual, paired, independent)
+
+
+def evaluate_joint_thresholds(
+    store: PlayerSnapshotStore, decisions: Iterable[tuple[PlayerDecision, PlayerDecision]], *,
+    first_line: float, second_line: float, labels_as_of: datetime,
+    lookback: int = 30, min_samples: int = 10, include_fixtures: bool = False,
+) -> JointThresholdEvaluation:
+    """Replay fixed lines at each decision and score both models on matched outcomes."""
+    pairs = sorted(decisions, key=lambda pair: (_utc(pair[0].as_of), pair[0].game_id))
+    if not pairs or len({a.game_id for a, _ in pairs}) != len(pairs):
+        raise ValueError("provide one pair per target game")
+    for a, b in pairs:
+        _validate_pair(a, b, first_line, second_line, lookback, min_samples, include_fixtures)
+
+    scores = []
+    forecasted = labeled = 0
+    with store.read_snapshot() as reader:
+        labels = {}
+        for side in zip(*pairs):
+            audit = audit_player_outcome_coverage(
+                reader, side, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+            )
+            labels.update((m.decision, m.outcome.value) for m in audit.matched)
+
+        first = pairs[0][0]
+        views = reader.point_in_time_many(
+            provider=first.provider, dataset=first.dataset, include_fixtures=include_fixtures,
+            cutoffs=(_utc(a.as_of) for a, _ in pairs),
+        )
+        for (a, b), rows in zip(pairs, views, strict=True):
+            history = _paired_history(rows, a, b, first_line, second_line, lookback, min_samples)
+            complete = a in labels and b in labels
+            forecasted += history is not None
+            labeled += complete
+            if history is not None and complete:
+                actual = _outcome(labels[a], first_line), _outcome(labels[b], second_line)
+                scores.append(_score_pair(a, b, history, actual))
+    return JointThresholdEvaluation(
+        first_line, second_line, labels_as_of, len(pairs), forecasted, labeled, tuple(scores),
     )

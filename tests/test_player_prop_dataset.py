@@ -16,7 +16,7 @@ from app.historical_ingestion import (
     sha256_rows,
 )
 from app.player_prop_baselines import compare_player_baselines
-from app.player_prop_joint import simulate_joint_thresholds
+from app.player_prop_joint import evaluate_joint_thresholds, simulate_joint_thresholds
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
@@ -165,6 +165,61 @@ def test_joint_thresholds_reject_invalid_settings(store, change):
     options = dict(first_line=20, second_line=25, seed=1, include_fixtures=True)
     with pytest.raises(ValueError):
         simulate_joint_thresholds(store, first, replace(first, market="minutes"), **(options | change))
+
+
+def test_joint_threshold_backtest_freezes_predictions_and_scores_later_revisions(store):
+    for i, value in enumerate((10, 30, 30, 20)):
+        append_nba(store, i, day(i), value, minutes=value, version=i + 1, available=day(i + 0.2))
+    append_nba(store, 2, day(2), 10, minutes=30, version=5, available=day(4))
+    points = [decision(i, day(i)) for i in (3, 1, 2, 4)]
+    pairs = [(p, replace(p, market="minutes")) for p in points]
+    options = dict(first_line=20, second_line=20, min_samples=2, lookback=2, include_fixtures=True)
+    report = evaluate_joint_thresholds(store, iter(pairs), labels_as_of=day(4.1), **options)
+    # Game 1 lacks history and game 4 has no labels. Only games 2 and 3 score.
+    assert (report.decisions, report.forecasted, report.labeled) == (4, 3, 3)
+    two, three = report.scores
+    assert (two.first, three.first) == (points[2], points[0])
+    assert two.sample_size == three.sample_size == 2
+    assert two.actual == ("under", "over")
+    assert (two.paired_brier, two.independent_brier) == (1.5, 0.75)
+    # At game 3 both preceding pairs were over/over. The later revision is invisible.
+    assert three.actual == ("equal", "equal")
+    assert (three.paired_brier, three.independent_brier) == (2, 2)
+    assert (report.paired_brier, report.independent_brier) == (1.75, 1.375)
+
+    earlier = evaluate_joint_thresholds(store, pairs[:3], labels_as_of=day(4), **options)
+    original, unchanged = earlier.scores
+    assert original.actual == ("over", "over")
+    assert (original.paired_brier, original.independent_brier) == (0.5, 0.75)
+    assert unchanged == three
+
+
+def test_joint_threshold_backtest_requires_both_labels(store):
+    for i, player in enumerate(("1", "2", "1")):
+        game = i // 2
+        append_nba(store, game, day(game), 20, player=player, version=i + 1, available=day(i * 0.5 + 0.2))
+    first = decision(1, day(1))
+    second = replace(first, player_id="nba:nba_stats:player:2")
+    report = evaluate_joint_thresholds(
+        store, [(first, second)], first_line=20, second_line=20,
+        labels_as_of=day(2), min_samples=1, include_fixtures=True,
+    )
+    assert (report.forecasted, report.labeled, report.scores) == (1, 0, ())
+    assert report.paired_brier is report.independent_brier is None
+
+
+def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(store):
+    first = decision(1, day(1))
+    second = replace(first, market="minutes")
+    options = dict(first_line=20, second_line=20, include_fixtures=True)
+    with pytest.raises(ValueError, match="one pair"):
+        evaluate_joint_thresholds(store, [(first, second), (second, first)], labels_as_of=day(2), **options)
+    with pytest.raises(ValueError, match="precede label cutoff"):
+        evaluate_joint_thresholds(store, [(first, second)], labels_as_of=day(1), **options)
+    with pytest.raises(ValueError, match="decision instant"):
+        evaluate_joint_thresholds(
+            store, [(first, replace(second, as_of=day(0.99)))], labels_as_of=day(2), **options,
+        )
 
 
 def test_training_label_revisions_frozen_and_future_features_excluded(store):
