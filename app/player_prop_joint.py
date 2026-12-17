@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import product
-from math import isfinite
+from math import isclose, isfinite
 from random import Random
 from statistics import mean
 from typing import Iterable
@@ -12,6 +12,9 @@ from typing import Iterable
 from .player_prop_dataset import PlayerDecision, _utc, audit_player_outcome_coverage
 from .player_prop_thresholds import OUTCOMES, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
+from .probability_metrics import CalibrationBin, calibration_bins
+
+_PAIRS = tuple(product(OUTCOMES, repeat=2))
 
 
 @dataclass(frozen=True)
@@ -100,12 +103,26 @@ def simulate_joint_thresholds(
     rng = Random(seed)
     sampled = Counter(rng.choice(pairs) for _ in range(draws))
     cells = tuple(
-        JointCell(a, b, history[a, b], sampled[a, b]) for a, b in product(OUTCOMES, repeat=2)
+        JointCell(a, b, history[a, b], sampled[a, b]) for a, b in _PAIRS
     )
     return JointThresholdSimulation(
         first, second, first_line, second_line, lookback=lookback, min_samples=min_samples,
         sample_size=len(pairs), draws=draws, seed=seed, cells=cells,
     )
+
+
+@dataclass(frozen=True)
+class JointCellProbability:
+    outcome: tuple[str, str]
+    paired: float
+    independent: float
+
+
+@dataclass(frozen=True)
+class JointCellReliability:
+    outcome: tuple[str, str]
+    paired: tuple[CalibrationBin, ...]
+    independent: tuple[CalibrationBin, ...]
 
 
 @dataclass(frozen=True)
@@ -116,6 +133,7 @@ class JointThresholdScore:
     actual: tuple[str, str]
     paired_brier: float
     independent_brier: float
+    probabilities: tuple[JointCellProbability, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,6 +154,33 @@ class JointThresholdEvaluation:
     def independent_brier(self) -> float | None:
         return mean(row.independent_brier for row in self.scores) if self.scores else None
 
+    @property
+    def reliability(self) -> tuple[JointCellReliability, ...] | None:
+        """Compare each ordered pair against all other outcomes on scored games."""
+        if not self.scores:
+            return None
+        for row in self.scores:
+            if row.actual not in _PAIRS:
+                raise ValueError("unknown joint outcome")
+            if tuple(cell.outcome for cell in row.probabilities) != _PAIRS:
+                raise ValueError("all nine ordered joint probabilities required")
+            if (not isclose(sum(c.paired for c in row.probabilities), 1.0)
+                    or not isclose(sum(c.independent for c in row.probabilities), 1.0)):
+                raise ValueError("each joint distribution must sum to one")
+
+        curves = []
+        for index, outcome in enumerate(_PAIRS):
+            paired, independent = [], []
+            for row in self.scores:
+                cell = row.probabilities[index]
+                observed = int(row.actual == outcome)
+                paired.append((cell.paired, observed))
+                independent.append((cell.independent, observed))
+            curves.append(JointCellReliability(
+                outcome, calibration_bins(paired), calibration_bins(independent),
+            ))
+        return tuple(curves)
+
 
 def _score_pair(first, second, history, actual):
     # Compare exact probabilities on identical games without Monte Carlo noise.
@@ -143,12 +188,16 @@ def _score_pair(first, second, history, actual):
     joint = Counter(history)
     left = Counter(a for a, _ in history)
     right = Counter(b for _, b in history)
+    probabilities = tuple(
+        JointCellProbability((a, b), joint[a, b] / n, left[a] * right[b] / (n * n))
+        for a, b in _PAIRS
+    )
     paired = independent = 0.0
-    for a, b in product(OUTCOMES, repeat=2):
-        observed = int((a, b) == actual)
-        paired += (joint[a, b] / n - observed) ** 2
-        independent += (left[a] * right[b] / (n * n) - observed) ** 2
-    return JointThresholdScore(first, second, n, actual, paired, independent)
+    for cell in probabilities:
+        observed = int(cell.outcome == actual)
+        paired += (cell.paired - observed) ** 2
+        independent += (cell.independent - observed) ** 2
+    return JointThresholdScore(first, second, n, actual, paired, independent, probabilities)
 
 
 def evaluate_joint_thresholds(

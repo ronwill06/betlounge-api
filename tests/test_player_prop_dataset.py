@@ -192,6 +192,17 @@ def test_joint_threshold_backtest_freezes_predictions_and_scores_later_revisions
     assert original.actual == ("over", "over")
     assert (original.paired_brier, original.independent_brier) == (0.5, 0.75)
     assert unchanged == three
+    # A revised result can change the observed rate, never the pregame bin.
+    assert original.probabilities == two.probabilities
+    before = {cell.outcome: cell for cell in earlier.reliability}
+    after = {cell.outcome: cell for cell in report.reliability}
+    assert before["over", "over"].paired[5].observed_win_rate == 1
+    assert after["over", "over"].paired[5].observed_win_rate == 0
+    assert after["over", "over"].paired[9].mean_probability == 1
+    for bins in (after["equal", "equal"].paired, after["equal", "equal"].independent):
+        assert bins[0].count == 2
+        assert bins[0].mean_probability == 0
+        assert bins[0].observed_win_rate == 0.5
 
 
 def test_joint_threshold_backtest_requires_both_labels(store):
@@ -206,6 +217,7 @@ def test_joint_threshold_backtest_requires_both_labels(store):
     )
     assert (report.forecasted, report.labeled, report.scores) == (1, 0, ())
     assert report.paired_brier is report.independent_brier is None
+    assert report.reliability is None
 
 
 def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(store):
@@ -240,6 +252,46 @@ def joint_backtest(store):
         PlayerIntervalWindow(day(i), day(i + 1), day(10)) for i in range(4, 9)
     )
     return report, windows
+
+
+def test_joint_reliability_compares_models_on_all_ordered_pairs(joint_backtest):
+    report, _ = joint_backtest
+    curves = {cell.outcome: cell for cell in report.reliability}
+    assert len(curves) == 9
+    for cell in curves.values():
+        for bins in (cell.paired, cell.independent):
+            assert len(bins) == 10
+            assert sum(b.count for b in bins) == len(report.scores)
+            assert all(b.mean_probability is None and b.observed_win_rate is None
+                       for b in bins if not b.count)
+
+    # Every two-game history has one over/over and one under/under.
+    mixed = curves["under", "over"]
+    assert mixed.paired[0].mean_probability == 0
+    assert mixed.independent[2].mean_probability == 0.25
+    assert mixed.paired[0].observed_win_rate == mixed.independent[2].observed_win_rate == 1 / 6
+    assert curves["over", "under"].paired[0].observed_win_rate == 0
+    aligned = curves["over", "over"]
+    # Only games 3 and 5 went over both lines. Game 7 went under on points.
+    assert aligned.paired[5].mean_probability == 0.5
+    assert aligned.independent[2].mean_probability == 0.25
+    assert aligned.paired[5].observed_win_rate == aligned.independent[2].observed_win_rate == 2 / 6
+
+
+def test_joint_reliability_rejects_incomplete_or_invalid_cells(joint_backtest):
+    report, _ = joint_backtest
+    row = report.scores[0]
+    a, b, *rest = row.probabilities
+    for invalid in (
+        replace(row, actual=("over", "void")),
+        replace(row, probabilities=()),
+        replace(row, probabilities=(a, a, *rest)),
+        replace(row, probabilities=(replace(a, paired=0.4), b, *rest)),
+        replace(row, probabilities=(replace(a, independent=float("nan")), b, *rest)),
+        replace(row, probabilities=(replace(a, paired=0.6), replace(b, paired=-0.1), *rest)),
+    ):
+        with pytest.raises(ValueError):
+            _ = replace(report, scores=(invalid,)).reliability
 
 
 def test_joint_brier_bootstrap_weights_games_and_skips_empty_windows(joint_backtest):
