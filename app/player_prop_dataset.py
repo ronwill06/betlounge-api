@@ -216,6 +216,36 @@ def audit_player_outcome_coverage(
         provider=first.provider, dataset=first.dataset, as_of=label_cutoff,
         include_fixtures=include_fixtures,
     )
+    return _match_outcomes(decisions, label_rows, labels_as_of)
+
+
+def audit_player_outcome_pair(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    earlier_labels_as_of: datetime, labels_as_of: datetime, include_fixtures: bool = False,
+) -> tuple[PlayerOutcomeCoverage, PlayerOutcomeCoverage]:
+    """Replay the same decisions at two strictly ordered cutoffs in one pass."""
+    cutoffs = (_utc(earlier_labels_as_of), _utc(labels_as_of))
+    if cutoffs[0] >= cutoffs[1]:
+        raise ValueError("the comparison cutoff must precede the final label cutoff")
+    decisions = tuple(decisions)
+    _validate_decisions(decisions, include_fixtures=include_fixtures, labels_as_of=cutoffs[0])
+    if not decisions:
+        return (PlayerOutcomeCoverage(0, (), (), (), (), (), cutoffs[0]),
+                PlayerOutcomeCoverage(0, (), (), (), (), (), cutoffs[1]))
+    first = decisions[0]
+    views = store.point_in_time_many(
+        provider=first.provider, dataset=first.dataset, cutoffs=cutoffs,
+        include_fixtures=include_fixtures,
+    )
+    return (_match_outcomes(decisions, next(views), cutoffs[0]),
+            _match_outcomes(decisions, next(views), cutoffs[1]))
+
+
+def _match_outcomes(
+    decisions: tuple[PlayerDecision, ...], label_rows: Iterable[NormalizedObservation],
+    labels_as_of: datetime,
+) -> PlayerOutcomeCoverage:
+    first = decisions[0]
     labels = {
         (row.player_id, row.game_id, row.market): row
         for row in label_rows if row.sport == first.sport

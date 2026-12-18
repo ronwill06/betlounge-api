@@ -61,8 +61,11 @@ Train and test labels can still reflect incomplete reporting or selection
 bias. A later correction may change holdout labels but cannot change the
 earlier training label view. The standalone boosted interval and calibrated
 threshold comparisons read training, calibration, and holdout inputs from
-one committed archive snapshot per run. The underlying ledger assumes append-only
-stream versions and does not yet support tombstones for retracted rows.
+one committed archive snapshot per run. The append-only ledger applies
+explicit NBA, NFL and MLB inactivity corrections after their availability.
+Use the [outcome audit](historical_ingestion.md#offline-player-outcome-coverage-audit)
+with `--earlier-labels-as-of` to measure how many outcomes appeared,
+disappeared or changed between two label cutoffs.
 Features are summarized and versioned, not a per-feature provenance manifest.
 Dataset construction reads training and holdout features and labels from
 one committed archive view. A correction imported during the build appears

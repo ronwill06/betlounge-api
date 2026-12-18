@@ -17,8 +17,8 @@ from .player_decision_file import (
     DecisionDigestMismatchError, instant, parse_decisions_with_lines, verify_decision_digest,
 )
 from .player_prop_dataset import (
-    SplitDecisionWindowError, _validate_decisions,
-    audit_player_outcome_coverage, select_decision_window,
+    PlayerOutcomeCoverage, SplitDecisionWindowError, _validate_decisions,
+    audit_player_outcome_coverage, audit_player_outcome_pair, select_decision_window,
 )
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -128,12 +128,31 @@ def _import_game_totals(
     return {"inserted": PlayerSnapshotStore(db).append(batch.manifest, observations), **report}
 
 
+def _label_changes(earlier: PlayerOutcomeCoverage, later: PlayerOutcomeCoverage) -> dict:
+    """Partition decision keys by outcome state, quarantining conflicts first."""
+    before = {m.decision.key: m.outcome.value for m in earlier.matched}
+    after = {m.decision.key: m.outcome.value for m in later.matched}
+    missing_before = set(earlier.missing_outcome_keys)
+    missing_after = set(later.missing_outcome_keys)
+    paired = before.keys() & after.keys()
+    changed = {key for key in paired if before[key] != after[key]}
+    return {
+        "matched_to_missing": before.keys() & missing_after,
+        "missing_to_matched": missing_before & after.keys(),
+        "missing_both": missing_before & missing_after,
+        "changed_value": changed,
+        "unchanged_value": paired - changed,
+        "conflict_at_either_cutoff": set(earlier.identity_conflict_keys) | set(later.identity_conflict_keys),
+    }
+
+
 def audit_outcomes(
     *, db: Path, path: Path, labels_as_of: datetime,
     include_fixtures: bool, by_month: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None,
     fingerprint_archive: bool = False, expected_archive_sha256: str | None = None,
+    earlier_labels_as_of: datetime | None = None,
 ) -> dict:
     """Report frozen outcome coverage for an explicit decision universe."""
     rows = json.loads(path.read_text(encoding="utf-8"))
@@ -147,7 +166,8 @@ def audit_outcomes(
         _validate_decisions(decisions, include_fixtures=include_fixtures)
     original_decision = decisions[0]
     decisions, window = select_decision_window(
-        decisions, start=decision_start, end=decision_end, labels_as_of=labels_as_of,
+        decisions, start=decision_start, end=decision_end,
+        labels_as_of=earlier_labels_as_of or labels_as_of,
     )
     try:
         store = PlayerSnapshotStore(db, read_only=True)
@@ -166,9 +186,16 @@ def audit_outcomes(
                 raise OutcomeArchiveDigestMismatchError(
                     "The visible player archive does not match the expected digest."
                 )
-        coverage = audit_player_outcome_coverage(
-            reader, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
-        )
+        earlier = None
+        if earlier_labels_as_of is None:
+            coverage = audit_player_outcome_coverage(
+                reader, decisions, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+            )
+        else:
+            earlier, coverage = audit_player_outcome_pair(
+                reader, decisions, earlier_labels_as_of=earlier_labels_as_of,
+                labels_as_of=labels_as_of, include_fixtures=include_fixtures,
+            )
     report = {
         "labels_as_of": coverage.labels_as_of.isoformat(),
         "decisions": coverage.decision_count,
@@ -178,6 +205,11 @@ def audit_outcomes(
         "missing_opportunities": len(coverage.missing_opportunity_keys),
         "zero_opportunities": len(coverage.zero_opportunity_keys),
     }
+    changes = {}
+    if earlier is not None:
+        changes = _label_changes(earlier, coverage)
+        report["earlier_labels_as_of"] = earlier.labels_as_of.isoformat()
+        report["label_changes"] = {name: len(keys) for name, keys in changes.items()}
     if expected_decisions_sha256 is not None:
         report["decisions_sha256"] = expected_decisions_sha256
     if archive_sha256 is not None:
@@ -203,6 +235,13 @@ def audit_outcomes(
             {"month": month, **{field: counts[month][field] for field in cohorts}}
             for month in sorted(counts)
         ]
+        if changes:
+            monthly = {field: Counter(months[key] for key in keys)
+                       for field, keys in changes.items()}
+            for row in report["by_month"]:
+                row["label_changes"] = {
+                    field: values[row["month"]] for field, values in monthly.items()
+                }
     return report
 
 
@@ -229,6 +268,8 @@ def main(argv=None) -> int:
     audit = subparsers.add_parser("audit-outcomes", help="Audit outcomes in an existing private archive")
     audit.add_argument("--decisions", type=Path, required=True)
     audit.add_argument("--labels-as-of", type=instant, required=True)
+    audit.add_argument("--earlier-labels-as-of", type=instant,
+                       help="Compare outcomes against an earlier cutoff after all selected decisions")
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
@@ -262,6 +303,7 @@ def main(argv=None) -> int:
         else:
             result = audit_outcomes(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
+                earlier_labels_as_of=args.earlier_labels_as_of,
                 include_fixtures=args.fixtures, by_month=args.by_month,
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,

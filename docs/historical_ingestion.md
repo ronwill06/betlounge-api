@@ -303,6 +303,21 @@ Add `--by-month` to group those counts by the UTC month of each
 original pregame decision. Months with decisions and no matched outcomes
 still appear. Each month applies the same frozen label cutoff.
 
+Add `--earlier-labels-as-of` with an earlier timezone-aware timestamp to
+compare the same decisions at two cutoffs in one archive replay. All selected
+decisions must precede the earlier cutoff, and any decision window must end
+by then. Both cutoffs exclude revisions available exactly at the cutoff.
+The usual totals and archive fingerprint still refer to `--labels-as-of`.
+
+The optional `label_changes` counts partition the decisions overall and
+within each requested UTC decision month. Identity or timing conflicts at
+either cutoff go to `conflict_at_either_cutoff`. Remaining decisions fall
+into `missing_both`, `missing_to_matched`, `matched_to_missing`, `changed_value`
+or `unchanged_value`. Value comparisons use only the target statistic.
+An opportunity change alone leaves that value unchanged. The comparison
+measures net changes between views. It cannot identify every intermediate
+revision or establish why an outcome disappeared.
+
 Use `--decision-start` and `--decision-end` with the full decision list
 to audit a holdout. The start is inclusive, the end is exclusive, and the
 end must be at or before the label cutoff. Windows that split a game's
