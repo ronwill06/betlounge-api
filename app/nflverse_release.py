@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from .historical_ingestion import (
     AvailabilityBasis,
     NflverseAdapter,
+    NflversePlayerSnapshot,
     NormalizedObservation,
     SourceSnapshot,
     _aware,
@@ -109,7 +110,7 @@ def normalize_nflverse_weekly_release(
     if game_starts.keys() - {row["game_id"] for row in rows if row.get("played") is not False}:
         raise ValueError("requested game has no eligible players after participation filtering")
 
-    manifest = SourceSnapshot(
+    evidence = dict(
         provider=stats.PROVIDER,
         dataset=stats.PLAYER_STATS,
         version=version,
@@ -122,6 +123,12 @@ def normalize_nflverse_weekly_release(
         content_sha256=sha256_rows(rows),
         is_fixture=is_fixture,
     )
+    inactive = {stats.player_record_id(row) for row in rows if row.get("played") is False}
+    # Keep the original archive representation for releases without inactive players.
+    if inactive:
+        manifest = NflversePlayerSnapshot(**evidence, inactive_record_ids=tuple(sorted(inactive)))
+    else:
+        manifest = SourceSnapshot(**evidence)
     return IngestedNflverseRelease(
         manifest, digest, missing_player_ids, tuple(stats.normalize_player_stats(manifest, rows)),
     )

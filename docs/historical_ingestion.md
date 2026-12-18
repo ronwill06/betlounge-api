@@ -199,9 +199,16 @@ inactive players. Only participants contribute observations when the flag
 is supplied. Without this column, the existing mapping is unchanged.
 Zero targets or yards alone cannot establish nonparticipation.
 
-Filtering applies to the incoming asset. It does not retract observations
-from earlier versions. If an asset corrects a previously recorded player
-to inactive, reconcile the history before using it for evaluation.
+An explicit `played=false` in a new weekly import retracts every earlier
+market for that player and game only for cutoffs strictly after the
+release's `available_at`. Earlier views and stored versions stay intact.
+Omitting a player leaves previous observations in place. After a retraction,
+a later active row restores only the stats it supplies.
+
+Older archives lack the inactive record IDs needed for replay. If earlier
+imports contained inactivity corrections, rebuild a separate archive from
+the verified original assets in version order before evaluation. Reusing
+an immutable version with different evidence will fail.
 
 Import the result with
 `store.append(batch.manifest, batch.observations)`. Attribute the data

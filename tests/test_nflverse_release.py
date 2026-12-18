@@ -1,9 +1,10 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 import pytest
 
-from app.historical_ingestion import sha256_rows
+from app.historical_ingestion import SnapshotLedger, SourceSnapshot, sha256_rows
 from app.nflverse_release import RELEASE_API, normalize_nflverse_weekly_release
 from app.player_snapshot_store import PlayerSnapshotStore
 
@@ -74,10 +75,18 @@ def test_release_import_uses_asset_version_availability_in_ledger(release, tmp_p
     )) == result.observations
 
 
-def weekly_with_flags(release, rows):
+def test_unflagged_release_retries_match_legacy_manifests(release, tmp_path):
+    batch = normalize(release)
+    legacy = SourceSnapshot(**vars(batch.manifest))
+    for archive in (SnapshotLedger(), PlayerSnapshotStore(tmp_path / "players.sqlite3")):
+        assert archive.append(legacy, batch.observations)
+        assert not archive.append(batch.manifest, batch.observations)
+
+
+def weekly_with_flags(release, rows, **kwargs):
     payload = ("game_id,player_id,played,receiving_yards,targets\n" + rows).encode()
     release["assets"][0].update(size=len(payload), digest=f"sha256:{sha256(payload).hexdigest()}")
-    return normalize(release, payload)
+    return normalize(release, payload, **kwargs)
 
 
 @pytest.mark.parametrize("active,inactive", [("TRUE", "False"), ("1", "0"), (" true ", " false ")])
@@ -101,6 +110,59 @@ def test_release_keeps_played_zeroes_and_excludes_inactive_rows(release, tmp_pat
         ("nfl:nflverse:player:player", "receiving_yards", 0),
         ("nfl:nflverse:player:player", "targets", 0),
     ]
+
+
+def test_inactive_revision_retracts_only_that_player_game_after_availability(release, tmp_path):
+    db = tmp_path / "players.sqlite3"
+    store = PlayerSnapshotStore(db)
+    original = weekly_with_flags(
+        release, f"{GAME},p,true,20,2\nother,p,true,5,1\n",
+        game_starts={GAME: KICKOFF, "other": KICKOFF - timedelta(days=7)},
+    )
+    assert store.append(original.manifest, original.observations)
+    step = timedelta(hours=1)
+    correction = UPDATED + 2 * step
+    restored = correction + step
+    for version, timestamp, rows in (
+        (2, UPDATED + step, f"{GAME},q,true,0,0\n"),
+        (3, correction, f"{GAME},q,true,0,0\n{GAME},p,false,0,0\n"),
+        (4, restored, f"{GAME},p,true,8,\n"),
+    ):
+        release["assets"][0]["updated_at"] = timestamp.isoformat()
+        batch = weekly_with_flags(release, rows, version=version)
+        assert store.append(batch.manifest, batch.observations)
+        assert not store.append(batch.manifest, batch.observations)
+
+    store = PlayerSnapshotStore(db, read_only=True)
+    tick = timedelta(microseconds=1)
+    stream = dict(provider="nflverse", dataset="player_stats")
+    cutoffs = (correction - tick, correction, correction + tick, restored, restored + tick)
+    views = list(store.point_in_time_many(cutoffs=cutoffs, include_fixtures=True, **stream))
+    assert not store.point_in_time(as_of=cutoffs[-1], **stream)
+    for rows in views:
+        assert len([r for r in rows if r.game_id.endswith(":other")]) == 2
+        assert [r.value for r in rows if r.player_id.endswith(":q")] == [0, 0]
+    values = [
+        {r.market: r.value for r in rows
+         if r.game_id == f"nfl:nflverse:game:{GAME}" and r.player_id == "nfl:nflverse:player:p"}
+        for rows in views
+    ]
+    prior = {"receiving_yards": 20, "targets": 2}
+    assert values == [prior, prior, {}, {}, {"receiving_yards": 8}]
+
+
+def test_inactive_evidence_cannot_conflict_with_stats_or_change_on_retry(release, tmp_path):
+    batch = weekly_with_flags(release, f"{GAME},p,true,0,0\n{GAME},q,false,0,0\n")
+    store = PlayerSnapshotStore(tmp_path / "players.sqlite3")
+    contradictory = replace(
+        batch.manifest, inactive_record_ids=(batch.observations[0].source_record_id,),
+    )
+    with pytest.raises(ValueError, match="inactive player-game"):
+        store.append(contradictory, batch.observations)
+    assert store.append(batch.manifest, batch.observations)
+    with pytest.raises(ValueError, match="immutable"):
+        changed = replace(batch.manifest, inactive_record_ids=("nflverse:player_stats:g:r",))
+        store.append(changed, batch.observations)
 
 
 @pytest.mark.parametrize("flag", ["", "unknown", "2"])

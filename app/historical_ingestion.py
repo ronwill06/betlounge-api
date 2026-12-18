@@ -389,6 +389,23 @@ class NbaGameLogAdapter:
         return sorted(output, key=lambda item: item.logical_key)
 
 
+@dataclass(frozen=True, kw_only=True)
+class NflversePlayerSnapshot(SourceSnapshot):
+    """Weekly release evidence for player-games explicitly marked inactive."""
+
+    inactive_record_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _require_snapshot(self, NflverseAdapter.PROVIDER, NflverseAdapter.PLAYER_STATS)
+        ids = self.inactive_record_ids
+        pattern = re.compile(r"nflverse:player_stats:[^:]+:[^:]+")
+        if (not isinstance(ids, tuple) or not ids
+                or any(not isinstance(key, str) or not pattern.fullmatch(key) for key in ids)
+                or ids != tuple(sorted(set(ids)))):
+            raise ValueError("expected a nonempty sorted tuple of unique inactive record IDs")
+
+
 class NflverseAdapter:
     """Normalize nflverse game-level stats or aggregate deduplicated play rows."""
 
@@ -410,6 +427,10 @@ class NflverseAdapter:
         "targets": "targets",
     }
 
+    @classmethod
+    def player_record_id(cls, row: Mapping[str, Any]) -> str:
+        return _source_id(cls.PROVIDER, cls.PLAYER_STATS, row["game_id"], row["player_id"])
+
     def normalize_player_stats(
         self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
     ) -> list[NormalizedObservation]:
@@ -423,9 +444,7 @@ class NflverseAdapter:
             game_id = row["game_id"]
             player_id = row["player_id"]
             game_start = _timestamp(row.get("game_start"), "game_start")
-            record_id = _source_id(
-                snapshot.provider, snapshot.dataset, game_id, player_id
-            )
+            record_id = self.player_record_id(row)
             for field, market in self.PLAYER_MARKETS.items():
                 if field not in row or row[field] is None:
                     continue
@@ -665,6 +684,10 @@ class SnapshotLedger:
         observations: Iterable[NormalizedObservation],
     ) -> bool:
         batch = tuple(sorted(observations, key=lambda item: item.observation_id))
+        if isinstance(snapshot, NflversePlayerSnapshot):
+            inactive = set(snapshot.inactive_record_ids)
+            if any(row.source_record_id in inactive for row in batch):
+                raise ValueError("inactive player-game cannot also have observations")
         available_at = snapshot.available_at.astimezone(timezone.utc)
         manifest_provenance = (
             snapshot.snapshot_id,
@@ -766,6 +789,14 @@ class SnapshotLedger:
         for cutoff in cutoffs:
             while (pending is not None
                    and pending.manifest.available_at.astimezone(timezone.utc) < cutoff):
+                manifest = pending.manifest
+                if isinstance(manifest, NflversePlayerSnapshot):
+                    # One source record covers every market for that player-game.
+                    inactive = set(manifest.inactive_record_ids)
+                    selected = {
+                        key: row for key, row in selected.items()
+                        if row.is_fixture != manifest.is_fixture or row.source_record_id not in inactive
+                    }
                 selected.update((row.logical_key, row) for row in pending.observations)
                 pending = next(entries, None)
             yield sorted(selected.values(), key=lambda item: item.logical_key)
