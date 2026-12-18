@@ -12,12 +12,12 @@ from .player_prop_intervals import (
     PlayerInterval, PlayerIntervalWindow, _validate_coverage, mean_interval_score,
     validated_interval_windows,
 )
-from .player_prop_joint import JointThresholdEvaluation
+from .player_prop_joint import JointThresholdEvaluation, JointThresholdScore, WalkForwardJointShrinkage
 from .player_prop_threshold_walk_forward import validated_calibration_windows
 from .player_prop_xgboost import WalkForwardBoostedIntervals, WalkForwardBoostedOutcomes, _center_mae
 from .probability_metrics import percentile_95
 
-Metric = Literal["interval_score", "mae", "coverage_gap", "joint_brier"]
+Metric = Literal["interval_score", "mae", "coverage_gap", "joint_brier", "joint_log_loss"]
 Model = Literal["rolling", "ridge", "boosted"]
 
 
@@ -34,20 +34,10 @@ class IntervalScoreUncertainty:
     metric: Metric = "interval_score"
 
 
-def bootstrap_joint_brier_difference(
-    report: JointThresholdEvaluation, *, windows: Iterable[PlayerIntervalWindow],
-    resamples: int = 2000, seed: int = 0,
-) -> IntervalScoreUncertainty:
-    """Resample whole decision windows for the paired-minus-independent Brier gap."""
-    periods = validated_interval_windows(windows)
-    cutoff = _utc(report.labels_as_of)
-    if any(_utc(w.labels_as_of) != cutoff for w in periods):
-        raise ValueError("all windows must use the report's label cutoff")
-    starts = [_utc(w.train_cutoff) for w in periods]
-    gaps = [[] for _ in periods]
+def _validate_joint_games(scores: Iterable[JointThresholdScore]) -> None:
     seen = set()
     streams = None
-    for row in report.scores:
+    for row in scores:
         first, second = row.first, row.second
         if (first.stream[:3] != second.stream[:3] or first.is_fixture != second.is_fixture
                 or (first.player_id, first.market) == (second.player_id, second.market)
@@ -60,17 +50,79 @@ def bootstrap_joint_brier_difference(
                 or first.game_id in seen):
             raise ValueError("one aligned pair per scored game required")
         seen.add(first.game_id)
+        if any(type(score) not in (int, float) or not 0 <= score <= 2
+               for score in (row.paired_brier, row.independent_brier)):
+            raise ValueError("joint Brier scores must be in [0, 2]")
+
+
+def bootstrap_joint_brier_difference(
+    report: JointThresholdEvaluation, *, windows: Iterable[PlayerIntervalWindow],
+    resamples: int = 2000, seed: int = 0,
+) -> IntervalScoreUncertainty:
+    """Resample whole decision windows for the paired-minus-independent Brier gap."""
+    periods = validated_interval_windows(windows)
+    cutoff = _utc(report.labels_as_of)
+    if any(_utc(w.labels_as_of) != cutoff for w in periods):
+        raise ValueError("all windows must use the report's label cutoff")
+    starts = [_utc(w.train_cutoff) for w in periods]
+    gaps = [[] for _ in periods]
+    _validate_joint_games(report.scores)
+    for row in report.scores:
+        instant = _utc(row.first.as_of)
         # Assign each score exactly once, including decisions on a shared boundary.
         index = bisect_right(starts, instant) - 1
         if index < 0 or instant >= _utc(periods[index].test_end):
             raise ValueError("scored decision outside the supplied windows")
-        if any(type(score) not in (int, float) or not 0 <= score <= 2
-               for score in (row.paired_brier, row.independent_brier)):
-            raise ValueError("joint Brier scores must be in [0, 2]")
         gaps[index].append(row.paired_brier - row.independent_brier)
 
     blocks = [(len(group), mean(group)) for group in gaps if group]
     return _bootstrap_blocks(blocks, len(periods), "joint_brier", resamples, seed)
+
+
+@dataclass(frozen=True)
+class JointShrinkageDifferences:
+    brier: IntervalScoreUncertainty
+    log_loss: IntervalScoreUncertainty
+
+
+def bootstrap_joint_shrinkage_differences(
+    report: WalkForwardJointShrinkage, *, resamples: int = 2000, seed: int = 0,
+) -> JointShrinkageDifferences:
+    """Resample frozen test windows for selected-minus-empirical joint score gaps."""
+    folds = report.folds
+    validated_interval_windows(fold.window for fold in folds)
+    _validate_joint_games(row for fold in folds for row in fold.comparison.empirical.scores)
+    _validate_joint_games(row for fold in folds for row in fold.comparison.selected.scores)
+    reference = folds[0].comparison.empirical
+    lines = reference.first_line, reference.second_line
+    brier, losses = [], []
+    for fold in folds:
+        window, comparison = fold.window, fold.comparison
+        raw, selected = comparison.empirical, comparison.selected
+        start, end = _utc(window.train_cutoff), _utc(window.test_end)
+        if _utc(comparison.test_cutoff) != start or any(
+            _utc(model.labels_as_of) != _utc(window.labels_as_of) for model in (raw, selected)
+        ):
+            raise ValueError("selection and label cutoffs must match the test window")
+        if raw.independence_weight != 0 or any(
+            (model.first_line, model.second_line) != lines for model in (raw, selected)
+        ):
+            raise ValueError("fixed lines and an unmodified empirical baseline required")
+        for a, b in zip(raw.scores, selected.scores, strict=True):
+            if (a.first, a.second, a.actual, a.sample_size) != (b.first, b.second, b.actual, b.sample_size):
+                raise ValueError("matched decisions, outcomes and history sizes required")
+            if not start <= _utc(a.first.as_of) < end:
+                raise ValueError("scored game outside its test window")
+        count = len(raw.scores)
+        if count:
+            brier.append((count, selected.paired_brier - raw.paired_brier))
+            losses.append((count, selected.log_loss.paired - raw.log_loss.paired))
+
+    # Identical seed and block order keep the two metrics on the same draws.
+    return JointShrinkageDifferences(
+        _bootstrap_blocks(brier, len(folds), "joint_brier", resamples, seed),
+        _bootstrap_blocks(losses, len(folds), "joint_log_loss", resamples, seed),
+    )
 
 
 @dataclass(frozen=True)

@@ -23,7 +23,8 @@ from app.player_prop_joint import (
 from app.player_prop_interval_uncertainty import (
     bootstrap_interval_coverage_gaps,
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
-    bootstrap_joint_brier_difference, bootstrap_mae_difference, bootstrap_outcome_mae_differences,
+    bootstrap_joint_brier_difference, bootstrap_joint_shrinkage_differences,
+    bootstrap_mae_difference, bootstrap_outcome_mae_differences,
 )
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
@@ -567,6 +568,66 @@ def test_joint_reliability_and_log_loss_reject_incomplete_or_invalid_cells(joint
             _ = replace(report, scores=(invalid,)).reliability
         with pytest.raises(ValueError):
             _ = replace(report, scores=(invalid,)).log_loss
+
+
+@pytest.fixture
+def joint_walk_forward(store):
+    values = [(10, 10), (30, 30), (10, 10), (30, 30), (10, 30), (30, 10)] + [(30, 30)] * 4
+    for i, (points, minutes) in enumerate(values):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    # Games 5 and 6 share a window. Game 10 has no outcome.
+    windows = [PlayerIntervalWindow(day(i), day(j), day(j))
+               for i, j in ((4, 5), (5, 7), (7, 8), (8, 9), (9, 10), (10, 11))]
+    return compare_walk_forward_joint_shrinkage(
+        store, _joint_pairs(*range(2, 11)), windows=windows, first_line=20, second_line=20,
+        min_validation=2, lookback=2, min_samples=2, include_fixtures=True,
+    )
+
+
+def test_joint_shrinkage_bootstrap_resamples_windows_with_game_weighting(joint_walk_forward):
+    report = joint_walk_forward
+    gaps = bootstrap_joint_shrinkage_differences(report, seed=17)
+    assert gaps == bootstrap_joint_shrinkage_differences(report, seed=17)
+    # Only game 6 changes. Its forecast for the realized over/over moves from 0 to 5/28.
+    p = 5 / 28
+    for estimate, metric, change in (
+        (gaps.brier, "joint_brier", 4 * p * (p - 1)),
+        (gaps.log_loss, "joint_log_loss", log(1e-15) - log(p)),
+    ):
+        assert (estimate.metric, estimate.resamples, estimate.seed) == (metric, 2000, 17)
+        assert (estimate.window_count, estimate.scored_windows, estimate.scored_decisions) == (6, 5, 6)
+        assert estimate.difference == pytest.approx(change / 6)
+        # The lower tail draws the two-game window three times and two singles.
+        assert estimate.lower == pytest.approx(3 * change / 8)
+        assert estimate.upper == 0
+
+
+def test_joint_shrinkage_bootstrap_rejects_unmatched_reports(joint_walk_forward):
+    report = joint_walk_forward
+    fold, *rest = report.folds
+    comparison = fold.comparison
+    selected = comparison.selected
+    (row,) = selected.scores
+    for invalid, message in (
+        (replace(selected, labels_as_of=day(6)), "cutoffs"),
+        (replace(selected, first_line=21), "fixed lines"),
+        (replace(selected, scores=(replace(row, actual=("equal", "equal")),)), "matched"),
+        (replace(selected, scores=(replace(row, paired_brier=float("nan")),)), "Brier"),
+        (replace(selected, scores=(replace(row, probabilities=()),)), "probabilities"),
+    ):
+        changed = replace(fold, comparison=replace(comparison, selected=invalid))
+        with pytest.raises(ValueError, match=message):
+            bootstrap_joint_shrinkage_differences(replace(report, folds=(changed, *rest)))
+    with pytest.raises(ValueError, match="five scored"):
+        bootstrap_joint_shrinkage_differences(replace(report, folds=tuple(rest)))
+    with pytest.raises(ValueError, match="disjoint"):
+        bootstrap_joint_shrinkage_differences(replace(report, folds=(fold, *report.folds)))
+    # Move the test cutoff past the decision but keep the label date unchanged.
+    later = day(4.1)
+    shifted = replace(fold, window=replace(fold.window, train_cutoff=later),
+                      comparison=replace(comparison, test_cutoff=later))
+    with pytest.raises(ValueError, match="outside"):
+        bootstrap_joint_shrinkage_differences(replace(report, folds=(shifted, *rest)))
 
 
 def test_joint_brier_bootstrap_weights_games_and_skips_empty_windows(joint_backtest):
