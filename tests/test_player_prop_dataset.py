@@ -17,7 +17,8 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_joint import (
-    JointLabelCount, compare_joint_shrinkage, compare_walk_forward_joint_shrinkage,
+    JointLabelCount, compare_decisive_joint_outcomes, compare_joint_shrinkage,
+    compare_walk_forward_joint_shrinkage,
     compare_walk_forward_joint_shrinkage_by_market, evaluate_joint_thresholds,
     shrink_joint_thresholds, simulate_joint_thresholds,
 )
@@ -520,6 +521,8 @@ def test_joint_walk_forward_reliability_pools_frozen_games_across_unequal_window
             assert sum(b.count for b in bins) == 3
 
     # Only game 6 tied both lines. Averaging window rates would give 1/4.
+    decisive = compare_decisive_joint_outcomes(report)
+    assert (decisive.scored_games, decisive.equal_games) == (2, 1)
     for equality in (report.empirical_equality, report.selected_equality):
         assert (equality.scored_games, equality.both) == (3, 1)
         assert equality.observed_rate == equality.paired_brier == 1 / 3
@@ -554,6 +557,28 @@ def test_joint_walk_forward_equality_uses_selected_probabilities(store):
     assert raw.independent_probability == selected.independent_probability == 0.625
 
 
+def test_joint_decisive_conditions_each_model_on_common_games(store):
+    values = [(10, 10), (30, 30), (10, 30), (20, 10), (10, 10), (30, 20), (20, 30), (10, 10)]
+    for i, (points, minutes) in enumerate(values):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    report = compare_walk_forward_joint_shrinkage(
+        store, _joint_pairs(*range(2, 9)), first_line=20, second_line=20,
+        windows=[PlayerIntervalWindow(day(4), day(9), day(9))],
+        lookback=2, min_samples=2, min_validation=2, include_fixtures=True,
+    )
+    # Games 5 and 6 tie opposite lines. Their paired history gives game 7
+    # no decisive mass, even though independence supports under/under.
+    # Game 8 lacks labels and never enters the original scores.
+    assert report.folds[0].comparison.selected.independence_weight == 20
+    result = compare_decisive_joint_outcomes(report)
+    assert (result.scored_games, result.equal_games, result.no_decisive_probability) == (1, 2, 1)
+    # Game 4 realized under/under. Conditioning on neither tie gives it
+    # probability 0, 5/11 and 1/2 respectively. The rest is under/over.
+    assert result.empirical_brier == 2
+    assert result.selected_brier == pytest.approx(2 * (6 / 11) ** 2)
+    assert result.independent_brier == 0.5
+
+
 def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
     for i in range(5):
         append_nba(store, i, day(i), 30, version=i + 1, available=day(i + 0.2))
@@ -567,6 +592,9 @@ def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
     assert empty.selected.paired_brier is empty.selected.paired_log_loss is None
     assert empty.empirical_reliability is empty.selected_reliability is None
     assert empty.empirical_equality is empty.selected_equality is None
+    decisive = compare_decisive_joint_outcomes(empty)
+    assert (decisive.scored_games, decisive.equal_games, decisive.no_decisive_probability) == (0, 0, 0)
+    assert decisive.empirical_brier is decisive.selected_brier is decisive.independent_brier is None
     mixed = compare_walk_forward_joint_shrinkage(store, pairs, windows=[early, late], **options)
     assert (mixed.selected.decisions, mixed.selected.forecasted, mixed.selected.labeled) == (2, 2, 1)
     assert mixed.selected.label_coverage == mixed.empirical.label_coverage == (
@@ -675,6 +703,25 @@ def joint_walk_forward(store):
     )
 
 
+def test_joint_decisive_matches_original_scores_without_ties(joint_walk_forward):
+    report = joint_walk_forward
+    result = compare_decisive_joint_outcomes(report)
+    assert (result.scored_games, result.equal_games, result.no_decisive_probability) == (6, 0, 0)
+    assert result.empirical_brier == pytest.approx(report.empirical.paired_brier)
+    assert result.selected_brier == pytest.approx(report.selected.paired_brier)
+
+
+def test_joint_decisive_requires_same_independent_baseline(joint_walk_forward):
+    fold, *rest = joint_walk_forward.folds
+    selected = fold.comparison.selected
+    row, = selected.scores
+    cells = tuple(replace(c, independent=c.paired) for c in row.probabilities)
+    changed = replace(selected, scores=(replace(row, probabilities=cells),))
+    bad_fold = replace(fold, comparison=replace(fold.comparison, selected=changed))
+    with pytest.raises(ValueError, match="shared independent baseline"):
+        compare_decisive_joint_outcomes(replace(joint_walk_forward, folds=(bad_fold, *rest)))
+
+
 def test_joint_shrinkage_bootstrap_resamples_windows_with_game_weighting(joint_walk_forward):
     report = joint_walk_forward
     gaps = bootstrap_joint_shrinkage_differences(report, seed=17)
@@ -709,6 +756,8 @@ def test_joint_shrinkage_bootstrap_rejects_unmatched_reports(joint_walk_forward)
         changed = replace(fold, comparison=replace(comparison, selected=invalid))
         with pytest.raises(ValueError, match=message):
             bootstrap_joint_shrinkage_differences(replace(report, folds=(changed, *rest)))
+        with pytest.raises(ValueError, match=message):
+            compare_decisive_joint_outcomes(replace(report, folds=(changed, *rest)))
     with pytest.raises(ValueError, match="five scored"):
         bootstrap_joint_shrinkage_differences(replace(report, folds=tuple(rest)))
     with pytest.raises(ValueError, match="disjoint"):

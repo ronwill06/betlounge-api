@@ -12,7 +12,9 @@ from .player_prop_intervals import (
     PlayerInterval, PlayerIntervalWindow, _validate_coverage, mean_interval_score,
     validated_interval_windows,
 )
-from .player_prop_joint import JointThresholdEvaluation, JointThresholdScore, WalkForwardJointShrinkage
+from .player_prop_joint import (
+    JointThresholdEvaluation, WalkForwardJointShrinkage, _validate_joint_games, _validate_joint_holdouts,
+)
 from .player_prop_threshold_walk_forward import validated_calibration_windows
 from .player_prop_xgboost import WalkForwardBoostedIntervals, WalkForwardBoostedOutcomes, _center_mae
 from .probability_metrics import percentile_95
@@ -32,27 +34,6 @@ class IntervalScoreUncertainty:
     lower: float
     upper: float
     metric: Metric = "interval_score"
-
-
-def _validate_joint_games(scores: Iterable[JointThresholdScore]) -> None:
-    seen = set()
-    streams = None
-    for row in scores:
-        first, second = row.first, row.second
-        if (first.stream[:3] != second.stream[:3] or first.is_fixture != second.is_fixture
-                or (first.player_id, first.market) == (second.player_id, second.market)
-                or (streams is not None and streams != (first.stream, second.stream))):
-            raise ValueError("consistent streams and distinct player markets required")
-        streams = first.stream, second.stream
-        instant = _utc(first.as_of)
-        if (first.game_id != second.game_id or instant != _utc(second.as_of)
-                or _utc(first.target_start) != _utc(second.target_start)
-                or first.game_id in seen):
-            raise ValueError("one aligned pair per scored game required")
-        seen.add(first.game_id)
-        if any(type(score) not in (int, float) or not 0 <= score <= 2
-               for score in (row.paired_brier, row.independent_brier)):
-            raise ValueError("joint Brier scores must be in [0, 2]")
 
 
 def bootstrap_joint_brier_difference(
@@ -90,29 +71,10 @@ def bootstrap_joint_shrinkage_differences(
 ) -> JointShrinkageDifferences:
     """Resample frozen test windows for selected-minus-empirical joint score gaps."""
     folds = report.folds
-    validated_interval_windows(fold.window for fold in folds)
-    _validate_joint_games(row for fold in folds for row in fold.comparison.empirical.scores)
-    _validate_joint_games(row for fold in folds for row in fold.comparison.selected.scores)
-    reference = folds[0].comparison.empirical
-    lines = reference.first_line, reference.second_line
+    _validate_joint_holdouts(folds)
     brier, losses = [], []
     for fold in folds:
-        window, comparison = fold.window, fold.comparison
-        raw, selected = comparison.empirical, comparison.selected
-        start, end = _utc(window.train_cutoff), _utc(window.test_end)
-        if _utc(comparison.test_cutoff) != start or any(
-            _utc(model.labels_as_of) != _utc(window.labels_as_of) for model in (raw, selected)
-        ):
-            raise ValueError("selection and label cutoffs must match the test window")
-        if raw.independence_weight != 0 or any(
-            (model.first_line, model.second_line) != lines for model in (raw, selected)
-        ):
-            raise ValueError("fixed lines and an unmodified empirical baseline required")
-        for a, b in zip(raw.scores, selected.scores, strict=True):
-            if (a.first, a.second, a.actual, a.sample_size) != (b.first, b.second, b.actual, b.sample_size):
-                raise ValueError("matched decisions, outcomes and history sizes required")
-            if not start <= _utc(a.first.as_of) < end:
-                raise ValueError("scored game outside its test window")
+        raw, selected = fold.comparison.empirical, fold.comparison.selected
         count = len(raw.scores)
         if count:
             brier.append((count, selected.paired_brier - raw.paired_brier))

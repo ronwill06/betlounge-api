@@ -198,6 +198,25 @@ unscored games contribute nothing. Both properties return `None` if no
 games were scored. Check `folds[i].comparison.selected.reliability` as well,
 since a pooled rate can hide changes in calibration over time.
 
+### Comparing games where neither line tied
+
+Pass a walk-forward report to
+`app.player_prop_joint.compare_decisive_joint_outcomes(report)`. For each
+model, divide the four over/under cell probabilities by their sum before
+computing the four-outcome Brier score (range 0 to 2). This uses the frozen
+forecast from each window, including its previously selected weight.
+
+Of the original scored holdout games, `equal_games` counts games with one
+or two ties once. Among the rest, `no_decisive_probability` counts games
+where any model assigned zero total probability to the four cells. All
+three means use the same remaining `scored_games`, weighted equally per
+game. The means are `None` when that count is zero.
+
+Read these counts alongside the original nine-outcome scores and equality
+report. The conditional scores exclude errors in predicting ties and can
+omit difficult games with sparse histories. They cannot determine whether
+a contract pays, pushes or voids.
+
 ### Comparing several market pairs
 
 Use `app.player_prop_joint.compare_walk_forward_joint_shrinkage_by_market`
