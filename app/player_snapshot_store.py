@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator
 
 from .historical_ingestion import (
     AvailabilityBasis, IngestedSnapshot, NormalizedObservation, SnapshotLedger,
-    SourceSnapshot, sha256_rows,
+    NflversePlayerSnapshot, SourceSnapshot, sha256_rows,
 )
 
 if TYPE_CHECKING:
@@ -63,7 +63,14 @@ def _encode(entry: IngestedSnapshot) -> str:
 
 def _decode(payload: str) -> IngestedSnapshot:
     data = json.loads(payload)
-    return IngestedSnapshot(_restore(data["manifest"], SourceSnapshot),
+    manifest = data["manifest"]
+    cls = SourceSnapshot
+    if "inactive_record_ids" in manifest:
+        cls = NflversePlayerSnapshot
+        if not isinstance(manifest["inactive_record_ids"], list):
+            raise ValueError("archived inactive record IDs must be an array")
+        manifest["inactive_record_ids"] = tuple(manifest["inactive_record_ids"])
+    return IngestedSnapshot(_restore(manifest, cls),
                             tuple(_restore(row, NormalizedObservation)
                                   for row in data["observations"]))
 
