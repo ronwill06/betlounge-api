@@ -436,6 +436,39 @@ def test_joint_walk_forward_refreezes_labels_and_pools_by_scored_game(store):
     assert revised.folds[1].comparison == second
 
 
+def test_joint_walk_forward_reliability_pools_frozen_games_across_unequal_windows(store):
+    values = [(10, 10), (30, 30), (10, 10), (30, 30), (10, 30), (30, 10), (20, 20)]
+    for i, (points, minutes) in enumerate(values):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    # The later scoring date can see this revision, but game 4 was scored at day 5.
+    append_nba(store, 4, day(4), 20, minutes=20, version=8, available=day(7))
+    report = compare_walk_forward_joint_shrinkage(
+        store, _joint_pairs(2, 3, 4, 5, 6), first_line=20, second_line=20,
+        windows=[PlayerIntervalWindow(day(4), day(5), day(5)),
+                 PlayerIntervalWindow(day(5), day(7), day(8))],
+        lookback=2, min_samples=2, min_validation=2, include_fixtures=True,
+    )
+    raw = {c.outcome: c for c in report.empirical_reliability}
+    selected = {c.outcome: c for c in report.selected_reliability}
+    assert len(raw) == len(selected) == 9
+    for outcome in raw:
+        assert raw[outcome].independent == selected[outcome].independent
+        for bins in (raw[outcome].paired, selected[outcome].paired, raw[outcome].independent):
+            assert sum(b.count for b in bins) == 3
+
+    # Only game 6 tied both lines. Averaging window rates would give 1/4.
+    for curves in (raw, selected):
+        ties = curves["equal", "equal"].paired[0]
+        assert (ties.count, ties.mean_probability, ties.observed_win_rate) == (3, 0, 1 / 3)
+
+    # Game 4 kept weight zero. Game 6 blended 1/2 and 1/4 with weights 2 and 5.
+    mixed = selected["under", "over"].paired
+    assert mixed[0].observed_win_rate == 1
+    assert raw["under", "over"].paired[5].count == 2
+    assert mixed[5].count == mixed[3].count == 1
+    assert mixed[3].mean_probability == pytest.approx((2 * 0.5 + 5 * 0.25) / 7)
+
+
 def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
     for i in range(5):
         append_nba(store, i, day(i), 30, version=i + 1, available=day(i + 0.2))
@@ -447,10 +480,13 @@ def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
     empty = compare_walk_forward_joint_shrinkage(store, pairs, windows=[late], **options)
     assert empty.selected.scored_games == 0
     assert empty.selected.paired_brier is empty.selected.paired_log_loss is None
+    assert empty.empirical_reliability is empty.selected_reliability is None
     mixed = compare_walk_forward_joint_shrinkage(store, pairs, windows=[early, late], **options)
     assert (mixed.selected.decisions, mixed.selected.forecasted, mixed.selected.labeled) == (2, 2, 1)
     assert mixed.selected.scored_games == 1
     assert mixed.selected.paired_brier == mixed.selected.paired_log_loss == 0
+    assert mixed.empirical_reliability == mixed.folds[0].comparison.empirical.reliability
+    assert mixed.selected_reliability == mixed.folds[0].comparison.selected.reliability
 
 
 def test_joint_walk_forward_rejects_overlap_split_games_and_insufficient_history(store):

@@ -199,23 +199,30 @@ class JointThresholdEvaluation:
     @property
     def reliability(self) -> tuple[JointCellReliability, ...] | None:
         """Compare each ordered pair against all other outcomes on scored games."""
-        if not self.scores:
-            return None
-        for row in self.scores:
-            row._validate_probabilities()
+        return _joint_reliability(self.scores)
 
-        curves = []
-        for index, outcome in enumerate(_PAIRS):
-            paired, independent = [], []
-            for row in self.scores:
-                cell = row.probabilities[index]
-                observed = int(row.actual == outcome)
-                paired.append((cell.paired, observed))
-                independent.append((cell.independent, observed))
-            curves.append(JointCellReliability(
-                outcome, calibration_bins(paired), calibration_bins(independent),
-            ))
-        return tuple(curves)
+
+def _joint_reliability(
+    scores: Iterable[JointThresholdScore],
+) -> tuple[JointCellReliability, ...] | None:
+    rows = tuple(scores)
+    if not rows:
+        return None
+    for row in rows:
+        row._validate_probabilities()
+
+    curves = []
+    for index, outcome in enumerate(_PAIRS):
+        paired, independent = [], []
+        for row in rows:
+            cell = row.probabilities[index]
+            observed = int(row.actual == outcome)
+            paired.append((cell.paired, observed))
+            independent.append((cell.independent, observed))
+        curves.append(JointCellReliability(
+            outcome, calibration_bins(paired), calibration_bins(independent),
+        ))
+    return tuple(curves)
 
 
 def _score_probabilities(first, second, n, actual, probabilities):
@@ -391,6 +398,20 @@ class WalkForwardJointShrinkage:
     folds: tuple[JointShrinkageFold, ...]
     empirical: JointHoldoutMetrics
     selected: JointHoldoutMetrics
+
+    @property
+    def empirical_reliability(self) -> tuple[JointCellReliability, ...] | None:
+        """Pool raw holdout forecasts, giving every scored game equal weight."""
+        return _joint_reliability(
+            row for fold in self.folds for row in fold.comparison.empirical.scores
+        )
+
+    @property
+    def selected_reliability(self) -> tuple[JointCellReliability, ...] | None:
+        """Pool holdout forecasts with the weight chosen before each test window."""
+        return _joint_reliability(
+            row for fold in self.folds for row in fold.comparison.selected.scores
+        )
 
 
 def _pool_holdouts(reports: Iterable[JointThresholdEvaluation]) -> JointHoldoutMetrics:
