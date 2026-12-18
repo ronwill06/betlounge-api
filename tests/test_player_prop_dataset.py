@@ -187,6 +187,7 @@ def test_joint_threshold_backtest_freezes_predictions_and_scores_later_revisions
         JointLabelCount("matched", "matched", 3, 2),
         JointLabelCount("missing", "missing", 1, 1),
     )
+    assert report.opportunity_coverage == (JointLabelCount("positive", "not_required", 3, 2),)
     two, three = report.scores
     assert (two.first, three.first) == (points[2], points[0])
     assert two.sample_size == three.sample_size == 2
@@ -267,6 +268,7 @@ def test_joint_label_coverage_preserves_side_and_freezes_at_label_cutoff(store):
         JointLabelCount("missing", "matched", 1, 1),
     )
     assert frozen.scores == ()
+    assert frozen.opportunity_coverage == ()
     reverse = evaluate_joint_thresholds(
         store, [(b, a) for a, b in pairs], labels_as_of=day(3), **options,
     )
@@ -282,6 +284,48 @@ def test_joint_label_coverage_preserves_side_and_freezes_at_label_cutoff(store):
     assert shrink_joint_thresholds(revised).label_coverage == revised.label_coverage
     assert revised.scores[0].actual == ("over", "over")
     assert frozen.forecasted == revised.forecasted == 2
+
+
+def test_joint_opportunity_coverage_freezes_each_holdout_and_preserves_scores(store):
+    def append(game, version, available, targets, carries):
+        rows = [dict(game_id=str(game), player_id="p", game_start=day(game).isoformat(),
+                     played=True, receiving_yards=0, rushing_yards=0, targets=targets, carries=carries)]
+        source = SourceSnapshot(
+            "nflverse", "player_stats", version, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+
+    pairs = []
+    for i in range(6):
+        receiving = PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        )
+        pairs.append((receiving, replace(receiving, market="rushing_yards")))
+    for i in range(4):
+        append(i, i + 1, day(i + 0.2), 2, 1)
+    append(4, 5, day(4.2), None, 0)
+    append(4, 6, day(5), 1, 0)  # At the first label cutoff, excluded from that fold.
+    append(5, 7, day(5.2), 0, 2)
+    options = dict(first_line=10, second_line=10, min_samples=2, include_fixtures=True)
+    report = compare_walk_forward_joint_shrinkage(
+        store, pairs, windows=[PlayerIntervalWindow(day(4), day(5), day(5)),
+                               PlayerIntervalWindow(day(5), day(6), day(6))],
+        min_validation=2, **options,
+    )
+    assert report.empirical.opportunity_coverage == report.selected.opportunity_coverage == (
+        JointLabelCount("missing", "zero", 1, 1),
+        JointLabelCount("zero", "positive", 1, 1),
+    )
+    assert report.selected.scored_games == 2
+    frozen = report.folds[0].comparison.empirical
+    revised = evaluate_joint_thresholds(store, [pairs[4]], labels_as_of=day(6), **options)
+    assert revised.opportunity_coverage == (JointLabelCount("positive", "zero", 1, 1),)
+    assert frozen.scores == revised.scores
+    reverse = evaluate_joint_thresholds(store, [pairs[4][::-1]], labels_as_of=day(5), **options)
+    assert reverse.opportunity_coverage == (JointLabelCount("zero", "missing", 1, 1),)
 
 
 def test_joint_equality_scores_either_line_once_per_game(store):
@@ -2215,6 +2259,10 @@ def test_joint_by_market_keeps_mlb_providers_separate(store):
     assert [(r.provider, r.report.folds[0].comparison.selected.scores[0].actual) for r in reports] == [
         ("fixture_a", ("under", "equal")), ("fixture_b", ("over", "equal")),
     ]
+    for result in reports:
+        assert result.report.selected.opportunity_coverage == (
+            JointLabelCount("positive", "not_required", 4, 4),
+        )
 
 
 def test_intervals_by_market_keep_mlb_providers_separate(store):
