@@ -166,6 +166,27 @@ unscored games contribute nothing. Both properties return `None` if no
 games were scored. Check `folds[i].comparison.selected.reliability` as well,
 since a pooled rate can hide changes in calibration over time.
 
+### Uncertainty in walk-forward shrinkage comparisons
+
+Pass the walk-forward report to
+`app.player_prop_interval_uncertainty.bootstrap_joint_shrinkage_differences(report)`.
+Read `brier` and `log_loss` separately. Each `difference` is the selected
+model's mean held-out score minus the raw empirical model's mean on the
+same games. Negative values favor the selected model. Log loss uses the
+existing probability floor, so inspect zero-probability misses by window.
+
+Both metrics use the same draws of whole scored windows with replacement.
+Each sampled game gets equal weight. Empty windows count only toward
+`window_count`. Supply at least five scored windows and 200 resamples
+(defaults are 2,000 resamples and seed 0). Report `scored_windows` and
+`scored_decisions` alongside the 2.5th and 97.5th percentiles (`lower`,
+`upper`).
+
+The ranges describe variation across the observed windows with forecasts,
+selected weights and outcomes held fixed. They exclude uncertainty from
+refitting. Shared histories and repeated players can make windows dependent
+and the ranges too narrow. Validate on later games before changing defaults.
+
 ### Reliability by ordered outcome
 
 Read `report.reliability` on the result of `evaluate_joint_thresholds`.
