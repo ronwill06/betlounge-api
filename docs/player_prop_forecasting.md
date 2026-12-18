@@ -84,6 +84,24 @@ count in the two-matched row equals the number of scored games, or zero if
 that row is absent. Walk-forward totals count only held-out games using
 each window's frozen labels. Validation games never add to those totals.
 
+### Opportunity coverage for matched outcomes
+
+Inspect `opportunity_coverage` to see whether both matched outcomes have
+the data needed to compute per-opportunity rates. Each side reports
+`positive`, `zero` or `missing` for its denominator at the label cutoff.
+Markets such as minutes and targets are themselves opportunities and
+report `not_required` because they need no separate denominator.
+
+Only games with two matched outcomes enter this table. Across rows,
+`games` sums to `labeled` and `forecasted` sums to the scored game count.
+Walk-forward reports pool the frozen test windows in the same way as
+`label_coverage`.
+
+A receiver can finish with zero yards on positive targets, zero targets
+or an unknown target count. Only the first case supports a yards-per-target
+calculation. The audit preserves all three for yardage scoring. It does
+not infer participation, assign voids or feed postgame data into forecasts.
+
 ### Equality on either line
 
 Read `report.equality` to evaluate the probability that at least one statistic
