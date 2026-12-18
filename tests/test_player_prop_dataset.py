@@ -245,6 +245,7 @@ def test_joint_threshold_backtest_requires_both_labels(store):
     )
     assert (report.forecasted, report.labeled, report.scores) == (1, 0, ())
     assert report.label_coverage == (JointLabelCount("matched", "missing", 1, 1),)
+    assert report.equality is None
     assert report.paired_brier is report.independent_brier is None
     assert report.reliability is None
     assert report.log_loss is None
@@ -280,6 +281,30 @@ def test_joint_label_coverage_preserves_side_and_freezes_at_label_cutoff(store):
     assert shrink_joint_thresholds(revised).label_coverage == revised.label_coverage
     assert revised.scores[0].actual == ("over", "over")
     assert frozen.forecasted == revised.forecasted == 2
+
+
+def test_joint_equality_scores_either_line_once_per_game(store):
+    values = [(20, 20), (10, 10), (20, 30), (30, 20), (20, 20), (30, 30)]
+    for i, (points, minutes) in enumerate(values):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    report = evaluate_joint_thresholds(
+        store, _joint_pairs(1, 2, 3, 4, 5, 6), first_line=20, second_line=20,
+        labels_as_of=day(7), lookback=2, min_samples=2, include_fixtures=True,
+    )
+    # Game 1 lacks history and game 6 lacks labels. The other four cover
+    # first only, second only, both and neither, in that order.
+    raw = report.equality
+    assert (raw.scored_games, raw.first_only, raw.second_only, raw.both) == (4, 1, 1, 1)
+    assert raw.observed_rate == 0.75
+    # Before game 2 both ties occur in the same historical game. Before
+    # game 4 they occur separately, with identical marginal probabilities.
+    assert raw.paired_probability == (0.5 + 0.5 + 1 + 1) / 4
+    assert raw.independent_probability == (0.75 + 0.5 + 0.75 + 1) / 4
+    assert raw.paired_brier == (0.25 + 0.25 + 0 + 1) / 4
+    assert raw.independent_brier == (0.0625 + 0.25 + 0.0625 + 1) / 4
+    blended = shrink_joint_thresholds(report, independence_weight=2).equality
+    assert blended.paired_brier == (0.375**2 + 0.25 + 0.125**2 + 1) / 4
+    assert blended.independent_brier == raw.independent_brier
 
 
 def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(store):
@@ -495,6 +520,9 @@ def test_joint_walk_forward_reliability_pools_frozen_games_across_unequal_window
             assert sum(b.count for b in bins) == 3
 
     # Only game 6 tied both lines. Averaging window rates would give 1/4.
+    for equality in (report.empirical_equality, report.selected_equality):
+        assert (equality.scored_games, equality.both) == (3, 1)
+        assert equality.observed_rate == equality.paired_brier == 1 / 3
     for curves in (raw, selected):
         ties = curves["equal", "equal"].paired[0]
         assert (ties.count, ties.mean_probability, ties.observed_win_rate) == (3, 0, 1 / 3)
@@ -505,6 +533,25 @@ def test_joint_walk_forward_reliability_pools_frozen_games_across_unequal_window
     assert raw["under", "over"].paired[5].count == 2
     assert mixed[5].count == mixed[3].count == 1
     assert mixed[3].mean_probability == pytest.approx((2 * 0.5 + 5 * 0.25) / 7)
+
+
+def test_joint_walk_forward_equality_uses_selected_probabilities(store):
+    values = [(10, 10), (20, 20), (10, 20), (10, 10), (20, 20), (20, 10)]
+    for i, (points, minutes) in enumerate(values):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    report = compare_walk_forward_joint_shrinkage(
+        store, _joint_pairs(2, 3, 4, 5), first_line=20, second_line=20,
+        windows=[PlayerIntervalWindow(day(4), day(6), day(6))],
+        lookback=2, min_samples=2, min_validation=2, include_fixtures=True,
+    )
+    # Game 2 favors independence. Only game 5's equality probability changes
+    # in the holdout, from 1/2 toward 3/4 with a validation weight of 20.
+    assert report.folds[0].comparison.selected.independence_weight == 20
+    raw, selected = report.empirical_equality, report.selected_equality
+    assert (selected.first_only, selected.second_only, selected.both) == (1, 0, 1)
+    assert raw.paired_probability == 0.5
+    assert selected.paired_probability == pytest.approx((0.5 + 16 / 22) / 2)
+    assert raw.independent_probability == selected.independent_probability == 0.625
 
 
 def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
@@ -519,6 +566,7 @@ def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
     assert empty.selected.scored_games == 0
     assert empty.selected.paired_brier is empty.selected.paired_log_loss is None
     assert empty.empirical_reliability is empty.selected_reliability is None
+    assert empty.empirical_equality is empty.selected_equality is None
     mixed = compare_walk_forward_joint_shrinkage(store, pairs, windows=[early, late], **options)
     assert (mixed.selected.decisions, mixed.selected.forecasted, mixed.selected.labeled) == (2, 2, 1)
     assert mixed.selected.label_coverage == mixed.empirical.label_coverage == (
@@ -593,7 +641,7 @@ def test_joint_log_loss_distinguishes_tiny_probabilities_from_zeros(joint_backte
     assert result.independent == pytest.approx(log(4))
 
 
-def test_joint_reliability_and_log_loss_reject_incomplete_or_invalid_cells(joint_backtest):
+def test_joint_metrics_reject_incomplete_or_invalid_cells(joint_backtest):
     report, _ = joint_backtest
     row = report.scores[0]
     a, b, *rest = row.probabilities
@@ -609,6 +657,8 @@ def test_joint_reliability_and_log_loss_reject_incomplete_or_invalid_cells(joint
             _ = replace(report, scores=(invalid,)).reliability
         with pytest.raises(ValueError):
             _ = replace(report, scores=(invalid,)).log_loss
+        with pytest.raises(ValueError):
+            _ = replace(report, scores=(invalid,)).equality
 
 
 @pytest.fixture

@@ -84,6 +84,25 @@ count in the two-matched row equals the number of scored games, or zero if
 that row is absent. Walk-forward totals count only held-out games using
 each window's frozen labels. Validation games never add to those totals.
 
+### Equality on either line
+
+Read `report.equality` to evaluate the probability that at least one statistic
+lands exactly on its line. For each scored game, sum the five joint outcomes
+containing equality, counting a double match once. The `first_only`,
+`second_only` and `both` counts sum to the number of such games. Divide by
+`scored_games` for `observed_rate`.
+
+`paired_probability` and `independent_probability` average each model's
+pregame probability across those same scored games, including games with
+neither match. Within this summary, `paired_brier` and `independent_brier`
+average the squared error against the binary event (range 0 to 1). The
+original nine-outcome scores are unchanged.
+
+On walk-forward reports use `empirical_equality` and `selected_equality`.
+Each scored holdout game has equal weight and retains its window's frozen
+outcomes and forecasts. Empty samples return `None`. Check `label_coverage`
+for exclusions. Equality alone implies no particular settlement or payout.
+
 ### Joint log loss
 
 Read `report.log_loss` for mean `paired` and `independent` log losses on the
