@@ -416,6 +416,8 @@ class NflverseAdapter:
         _require_snapshot(snapshot, self.PROVIDER, self.PLAYER_STATS)
         output: list[NormalizedObservation] = []
         for row in _dedupe_rows(rows, ("game_id", "player_id")):
+            if "played" in row and type(row["played"]) is not bool:
+                raise ValueError("played must be a boolean when supplied")
             if row.get("played") is False:
                 continue
             game_id = row["game_id"]
