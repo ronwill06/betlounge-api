@@ -111,15 +111,11 @@ def compare_walk_forward_threshold_calibration(
     )
 
 
-def group_market_decisions(
-    decisions: Iterable[PlayerDecision], windows: tuple[ThresholdCalibrationWindow, ...], *,
-    include_fixtures: bool,
-) -> dict[tuple[str, str, str, str, bool], list[PlayerDecision]]:
-    """Keep games together across markets for a validated walk-forward schedule."""
-    boundaries = sorted({
-        _utc(t) for w in windows for t in (w.train_cutoff, w.test_cutoff, w.test_end)
-    })
-    groups = defaultdict(list)
+def validate_market_schedule(
+    decisions: Iterable[PlayerDecision], *, cutoffs: Iterable[datetime], include_fixtures: bool,
+) -> None:
+    """Require one schedule and one time partition per game across all markets."""
+    boundaries = sorted({_utc(t) for t in cutoffs})
     starts, partitions = {}, {}
     for decision in decisions:
         if decision.is_fixture is not include_fixtures:
@@ -132,9 +128,23 @@ def group_market_decisions(
         partition = bisect_right(boundaries, _utc(decision.as_of))
         if partitions.setdefault(game, partition) != partition:
             raise SplitDecisionWindowError("A cutoff splits decisions for the same game across markets.")
-        groups[decision.stream].append(decision)
-    if not groups:
+    if not starts:
         raise ValueError("at least one decision required")
+
+
+def group_market_decisions(
+    decisions: Iterable[PlayerDecision], windows: tuple[ThresholdCalibrationWindow, ...], *,
+    include_fixtures: bool,
+) -> dict[tuple[str, str, str, str, bool], list[PlayerDecision]]:
+    """Keep games together across markets for a validated walk-forward schedule."""
+    decisions = tuple(decisions)
+    validate_market_schedule(
+        decisions, cutoffs=(t for w in windows for t in (w.train_cutoff, w.test_cutoff, w.test_end)),
+        include_fixtures=include_fixtures,
+    )
+    groups = defaultdict(list)
+    for decision in decisions:
+        groups[decision.stream].append(decision)
     return groups
 
 

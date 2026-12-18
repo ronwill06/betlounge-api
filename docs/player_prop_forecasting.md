@@ -166,6 +166,26 @@ unscored games contribute nothing. Both properties return `None` if no
 games were scored. Check `folds[i].comparison.selected.reliability` as well,
 since a pooled rate can hide changes in calibration over time.
 
+### Comparing several market pairs
+
+Use `app.player_prop_joint.compare_walk_forward_joint_shrinkage_by_market`
+with ordered decision pairs and a shared schedule of `PlayerIntervalWindow`
+periods. Replace `first_line` and `second_line` with a `lines` mapping from
+`(sport, first_market, second_market)` to `(first_line, second_line)`.
+Prespecify exactly one finite line pair per requested key. Reversing the
+markets creates a different key. Providers use the same lines for a key.
+
+The result is a tuple of `JointMarketReport` entries sorted by sport,
+provider, dataset and ordered markets. Each `entry.report` is a full
+walk-forward comparison with independent weight selection and scoring
+for that group. All groups read one archive snapshot. A group with too
+little validation history fails the batch with group and window context.
+
+Supply at most one pair per game within a group. Across groups, decisions
+for the same sport and game ID must agree on the scheduled start and stay
+on the same side of every test boundary. A game can contribute to several
+reports, so adding their counts can double-count games.
+
 ### Uncertainty in walk-forward shrinkage comparisons
 
 Pass the walk-forward report to

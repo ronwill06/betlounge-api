@@ -1,16 +1,17 @@
 """Offline simulation and chronological evaluation of paired player thresholds."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import product
 from math import isclose, isfinite, log
 from random import Random
 from statistics import mean
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from .player_prop_dataset import PlayerDecision, _utc, audit_player_outcome_coverage
 from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
+from .player_prop_threshold_walk_forward import validate_market_schedule
 from .player_prop_thresholds import OUTCOMES, PRIOR_WEIGHT, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
 from .probability_metrics import CalibrationBin, calibration_bins
@@ -464,3 +465,57 @@ def compare_walk_forward_joint_shrinkage(
         _pool_holdouts(f.comparison.empirical for f in folds),
         _pool_holdouts(f.comparison.selected for f in folds),
     )
+
+
+@dataclass(frozen=True)
+class JointMarketReport:
+    sport: str
+    provider: str
+    dataset: str
+    first_market: str
+    second_market: str
+    is_fixture: bool
+    report: WalkForwardJointShrinkage
+
+
+def compare_walk_forward_joint_shrinkage_by_market(
+    store: PlayerSnapshotStore, decisions: Iterable[tuple[PlayerDecision, PlayerDecision]], *,
+    lines: Mapping[tuple[str, str, str], tuple[float, float]],
+    windows: Iterable[PlayerIntervalWindow], lookback: int = 30, min_samples: int = 10,
+    min_validation: int = 20, include_fixtures: bool = False,
+) -> tuple[JointMarketReport, ...]:
+    """Select weights separately per source and ordered pair on one test schedule."""
+    windows = validated_interval_windows(windows)
+    pairs = tuple(decisions)
+    validate_market_schedule(
+        (d for pair in pairs for d in pair),
+        cutoffs=(t for w in windows for t in (w.train_cutoff, w.test_end)),
+        include_fixtures=include_fixtures,
+    )
+    groups = defaultdict(list)
+    for a, b in pairs:
+        groups[a.sport, a.provider, a.dataset, a.market, b.market].append((a, b))
+    expected = {(sport, first, second) for sport, _, _, first, second in groups}
+    if not isinstance(lines, Mapping) or set(lines) != expected:
+        raise ValueError("provide exactly one line pair per sport and ordered market pair")
+    lines = dict(lines)
+    for key, pair in lines.items():
+        if (not isinstance(pair, tuple) or len(pair) != 2
+                or any(type(x) not in (float, int) or not isfinite(x) for x in pair)):
+            raise ValueError(f"two finite numeric lines required for {key}")
+
+    results = []
+    with store.read_snapshot() as reader:
+        for stream, group in sorted(groups.items()):
+            sport, _, _, first, second = stream
+            first_line, second_line = lines[sport, first, second]
+            try:
+                report = compare_walk_forward_joint_shrinkage(
+                    reader, group, first_line=first_line, second_line=second_line,
+                    windows=windows, lookback=lookback, min_samples=min_samples,
+                    min_validation=min_validation, include_fixtures=include_fixtures,
+                )
+            except ValueError as exc:
+                raise ValueError(f"{'/'.join(stream)}: {exc}") from exc
+            results.append(JointMarketReport(*stream, include_fixtures, report))
+    return tuple(results)

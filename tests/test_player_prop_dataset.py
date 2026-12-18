@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app import (
-    player_prop_dataset, player_prop_intervals, player_prop_threshold_walk_forward,
+    player_prop_dataset, player_prop_intervals, player_prop_joint, player_prop_threshold_walk_forward,
     player_prop_thresholds, player_prop_xgboost,
 )
 from app.historical_ingestion import (
@@ -17,7 +17,8 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_joint import (
-    compare_joint_shrinkage, compare_walk_forward_joint_shrinkage, evaluate_joint_thresholds,
+    compare_joint_shrinkage, compare_walk_forward_joint_shrinkage,
+    compare_walk_forward_joint_shrinkage_by_market, evaluate_joint_thresholds,
     shrink_joint_thresholds, simulate_joint_thresholds,
 )
 from app.player_prop_interval_uncertainty import (
@@ -1917,7 +1918,7 @@ def test_walk_forward_boosted_intervals_keep_unlabeled_window(store):
         assert pooled.observed_coverage is pooled.mean_width is pooled.mean_interval_score is None
 
 
-def test_intervals_by_market_match_independent_runs_during_correction(store, monkeypatch):
+def _nba_nfl_decisions(store):
     points, minutes, yards = [], [], []
     for i in range(9):
         available = day(i + 0.2)
@@ -1937,6 +1938,76 @@ def test_intervals_by_market_match_independent_runs_during_correction(store, mon
             day(i - 0.1), "fixture://schedule", True,
         ))
     yards.pop()  # One fewer NFL decision in the test period.
+    return points, minutes, yards
+
+
+def test_joint_by_market_matches_separate_runs_in_one_snapshot(store, monkeypatch):
+    points, minutes, yards = _nba_nfl_decisions(store)
+    nba = list(zip(points, minutes))
+    reverse = list(zip(minutes, points))
+    nfl = [(d, replace(d, market="targets")) for d in yards]
+    lines = {("NBA", "points", "minutes"): (18, 29), ("NBA", "minutes", "points"): (31, 16),
+             ("NFL", "receiving_yards", "targets"): (56, 7)}
+    windows = [PlayerIntervalWindow(day(4), day(7), day(7)), PlayerIntervalWindow(day(7), day(9), day(9))]
+    options = dict(include_fixtures=True, min_samples=2, min_validation=2)
+    expected = [
+        compare_walk_forward_joint_shrinkage(
+            store, pairs, windows=windows, first_line=a, second_line=b, **options,
+        )
+        for pairs, a, b in ((reverse, 31, 16), (nba, 18, 29), (nfl, 56, 7))
+    ]
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+
+    def correct_after_first_group(reader, group, **kwargs):
+        result = compare_walk_forward_joint_shrinkage(reader, group, **kwargs)
+        if group[0][0].market == "minutes":
+            append_nba(store, 8, day(8), 42, version=10, available=day(8.5))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(player_prop_joint, "compare_walk_forward_joint_shrinkage", correct_after_first_group)
+        results = compare_walk_forward_joint_shrinkage_by_market(
+            store, iter(nfl + nba + reverse), windows=iter(windows), lines=lines, **options,
+        )
+    assert [(r.sport, r.first_market, r.second_market) for r in results] == sorted(lines)
+    assert [r.report for r in results] == expected
+    assert [r.report.selected.scored_games for r in results] == [5, 5, 4]
+    assert results[1].report.folds[-1].comparison.selected.scores[-1].actual == ("equal", "over")
+    revised = compare_walk_forward_joint_shrinkage(
+        store, nba, windows=windows, first_line=18, second_line=29, **options,
+    )
+    assert revised.folds[-1].comparison.selected.scores[-1].actual == ("over", "over")
+
+
+def test_joint_by_market_rejects_invalid_lines_and_sparse_groups(store):
+    options = dict(windows=[PlayerIntervalWindow(day(4), day(6), day(6))], include_fixtures=True)
+    pairs = list(_joint_pairs(2, 3, 4))
+    key = ("NBA", "points", "minutes")
+    reverse = ("NBA", "minutes", "points")
+    for lines in ({}, {reverse: (30, 20)}, {key: (20, 30), reverse: (30, 20)},
+                  {key: (20,)}, {key: (True, 30)}, {key: (20, float("inf"))}):
+        with pytest.raises(ValueError, match="line"):
+            compare_walk_forward_joint_shrinkage_by_market(store, pairs, lines=lines, **options)
+    with pytest.raises(ValueError, match="NBA.*points/minutes.*window starting.*insufficient"):
+        compare_walk_forward_joint_shrinkage_by_market(store, pairs, lines={key: (20, 30)}, **options)
+
+
+@pytest.mark.parametrize("boundary", [4, 6])
+def test_joint_by_market_rejects_games_split_across_ordered_pairs(store, boundary):
+    early = decision(boundary, day(boundary), as_of=day(boundary - 0.1))
+    late = decision(boundary, day(boundary))
+    pairs = [(early, replace(early, market="minutes")), (late, replace(late, market="assists"))]
+    with pytest.raises(ValueError, match="splits decisions for the same game"):
+        compare_walk_forward_joint_shrinkage_by_market(
+            store, pairs, windows=[PlayerIntervalWindow(day(4), day(6), day(7))],
+            lines={("NBA", "points", "minutes"): (18, 30), ("NBA", "points", "assists"): (18, 5)},
+            include_fixtures=True,
+        )
+
+
+def test_intervals_by_market_match_independent_runs_during_correction(store, monkeypatch):
+    points, minutes, yards = _nba_nfl_decisions(store)
     windows = [ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))]
     options = dict(nominal_coverage=0.5, include_fixtures=True, min_train=3)
     expected = [
@@ -1969,7 +2040,7 @@ def test_intervals_by_market_match_independent_runs_during_correction(store, mon
     assert expected[1].folds[0].comparison.rolling.intervals[-1].actual == 18
 
 
-def test_intervals_by_market_keep_mlb_providers_separate(store):
+def _mlb_provider_decisions(store):
     decisions = []
     adapter = MlbGameTotalsAdapter()
     for provider, hits in (("fixture_b", 2), ("fixture_a", 1)):
@@ -1987,8 +2058,24 @@ def test_intervals_by_market_keep_mlb_providers_separate(store):
                 f"mlb:{provider}:game:{i}", "hits", day(i), day(i),
                 day(i - 0.1), "fixture://schedule", True,
             ))
+    return decisions
+
+
+def test_joint_by_market_keeps_mlb_providers_separate(store):
+    pairs = [(d, replace(d, market="plate_appearances")) for d in _mlb_provider_decisions(store)]
+    reports = compare_walk_forward_joint_shrinkage_by_market(
+        store, pairs, lines={("MLB", "hits", "plate_appearances"): (1.5, 4)},
+        windows=[PlayerIntervalWindow(day(4), day(8), day(8))],
+        include_fixtures=True, min_samples=2, min_validation=2,
+    )
+    assert [(r.provider, r.report.folds[0].comparison.selected.scores[0].actual) for r in reports] == [
+        ("fixture_a", ("under", "equal")), ("fixture_b", ("over", "equal")),
+    ]
+
+
+def test_intervals_by_market_keep_mlb_providers_separate(store):
     reports = compare_walk_forward_intervals_by_market(
-        store, decisions, include_fixtures=True, nominal_coverage=0.5, min_train=3,
+        store, _mlb_provider_decisions(store), include_fixtures=True, nominal_coverage=0.5, min_train=3,
         windows=[ThresholdCalibrationWindow(day(4), day(7), day(9), day(9))],
     )
     assert [(r.provider, r.report.folds[0].comparison.rolling.intervals[0].center)
