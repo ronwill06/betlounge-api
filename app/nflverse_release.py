@@ -20,6 +20,7 @@ from .historical_ingestion import (
 
 RELEASE_API = "https://api.github.com/repos/nflverse/nflverse-data/releases"
 TERMS = "https://github.com/nflverse/nflverse-data/blob/main/LICENSE.md"
+_PLAYED = {"true": True, "false": False, "1": True, "0": False}
 
 
 @dataclass(frozen=True)
@@ -90,14 +91,23 @@ def normalize_nflverse_weekly_release(
         if not player_id:
             missing_player_ids += 1
             continue
-        rows.append({
+        mapped: dict[str, Any] = {
             "game_id": game_id,
             "player_id": player_id,
             "game_start": game_starts[game_id].isoformat(),
             **{field: row[field] for field in stats.PLAYER_MARKETS if row.get(field)},
-        })
+        }
+        if "played" in row:
+            flag = row["played"].strip().lower()
+            if flag not in _PLAYED:
+                raise ValueError("weekly player CSV played must be true, false, 1 or 0")
+            # Preserve inactive records for the manifest digest and duplicate checks.
+            mapped["played"] = _PLAYED[flag]
+        rows.append(mapped)
     if game_starts.keys() - {row["game_id"] for row in rows}:
         raise ValueError("requested game is missing from the release or has no identifiable players")
+    if game_starts.keys() - {row["game_id"] for row in rows if row.get("played") is not False}:
+        raise ValueError("requested game has no eligible players after participation filtering")
 
     manifest = SourceSnapshot(
         provider=stats.PROVIDER,

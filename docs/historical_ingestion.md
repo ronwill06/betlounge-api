@@ -64,7 +64,8 @@ other field matches.
 - Exact repeated source records are idempotent. The same provider record key
   with different content is rejected rather than silently choosing one.
 - NBA rows with zero minutes and nflverse rows explicitly marked
-  `played=false` are excluded as nonparticipants.
+  `played=false` are excluded as nonparticipants. Mapped nflverse player
+  stats require a boolean when the optional `played` key is present.
 - nflverse play rows are deduplicated by `(game_id, play_id)` before game/player
   aggregation.
 - Statcast rows are deduplicated by
@@ -187,7 +188,21 @@ It uses the later of the public release time and the asset's update time
 for the exact version's earliest admissible availability. The original
 digest stays on the result and the existing snapshot manifest stores the
 digest of the mapped rows. Rows without a player ID are counted and
-excluded. Every requested game needs at least one identified player.
+excluded. Every requested game needs at least one identified player who
+is not explicitly inactive.
+
+If a weekly CSV includes a `played` column, the importer accepts `true`,
+`false`, `1` or `0` after trimming whitespace and ignoring case. Blank or
+unknown flags on identified players in requested games fail the import.
+The mapped digest and duplicate checks include the boolean flag even for
+inactive players. Only participants contribute observations when the flag
+is supplied. Without this column, the existing mapping is unchanged.
+Zero targets or yards alone cannot establish nonparticipation.
+
+Filtering applies to the incoming asset. It does not retract observations
+from earlier versions. If an asset corrects a previously recorded player
+to inactive, reconcile the history before using it for evaluation.
+
 Import the result with
 `store.append(batch.manifest, batch.observations)`. Attribute the data
 to nflverse under its published CC BY 4.0 license.

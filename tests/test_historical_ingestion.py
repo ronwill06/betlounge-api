@@ -151,6 +151,14 @@ def test_nflverse_player_stats_exclude_explicit_nonparticipants():
     assert all("fixture-inactive" not in row.player_id for row in rows)
 
 
+@pytest.mark.parametrize("played", [None, "false", "true", 0, 1])
+def test_nflverse_mapped_participation_requires_boolean_when_supplied(played):
+    snapshot, source_rows = load_fixture("nfl_player_stats.json")
+    rows = [dict(source_rows[0], played=played)]
+    with pytest.raises(ValueError, match="played"):
+        NflverseAdapter().normalize_player_stats(replace(snapshot, content_sha256=sha256_rows(rows)), rows)
+
+
 def test_nflverse_play_by_play_is_deduplicated_then_aggregated():
     snapshot, source_rows = load_fixture("nfl_play_by_play.json")
 
