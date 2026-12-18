@@ -169,6 +169,69 @@ def test_mlb_game_totals_cli_validates_and_appends_frozen_revisions(tmp_path, ca
     assert store.point_in_time(**stream, as_of=later) == []
 
 
+def test_mlb_inactivity_revision_preserves_other_game_and_prior_views(tmp_path, capsys):
+    archive = tmp_path / "private" / "players.sqlite3"
+    path = tmp_path / "capture.json"
+    args = ["--db", str(archive), "import-mlb-game-totals", "--file", str(path), "--fixtures"]
+    capture = mlb_capture()
+    batter = capture["rows"][0]
+    teammate = dict(batter, player_id="teammate")
+    first_game = dict(batter, game_id="doubleheader-1", hits=2,
+                      game_start=(START - timedelta(hours=4)).isoformat())
+    inactive = dict(batter, played=False)
+    tick = timedelta(microseconds=1)
+    restored = OBSERVED + timedelta(hours=1)
+    for version, timestamp, rows in (
+        (1, AVAILABLE, [first_game, batter, teammate]),
+        (2, OBSERVED, [inactive, inactive, teammate]),
+        (3, restored, [dict(batter, hits=1, plate_appearances=None)]),
+    ):
+        capture["manifest"].update(version=version, available_at=timestamp.isoformat(),
+                                   observed_at=timestamp.isoformat())
+        capture["rows"] = rows
+        write_game_totals_capture(path, capture)
+        for inserted in (True, False):
+            assert main(args) == 0
+            assert json.loads(capsys.readouterr().out)["inserted"] is inserted
+
+    store = PlayerSnapshotStore(archive, read_only=True)
+    views = store.point_in_time_many(
+        provider="fixture_box_scores", dataset=MlbGameTotalsAdapter.DATASET,
+        include_fixtures=True, cutoffs=[OBSERVED, OBSERVED + tick, restored, restored + tick],
+    )
+    totals = []
+    for rows in views:
+        assert {r.market: r.value for r in rows if r.game_id.endswith(":doubleheader-1")} == {
+            "hits": 2, "plate_appearances": 4,
+        }
+        assert {r.market: r.value for r in rows if r.player_id.endswith(":teammate")} == {
+            "hits": 0, "plate_appearances": 4,
+        }
+        totals.append({r.market: r.value for r in rows
+                       if r.game_id.endswith(":doubleheader-2") and r.player_id.endswith(":batter")})
+    assert totals == [{"hits": 0, "plate_appearances": 4}, {}, {}, {"hits": 1}]
+
+
+@pytest.mark.parametrize("start", [None, START + timedelta(minutes=1), AVAILABLE])
+def test_mlb_inactive_rows_require_consistent_past_game_start(tmp_path, capsys, start):
+    capture = mlb_capture()
+    bench = dict(capture["rows"][0], player_id="bench", played=False,
+                 game_start=start.isoformat() if start else None)
+    if start == AVAILABLE:
+        bench["game_id"] = "different-game"
+    capture["rows"].append(bench)
+    path = tmp_path / "capture.json"
+    write_game_totals_capture(path, capture)
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(archive), "import-mlb-game-totals", "--file", str(path), "--fixtures"]
+    for options in (["--validate-only"], []):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *options])
+        assert failure.value.code == 1
+        assert "Player-data import failed" in capsys.readouterr().err
+    assert not archive.parent.exists()
+
+
 @pytest.mark.parametrize("problem", ["digest", "availability", "nonfinal", "empty", "fixture_mode"])
 def test_invalid_mlb_game_totals_leave_no_archive(tmp_path, capsys, problem):
     capture = mlb_capture()

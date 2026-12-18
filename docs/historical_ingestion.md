@@ -146,6 +146,20 @@ Explicit zero fields remain zero, and nonparticipants are excluded. This
 allows the existing feature and label builders to pair opportunities and
 outcomes within one source stream.
 
+For versioned imports, the CLI uses `batch = MlbGameTotalsAdapter().ingest(manifest, rows)`
+and stores `batch.manifest` with `batch.observations`. The statistics-only
+`normalize` method omits correction evidence. All rows, including inactive
+players, require a consistent start per game strictly before availability.
+The CLI still requires at least one statistic in the import.
+
+An explicit `played=false` retracts prior batting and pitching totals for
+that provider, game and player at cutoffs strictly after the revision became
+available. Omitted players retain their history. A later active row restores
+only supplied totals. Use distinct game IDs for each half of a doubleheader.
+For older imports with missed corrections, rebuild a separate archive from
+verified source versions in order. Existing immutable versions cannot be
+overwritten with new evidence.
+
 Use a verified final box score for official attribution, especially when
 the batter or pitcher changes mid-appearance. The adapter makes no source
 requests and derives no denominators from Statcast pitch rows.
