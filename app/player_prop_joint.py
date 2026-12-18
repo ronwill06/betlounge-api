@@ -503,6 +503,112 @@ class WalkForwardJointShrinkage:
         )
 
 
+def _validate_joint_games(scores: Iterable[JointThresholdScore]) -> None:
+    seen = set()
+    streams = None
+    for row in scores:
+        first, second = row.first, row.second
+        if (first.stream[:3] != second.stream[:3] or first.is_fixture != second.is_fixture
+                or (first.player_id, first.market) == (second.player_id, second.market)
+                or (streams is not None and streams != (first.stream, second.stream))):
+            raise ValueError("consistent streams and distinct player markets required")
+        streams = first.stream, second.stream
+        instant = _utc(first.as_of)
+        if (first.game_id != second.game_id or instant != _utc(second.as_of)
+                or _utc(first.target_start) != _utc(second.target_start)
+                or first.game_id in seen):
+            raise ValueError("one aligned pair per scored game required")
+        seen.add(first.game_id)
+        if any(type(score) not in (int, float) or not 0 <= score <= 2
+               for score in (row.paired_brier, row.independent_brier)):
+            raise ValueError("joint Brier scores must be in [0, 2]")
+
+
+def _validate_joint_holdouts(folds: tuple[JointShrinkageFold, ...]) -> None:
+    validated_interval_windows(fold.window for fold in folds)
+    _validate_joint_games(row for fold in folds for row in fold.comparison.empirical.scores)
+    _validate_joint_games(row for fold in folds for row in fold.comparison.selected.scores)
+    reference = folds[0].comparison.empirical
+    lines = reference.first_line, reference.second_line
+    for fold in folds:
+        window, comparison = fold.window, fold.comparison
+        raw, selected = comparison.empirical, comparison.selected
+        start, end = _utc(window.train_cutoff), _utc(window.test_end)
+        if _utc(comparison.test_cutoff) != start or any(
+            _utc(model.labels_as_of) != _utc(window.labels_as_of) for model in (raw, selected)
+        ):
+            raise ValueError("selection and label cutoffs must match the test window")
+        if raw.independence_weight != 0 or any(
+            (model.first_line, model.second_line) != lines for model in (raw, selected)
+        ):
+            raise ValueError("fixed lines and an unmodified empirical baseline required")
+        for a, b in zip(raw.scores, selected.scores, strict=True):
+            if (a.first, a.second, a.actual, a.sample_size) != (b.first, b.second, b.actual, b.sample_size):
+                raise ValueError("matched decisions, outcomes and history sizes required")
+            if not start <= _utc(a.first.as_of) < end:
+                raise ValueError("scored game outside its test window")
+
+
+@dataclass(frozen=True)
+class JointDecisiveComparison:
+    """Four-outcome Brier scores on the same subset of held-out games."""
+    scored_games: int
+    equal_games: int
+    no_decisive_probability: int
+    empirical_brier: float | None
+    selected_brier: float | None
+    independent_brier: float | None
+
+
+def _decisive_brier(row: JointThresholdScore, *, independent: bool = False) -> float | None:
+    # Sum directly instead of subtracting tie probability from one, which
+    # can round away a small positive denominator.
+    cells = [c for c in row.probabilities if "equal" not in c.outcome]
+    probabilities = [c.independent if independent else c.paired for c in cells]
+    mass = fsum(probabilities)
+    if mass == 0:
+        return None
+    return fsum(
+        (p / mass - int(c.outcome == row.actual)) ** 2
+        for c, p in zip(cells, probabilities, strict=True)
+    )
+
+
+def compare_decisive_joint_outcomes(report: WalkForwardJointShrinkage) -> JointDecisiveComparison:
+    """Condition each frozen distribution on neither statistic matching its line."""
+    _validate_joint_holdouts(report.folds)
+    ties = unsupported = 0
+    empirical, selected, independent = [], [], []
+    for fold in report.folds:
+        comparison = fold.comparison
+        for raw, chosen in zip(comparison.empirical.scores, comparison.selected.scores, strict=True):
+            raw._validate_probabilities()
+            chosen._validate_probabilities()
+            if any(a.independent != b.independent
+                   for a, b in zip(raw.probabilities, chosen.probabilities, strict=True)):
+                raise ValueError("shared independent baseline required")
+            if "equal" in raw.actual:
+                ties += 1
+                continue
+
+            raw_score = _decisive_brier(raw)
+            chosen_score = _decisive_brier(chosen)
+            baseline_score = _decisive_brier(raw, independent=True)
+            if raw_score is None or chosen_score is None or baseline_score is None:
+                unsupported += 1
+                continue
+            empirical.append(raw_score)
+            selected.append(chosen_score)
+            independent.append(baseline_score)
+
+    return JointDecisiveComparison(
+        len(empirical), ties, unsupported,
+        mean(empirical) if empirical else None,
+        mean(selected) if selected else None,
+        mean(independent) if independent else None,
+    )
+
+
 def _pool_holdouts(reports: Iterable[JointThresholdEvaluation]) -> JointHoldoutMetrics:
     reports = tuple(reports)
     scored = 0
