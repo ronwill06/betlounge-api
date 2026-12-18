@@ -299,7 +299,72 @@ def test_nba_game_log_cli_archives_final_results_only_after_availability(tmp_pat
     assert store.point_in_time(**stream, as_of=later) == []
 
 
-@pytest.mark.parametrize("problem", ["digest", "no_final_status", "nonfinal", "availability", "schedule"])
+def test_nba_only_explicit_inactivity_retracts_prior_stats_after_release(tmp_path, capsys):
+    path = tmp_path / "capture.json"
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(archive), "import-nba-game-logs", "--file", str(path), "--fixtures"]
+    capture = nba_capture()
+    player, _, bench = capture["rows"]
+    teammate = dict(bench, played=True, MIN=12)
+    zero = dict(bench, PLAYER_ID=player["PLAYER_ID"])
+    inactive = dict(zero, played=False)
+    returned = dict(zero, played=True, MIN=0.5, PTS=2, AST=None, REB=None)
+    first = datetime.fromisoformat(capture["manifest"]["available_at"])
+    step = timedelta(minutes=10)
+    for version, rows in enumerate((
+        [player, teammate], [zero, teammate], [inactive, inactive, teammate], [returned],
+    ), start=1):
+        available_at = first + (version - 1) * step
+        capture["manifest"].update(version=version, available_at=available_at.isoformat())
+        capture["rows"] = rows
+        write_game_totals_capture(path, capture)
+        for inserted in (True, False):
+            assert main(args) == 0
+            assert json.loads(capsys.readouterr().out)["inserted"] is inserted
+
+    store = PlayerSnapshotStore(archive, read_only=True)
+    corrected = first + 2 * step
+    tick = timedelta(microseconds=1)
+    stream = dict(provider=NbaGameLogAdapter.PROVIDER, dataset=NbaGameLogAdapter.DATASET)
+    views = store.point_in_time_many(
+        **stream, include_fixtures=True,
+        cutoffs=[corrected, corrected + tick, corrected + step, corrected + step + tick],
+    )
+    totals = []
+    for rows in views:
+        points = [r.value for r in rows
+                  if r.player_id.endswith(":fixture-dnp") and r.market == "points"]
+        assert points == [0]
+        totals.append({r.market: r.value for r in rows
+                       if r.player_id.endswith(":fixture-nba-player-1")})
+    assert len(totals[0]) == 8 and totals[0]["points"] == 27
+    assert totals[1:] == [{}, {}, {"minutes": 0.5, "points": 2}]
+    assert not store.point_in_time(**stream, as_of=corrected + step + tick)
+
+
+@pytest.mark.parametrize("changes", [
+    {"played": "false"}, {"played": 0}, {"played": None}, {"played": True, "MIN": 0},
+    {"played": False, "MIN": 1}, {"played": False, "PTS": 2}, {"played": False, "MIN": -1},
+])
+def test_nba_rejects_ambiguous_participation_before_writing(tmp_path, capsys, changes):
+    capture = nba_capture()
+    capture["rows"][-1].update(changes)
+    path = tmp_path / "capture.json"
+    write_game_totals_capture(path, capture)
+    archive = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(archive), "import-nba-game-logs", "--file", str(path), "--fixtures"]
+    for options in (["--validate-only"], []):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *options])
+        assert failure.value.code == 1
+        assert "Player-data import failed" in capsys.readouterr().err
+    assert not archive.parent.exists()
+
+
+@pytest.mark.parametrize("problem", [
+    "digest", "no_final_status", "nonfinal", "availability", "schedule",
+    "conflicting_participation", "all_inactive",
+])
 def test_nba_game_log_import_rejects_unverified_input_before_opening_archive(tmp_path, capsys, problem):
     capture = nba_capture()
     if problem == "no_final_status":
@@ -310,6 +375,10 @@ def test_nba_game_log_import_rejects_unverified_input_before_opening_archive(tmp
         capture["manifest"]["available_at"] = capture["rows"][0]["GAME_START"]
     if problem == "schedule":
         capture["rows"][2]["GAME_START"] = "2025-01-02T01:30:00Z"
+    if problem == "conflicting_participation":
+        capture["rows"][2].update(played=False, PLAYER_ID=capture["rows"][0]["PLAYER_ID"])
+    if problem == "all_inactive":
+        capture["rows"] = [dict(capture["rows"][2], played=False)]
     path = tmp_path / "capture.json"
     write_game_totals_capture(path, capture)
     if problem == "digest":

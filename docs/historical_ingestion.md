@@ -63,9 +63,9 @@ other field matches.
   digests, availability evidence, and fixture status travel with each row.
 - Exact repeated source records are idempotent. The same provider record key
   with different content is rejected rather than silently choosing one.
-- NBA rows with zero minutes and nflverse rows explicitly marked
-  `played=false` are excluded as nonparticipants. Mapped nflverse player
-  stats require a boolean when the optional `played` key is present.
+- NBA rows with zero minutes produce no statistics. Only explicit
+  `played=false` records can retract prior player-game statistics. Both
+  NBA and nflverse mapped rows require a boolean when `played` is present.
 - nflverse play rows are deduplicated by `(game_id, play_id)` before game/player
   aggregation.
 - Statcast rows are deduplicated by
@@ -118,13 +118,28 @@ Record the source and timestamp evidence in the manifest. Its
 `app.historical_ingestion`. The import rejects conflicting game starts and
 requires the final snapshot's availability to follow every game start.
 
+Include the optional JSON boolean `played` only when supported by verified
+participation evidence. With `played=true`, supply positive minutes, using
+fractional minutes for short appearances. With `played=false`, supply zero
+minutes and omit other statistics or use nulls or zeroes. Conflicting
+evidence fails validation. An omitted player or an unflagged zero-minute
+row leaves previous observations untouched.
+
+The CLI calls `NbaGameLogAdapter().ingest(manifest, rows)`. For programmatic
+archive writes, append the returned manifest and observations together.
+`normalize_final` returns only statistics. At cutoffs strictly after an
+explicit inactivity correction becomes available, replay removes that
+player's earlier markets for the game. A subsequent active revision restores
+only supplied statistics. To recover corrections missed by an older import,
+rebuild a separate archive from verified original versions in order.
+
 ```sh
 python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
   import-nba-game-logs --file ~/.betlounge-private/nba-game-logs.json --validate-only
 ```
 
 Omit `--validate-only` to append the validated records. Exact retries are
-idempotent, and zero-minute rows contribute no observations. Add `--fixtures`
+idempotent. Each import needs at least one observation. Add `--fixtures`
 only for an explicitly marked fixture manifest. The CLI works with local
 files and makes no provider requests.
 
