@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import product
-from math import isclose, isfinite, log
+from math import fsum, isclose, isfinite, log
 from random import Random
 from statistics import mean
 from typing import Iterable, Mapping
@@ -159,6 +159,48 @@ class JointLogLoss:
 
 
 @dataclass(frozen=True)
+class JointEquality:
+    """Binary forecast metrics for at least one exact line match on scored games."""
+    scored_games: int
+    first_only: int
+    second_only: int
+    both: int
+    paired_probability: float
+    independent_probability: float
+    paired_brier: float
+    independent_brier: float
+
+    @property
+    def observed_rate(self) -> float:
+        return (self.first_only + self.second_only + self.both) / self.scored_games
+
+
+def _joint_equality(scores: Iterable[JointThresholdScore]) -> JointEquality | None:
+    counts = Counter()
+    paired, independent = [], []
+    paired_errors, independent_errors = [], []
+    for row in scores:
+        row._validate_probabilities()
+        first, second = row.actual
+        counts[first == "equal", second == "equal"] += 1
+        observed = int("equal" in row.actual)
+        # The five disjoint cells include (equal, equal) just once.
+        cells = [cell for cell in row.probabilities if "equal" in cell.outcome]
+        p = min(1.0, fsum(cell.paired for cell in cells))
+        q = min(1.0, fsum(cell.independent for cell in cells))
+        paired.append(p)
+        independent.append(q)
+        paired_errors.append((p - observed) ** 2)
+        independent_errors.append((q - observed) ** 2)
+    if not paired:
+        return None
+    return JointEquality(
+        len(paired), counts[True, False], counts[False, True], counts[True, True],
+        mean(paired), mean(independent), mean(paired_errors), mean(independent_errors),
+    )
+
+
+@dataclass(frozen=True)
 class JointLabelCount:
     """Games with this ordered pair of label statuses and the subset forecasted."""
     first: str
@@ -220,6 +262,10 @@ class JointThresholdEvaluation:
     def reliability(self) -> tuple[JointCellReliability, ...] | None:
         """Compare each ordered pair against all other outcomes on scored games."""
         return _joint_reliability(self.scores)
+
+    @property
+    def equality(self) -> JointEquality | None:
+        return _joint_equality(self.scores)
 
 
 def _joint_reliability(
@@ -429,6 +475,18 @@ class WalkForwardJointShrinkage:
     folds: tuple[JointShrinkageFold, ...]
     empirical: JointHoldoutMetrics
     selected: JointHoldoutMetrics
+
+    @property
+    def empirical_equality(self) -> JointEquality | None:
+        return _joint_equality(
+            row for fold in self.folds for row in fold.comparison.empirical.scores
+        )
+
+    @property
+    def selected_equality(self) -> JointEquality | None:
+        return _joint_equality(
+            row for fold in self.folds for row in fold.comparison.selected.scores
+        )
 
     @property
     def empirical_reliability(self) -> tuple[JointCellReliability, ...] | None:
