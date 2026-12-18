@@ -390,20 +390,35 @@ class NbaGameLogAdapter:
 
 
 @dataclass(frozen=True, kw_only=True)
-class NflversePlayerSnapshot(SourceSnapshot):
-    """Weekly release evidence for player-games explicitly marked inactive."""
+class _ParticipationSnapshot(SourceSnapshot):
+    """Explicit inactivity evidence keyed by provider, dataset, game and player."""
 
     inactive_record_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        _require_snapshot(self, NflverseAdapter.PROVIDER, NflverseAdapter.PLAYER_STATS)
         ids = self.inactive_record_ids
-        pattern = re.compile(r"nflverse:player_stats:[^:]+:[^:]+")
+        prefix = re.escape(_source_id(self.provider, self.dataset))
+        pattern = re.compile(rf"{prefix}:[^:]+:[^:]+")
         if (not isinstance(ids, tuple) or not ids
                 or any(not isinstance(key, str) or not pattern.fullmatch(key) for key in ids)
                 or ids != tuple(sorted(set(ids)))):
             raise ValueError("expected a nonempty sorted tuple of unique inactive record IDs")
+
+
+@dataclass(frozen=True)
+class NflversePlayerSnapshot(_ParticipationSnapshot):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _require_snapshot(self, NflverseAdapter.PROVIDER, NflverseAdapter.PLAYER_STATS)
+
+
+@dataclass(frozen=True)
+class MlbGameTotalsSnapshot(_ParticipationSnapshot):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.dataset != MlbGameTotalsAdapter.DATASET:
+            raise ValueError(f"snapshot dataset must be {MlbGameTotalsAdapter.DATASET}")
 
 
 class NflverseAdapter:
@@ -551,6 +566,13 @@ class MlbGameTotalsAdapter:
     def normalize(
         self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
     ) -> list[NormalizedObservation]:
+        """Return statistics only. Use ingest for versioned archive writes."""
+        return list(self.ingest(snapshot, rows).observations)
+
+    def ingest(
+        self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
+    ) -> IngestedSnapshot:
+        """Bind explicit inactivity to the same verified version as the totals."""
         if snapshot.dataset != self.DATASET:
             raise ValueError(f"snapshot dataset must be {self.DATASET}")
         rows = tuple(rows)
@@ -558,11 +580,10 @@ class MlbGameTotalsAdapter:
             raise ValueError("snapshot content digest does not match supplied rows")
         starts = {}
         output = []
+        inactive = []
         for row in _dedupe_rows(rows, ("game_id", "player_id")):
             if row.get("is_final") is not True or type(row.get("played")) is not bool:
                 raise ValueError("final game and explicit participation status required")
-            if not row["played"]:
-                continue
 
             game_id = _identifier(row["game_id"], "game_id")
             player_id = _identifier(row["player_id"], "player_id")
@@ -572,6 +593,9 @@ class MlbGameTotalsAdapter:
             if starts.setdefault(game_id, start) != start:
                 raise ValueError("conflicting game_start values in MLB totals")
             record_id = _source_id(snapshot.provider, snapshot.dataset, game_id, player_id)
+            if not row["played"]:
+                inactive.append(record_id)
+                continue
             for market in self.MARKETS:
                 if row.get(market) is None:
                     continue
@@ -582,7 +606,13 @@ class MlbGameTotalsAdapter:
                     snapshot, sport="MLB", raw_game_id=game_id, raw_player_id=player_id,
                     market=market, game_start=start, value=count, source_record_id=record_id,
                 ))
-        return sorted(output, key=lambda item: item.logical_key)
+        inactive_ids = tuple(sorted(inactive))
+        if isinstance(snapshot, MlbGameTotalsSnapshot):
+            if snapshot.inactive_record_ids != inactive_ids:
+                raise ValueError("inactive record IDs disagree with supplied rows")
+        elif inactive_ids:
+            snapshot = MlbGameTotalsSnapshot(**vars(snapshot), inactive_record_ids=inactive_ids)
+        return IngestedSnapshot(snapshot, tuple(sorted(output, key=lambda item: item.logical_key)))
 
 
 class MlbStatcastAdapter:
@@ -684,7 +714,7 @@ class SnapshotLedger:
         observations: Iterable[NormalizedObservation],
     ) -> bool:
         batch = tuple(sorted(observations, key=lambda item: item.observation_id))
-        if isinstance(snapshot, NflversePlayerSnapshot):
+        if isinstance(snapshot, _ParticipationSnapshot):
             inactive = set(snapshot.inactive_record_ids)
             if any(row.source_record_id in inactive for row in batch):
                 raise ValueError("inactive player-game cannot also have observations")
@@ -790,7 +820,7 @@ class SnapshotLedger:
             while (pending is not None
                    and pending.manifest.available_at.astimezone(timezone.utc) < cutoff):
                 manifest = pending.manifest
-                if isinstance(manifest, NflversePlayerSnapshot):
+                if isinstance(manifest, _ParticipationSnapshot):
                     # One source record covers every market for that player-game.
                     inactive = set(manifest.inactive_record_ids)
                     selected = {

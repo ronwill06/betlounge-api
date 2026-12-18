@@ -370,6 +370,25 @@ def test_snapshot_rejects_fixture_label_mismatch():
         )
 
 
+def test_mlb_inactive_ids_are_bound_to_the_provider_and_verified_rows():
+    fixture, _ = load_fixture("mlb_statcast.json")
+    adapter = MlbGameTotalsAdapter()
+    rows = [dict(game_id="g:1", player_id="p/1", played=False, is_final=True,
+                 game_start="2025-06-01T23:30:00+00:00")]
+    available = datetime(2025, 6, 2, 6, tzinfo=timezone.utc)
+    manifest = replace(fixture, provider="box:score", dataset=adapter.DATASET,
+                       content_sha256=sha256_rows(rows), observed_at=available, available_at=available)
+    batch = adapter.ingest(manifest, iter(rows))
+    assert batch.manifest.inactive_record_ids == ("box%3Ascore:mlb_player_game_totals:g%3A1:p%2F1",)
+    assert adapter.ingest(batch.manifest, rows) == batch
+    with pytest.raises(ValueError, match="inactive record IDs"):
+        replace(batch.manifest, provider="other")
+    with pytest.raises(ValueError, match="disagree"):
+        adapter.ingest(replace(batch.manifest, inactive_record_ids=(
+            "box%3Ascore:mlb_player_game_totals:g%3A1:other",
+        )), rows)
+
+
 def test_mlb_game_totals_preserve_explicit_zeros_and_optional_counts():
     fixture, _ = load_fixture("mlb_statcast.json")
     row = dict(game_id="doubleheader-2", player_id="batter", played=True, is_final=True,

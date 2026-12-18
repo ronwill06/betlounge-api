@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 
 from .historical_ingestion import (
-    MlbGameTotalsAdapter, NbaGameLogAdapter, NormalizedObservation, SourceSnapshot,
+    IngestedSnapshot, MlbGameTotalsAdapter, NbaGameLogAdapter, SourceSnapshot,
 )
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_decision_file import (
@@ -86,7 +86,7 @@ def import_mlb_game_totals(
 ) -> dict:
     """Validate caller-mapped final box scores and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path, normalize=MlbGameTotalsAdapter().normalize,
+        db=db, path=path, ingest=MlbGameTotalsAdapter().ingest,
         fixtures=fixtures, validate_only=validate_only,
     )
 
@@ -96,14 +96,17 @@ def import_nba_game_logs(
 ) -> dict:
     """Validate caller-mapped final game logs and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path, normalize=NbaGameLogAdapter().normalize_final,
+        db=db, path=path,
+        ingest=lambda manifest, rows: IngestedSnapshot(
+            manifest, tuple(NbaGameLogAdapter().normalize_final(manifest, rows)),
+        ),
         fixtures=fixtures, validate_only=validate_only,
     )
 
 
 def _import_game_totals(
     *, db: Path, path: Path,
-    normalize: Callable[[SourceSnapshot, list[dict]], list[NormalizedObservation]],
+    ingest: Callable[[SourceSnapshot, list[dict]], IngestedSnapshot],
     fixtures: bool, validate_only: bool,
 ) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -113,7 +116,8 @@ def _import_game_totals(
     manifest = SourceSnapshot.from_mapping(data["manifest"])
     if manifest.is_fixture != fixtures:
         raise ValueError("fixture mode must match the snapshot manifest")
-    observations = normalize(manifest, data["rows"])
+    batch = ingest(manifest, data["rows"])
+    observations = batch.observations
     if not observations:
         raise ValueError("no player totals to import")
     report = {
@@ -124,7 +128,7 @@ def _import_game_totals(
     }
     if validate_only:
         return {"validated": True, **report}
-    return {"inserted": PlayerSnapshotStore(db).append(manifest, observations), **report}
+    return {"inserted": PlayerSnapshotStore(db).append(batch.manifest, observations), **report}
 
 
 def audit_outcomes(
