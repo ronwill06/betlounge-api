@@ -17,7 +17,7 @@ from app.historical_ingestion import (
 )
 from app.player_prop_baselines import compare_player_baselines
 from app.player_prop_joint import (
-    compare_joint_shrinkage, compare_walk_forward_joint_shrinkage,
+    JointLabelCount, compare_joint_shrinkage, compare_walk_forward_joint_shrinkage,
     compare_walk_forward_joint_shrinkage_by_market, evaluate_joint_thresholds,
     shrink_joint_thresholds, simulate_joint_thresholds,
 )
@@ -182,6 +182,10 @@ def test_joint_threshold_backtest_freezes_predictions_and_scores_later_revisions
     report = evaluate_joint_thresholds(store, iter(pairs), labels_as_of=day(4.1), **options)
     # Game 1 lacks history and game 4 has no labels. Only games 2 and 3 score.
     assert (report.decisions, report.forecasted, report.labeled) == (4, 3, 3)
+    assert report.label_coverage == (
+        JointLabelCount("matched", "matched", 3, 2),
+        JointLabelCount("missing", "missing", 1, 1),
+    )
     two, three = report.scores
     assert (two.first, three.first) == (points[2], points[0])
     assert two.sample_size == three.sample_size == 2
@@ -240,10 +244,42 @@ def test_joint_threshold_backtest_requires_both_labels(store):
         labels_as_of=day(2), min_samples=1, include_fixtures=True,
     )
     assert (report.forecasted, report.labeled, report.scores) == (1, 0, ())
+    assert report.label_coverage == (JointLabelCount("matched", "missing", 1, 1),)
     assert report.paired_brier is report.independent_brier is None
     assert report.reliability is None
     assert report.log_loss is None
     assert shrink_joint_thresholds(report).log_loss is None
+
+
+def test_joint_label_coverage_preserves_side_and_freezes_at_label_cutoff(store):
+    append_nba(store, 0, day(0), 10, version=1, available=day(0.2))
+    # Only minutes are present. Game 2 also has a conflicting start time.
+    append_nba(store, 1, day(1), None, version=2, available=day(1.2))
+    append_nba(store, 2, day(2.1), None, version=3, available=day(2.2))
+    append_nba(store, 1, day(1), 25, version=4, available=day(3))
+    pairs = list(_joint_pairs(1, 2))
+    options = dict(first_line=20, second_line=20, min_samples=1, include_fixtures=True)
+    frozen = evaluate_joint_thresholds(store, reversed(pairs), labels_as_of=day(3), **options)
+    assert frozen.label_coverage == (
+        JointLabelCount("missing", "conflict", 1, 1),
+        JointLabelCount("missing", "matched", 1, 1),
+    )
+    assert frozen.scores == ()
+    reverse = evaluate_joint_thresholds(
+        store, [(b, a) for a, b in pairs], labels_as_of=day(3), **options,
+    )
+    assert reverse.label_coverage == (
+        JointLabelCount("conflict", "missing", 1, 1),
+        JointLabelCount("matched", "missing", 1, 1),
+    )
+    revised = evaluate_joint_thresholds(store, pairs, labels_as_of=day(4), **options)
+    assert revised.label_coverage == (
+        JointLabelCount("matched", "matched", 1, 1),
+        JointLabelCount("missing", "conflict", 1, 1),
+    )
+    assert shrink_joint_thresholds(revised).label_coverage == revised.label_coverage
+    assert revised.scores[0].actual == ("over", "over")
+    assert frozen.forecasted == revised.forecasted == 2
 
 
 def test_joint_threshold_backtest_rejects_invalid_windows_and_duplicate_games(store):
@@ -485,6 +521,10 @@ def test_joint_walk_forward_tracks_unlabeled_games_without_scoring_them(store):
     assert empty.empirical_reliability is empty.selected_reliability is None
     mixed = compare_walk_forward_joint_shrinkage(store, pairs, windows=[early, late], **options)
     assert (mixed.selected.decisions, mixed.selected.forecasted, mixed.selected.labeled) == (2, 2, 1)
+    assert mixed.selected.label_coverage == mixed.empirical.label_coverage == (
+        JointLabelCount("matched", "matched", 1, 1),
+        JointLabelCount("missing", "missing", 1, 1),
+    )
     assert mixed.selected.scored_games == 1
     assert mixed.selected.paired_brier == mixed.selected.paired_log_loss == 0
     assert mixed.empirical_reliability == mixed.folds[0].comparison.empirical.reliability
@@ -1973,6 +2013,11 @@ def test_joint_by_market_matches_separate_runs_in_one_snapshot(store, monkeypatc
     assert [(r.sport, r.first_market, r.second_market) for r in results] == sorted(lines)
     assert [r.report for r in results] == expected
     assert [r.report.selected.scored_games for r in results] == [5, 5, 4]
+    for result in results:
+        count = result.report.selected.scored_games
+        assert result.report.selected.label_coverage == (
+            JointLabelCount("matched", "matched", count, count),
+        )
     assert results[1].report.folds[-1].comparison.selected.scores[-1].actual == ("equal", "over")
     revised = compare_walk_forward_joint_shrinkage(
         store, nba, windows=windows, first_line=18, second_line=29, **options,

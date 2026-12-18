@@ -159,6 +159,24 @@ class JointLogLoss:
 
 
 @dataclass(frozen=True)
+class JointLabelCount:
+    """Games with this ordered pair of label statuses and the subset forecasted."""
+    first: str
+    second: str
+    games: int
+    forecasted: int
+
+
+def _label_coverage(rows: Iterable[JointLabelCount]) -> tuple[JointLabelCount, ...]:
+    games, forecasted = Counter(), Counter()
+    for row in rows:
+        key = row.first, row.second
+        games[key] += row.games
+        forecasted[key] += row.forecasted
+    return tuple(JointLabelCount(*key, games[key], forecasted[key]) for key in sorted(games))
+
+
+@dataclass(frozen=True)
 class JointThresholdEvaluation:
     first_line: float
     second_line: float
@@ -168,6 +186,7 @@ class JointThresholdEvaluation:
     labeled: int
     scores: tuple[JointThresholdScore, ...]
     independence_weight: int = 0
+    label_coverage: tuple[JointLabelCount, ...] = ()
 
     @property
     def paired_brier(self) -> float | None:
@@ -287,15 +306,23 @@ def evaluate_joint_thresholds(
         _validate_pair(a, b, first_line, second_line, lookback, min_samples, include_fixtures)
 
     scores = []
+    coverage = []
     forecasted = labeled = 0
     with store.read_snapshot() as reader:
         labels = {}
+        statuses = []
         for side in zip(*pairs):
             audit = audit_player_outcome_coverage(
                 reader, side, labels_as_of=labels_as_of, include_fixtures=include_fixtures,
             )
             labels.update((m.decision, m.outcome.value) for m in audit.matched)
+            # The same player/game key can have different outcomes across markets.
+            status = {m.decision.key: "matched" for m in audit.matched}
+            status.update(dict.fromkeys(audit.missing_outcome_keys, "missing"))
+            status.update(dict.fromkeys(audit.identity_conflict_keys, "conflict"))
+            statuses.append(status)
 
+        left, right = statuses
         first = pairs[0][0]
         views = reader.point_in_time_many(
             provider=first.provider, dataset=first.dataset, include_fixtures=include_fixtures,
@@ -303,6 +330,7 @@ def evaluate_joint_thresholds(
         )
         for (a, b), rows in zip(pairs, views, strict=True):
             history = _paired_history(rows, a, b, first_line, second_line, lookback, min_samples)
+            coverage.append(JointLabelCount(left[a.key], right[b.key], 1, int(history is not None)))
             complete = a in labels and b in labels
             forecasted += history is not None
             labeled += complete
@@ -311,6 +339,7 @@ def evaluate_joint_thresholds(
                 scores.append(_score_pair(a, b, history, actual))
     return JointThresholdEvaluation(
         first_line, second_line, labels_as_of, len(pairs), forecasted, labeled, tuple(scores),
+        label_coverage=_label_coverage(coverage),
     )
 
 
@@ -392,6 +421,7 @@ class JointHoldoutMetrics:
     scored_games: int
     paired_brier: float | None
     paired_log_loss: float | None
+    label_coverage: tuple[JointLabelCount, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -429,6 +459,7 @@ def _pool_holdouts(reports: Iterable[JointThresholdEvaluation]) -> JointHoldoutM
         sum(r.labeled for r in reports), scored,
         mean(row.paired_brier for r in reports for row in r.scores) if scored else None,
         total_loss / scored if scored else None,
+        label_coverage=_label_coverage(row for r in reports for row in r.label_coverage),
     )
 
 
