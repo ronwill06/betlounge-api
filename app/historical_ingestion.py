@@ -340,7 +340,13 @@ class NbaGameLogAdapter:
     def normalize_final(
         self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
     ) -> list[NormalizedObservation]:
-        """Verify the mapped final-game file before normalizing its game logs."""
+        """Return verified statistics only. Use ingest for versioned archive writes."""
+        return list(self.ingest(snapshot, rows).observations)
+
+    def ingest(
+        self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
+    ) -> IngestedSnapshot:
+        """Verify final logs and retain only explicit nonparticipation corrections."""
         rows = tuple(rows)
         if sha256_rows(rows) != snapshot.content_sha256:
             raise ValueError("snapshot content digest does not match supplied rows")
@@ -354,7 +360,15 @@ class NbaGameLogAdapter:
                 raise ValueError("final NBA logs must be available strictly after game start")
             if starts.setdefault(game_id, start) != start:
                 raise ValueError("conflicting GAME_START values in NBA game logs")
-        return self.normalize(snapshot, rows)
+        observations = self.normalize(snapshot, rows)
+        inactive = {
+            self._record_id(row) for row in rows if row.get("played") is False
+        }
+        return IngestedSnapshot(NbaGameLogSnapshot.bind(snapshot, inactive), tuple(observations))
+
+    @classmethod
+    def _record_id(cls, row: Mapping[str, Any]) -> str:
+        return _source_id(cls.PROVIDER, cls.DATASET, row["GAME_ID"], row["PLAYER_ID"])
 
     def normalize(
         self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
@@ -363,14 +377,22 @@ class NbaGameLogAdapter:
         output: list[NormalizedObservation] = []
         for row in _dedupe_rows(rows, ("GAME_ID", "PLAYER_ID")):
             minutes = _number(row.get("MIN"), "MIN")
+            if "played" in row:
+                if type(row["played"]) is not bool:
+                    raise ValueError("played must be a boolean when supplied")
+                if row["played"] and minutes <= 0:
+                    raise ValueError("participating NBA players require positive minutes")
+                if not row["played"] and any(
+                    _number(row[field], field) != 0
+                    for field in self.MARKETS if row.get(field) is not None
+                ):
+                    raise ValueError("inactive NBA players cannot have nonzero minutes or stats")
             if minutes <= 0:
                 continue
             game_id = row["GAME_ID"]
             player_id = row["PLAYER_ID"]
             game_start = _timestamp(row.get("GAME_START"), "GAME_START")
-            record_id = _source_id(
-                snapshot.provider, snapshot.dataset, game_id, player_id
-            )
+            record_id = self._record_id(row)
             for field, market in self.MARKETS.items():
                 if field not in row or row[field] is None:
                     continue
@@ -395,6 +417,17 @@ class _ParticipationSnapshot(SourceSnapshot):
 
     inactive_record_ids: tuple[str, ...]
 
+    @classmethod
+    def bind(cls, snapshot: SourceSnapshot, inactive: Iterable[str]) -> SourceSnapshot:
+        """Keep the legacy manifest when no record needs retracting."""
+        ids = tuple(sorted(inactive))
+        if isinstance(snapshot, cls):
+            if snapshot.inactive_record_ids != ids:
+                raise ValueError("inactive record IDs disagree with supplied rows")
+        elif ids:
+            return cls(**vars(snapshot), inactive_record_ids=ids)
+        return snapshot
+
     def __post_init__(self) -> None:
         super().__post_init__()
         ids = self.inactive_record_ids
@@ -404,6 +437,13 @@ class _ParticipationSnapshot(SourceSnapshot):
                 or any(not isinstance(key, str) or not pattern.fullmatch(key) for key in ids)
                 or ids != tuple(sorted(set(ids)))):
             raise ValueError("expected a nonempty sorted tuple of unique inactive record IDs")
+
+
+@dataclass(frozen=True)
+class NbaGameLogSnapshot(_ParticipationSnapshot):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _require_snapshot(self, NbaGameLogAdapter.PROVIDER, NbaGameLogAdapter.DATASET)
 
 
 @dataclass(frozen=True)
@@ -606,12 +646,7 @@ class MlbGameTotalsAdapter:
                     snapshot, sport="MLB", raw_game_id=game_id, raw_player_id=player_id,
                     market=market, game_start=start, value=count, source_record_id=record_id,
                 ))
-        inactive_ids = tuple(sorted(inactive))
-        if isinstance(snapshot, MlbGameTotalsSnapshot):
-            if snapshot.inactive_record_ids != inactive_ids:
-                raise ValueError("inactive record IDs disagree with supplied rows")
-        elif inactive_ids:
-            snapshot = MlbGameTotalsSnapshot(**vars(snapshot), inactive_record_ids=inactive_ids)
+        snapshot = MlbGameTotalsSnapshot.bind(snapshot, inactive)
         return IngestedSnapshot(snapshot, tuple(sorted(output, key=lambda item: item.logical_key)))
 
 

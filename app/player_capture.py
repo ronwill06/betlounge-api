@@ -96,10 +96,7 @@ def import_nba_game_logs(
 ) -> dict:
     """Validate caller-mapped final game logs and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path,
-        ingest=lambda manifest, rows: IngestedSnapshot(
-            manifest, tuple(NbaGameLogAdapter().normalize_final(manifest, rows)),
-        ),
+        db=db, path=path, ingest=NbaGameLogAdapter().ingest,
         fixtures=fixtures, validate_only=validate_only,
     )
 

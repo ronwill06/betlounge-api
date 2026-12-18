@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Iterable, Iterator
 
 from .historical_ingestion import (
     AvailabilityBasis, IngestedSnapshot, NormalizedObservation, SnapshotLedger,
-    MlbGameTotalsAdapter, MlbGameTotalsSnapshot, NflversePlayerSnapshot, SourceSnapshot, sha256_rows,
+    MlbGameTotalsAdapter, MlbGameTotalsSnapshot, NbaGameLogAdapter, NbaGameLogSnapshot,
+    NflverseAdapter, NflversePlayerSnapshot, SourceSnapshot, sha256_rows,
 )
 
 if TYPE_CHECKING:
@@ -66,8 +67,13 @@ def _decode(payload: str) -> IngestedSnapshot:
     manifest = data["manifest"]
     cls = SourceSnapshot
     if "inactive_record_ids" in manifest:
-        cls = (MlbGameTotalsSnapshot if manifest["dataset"] == MlbGameTotalsAdapter.DATASET
-               else NflversePlayerSnapshot)
+        cls = {
+            MlbGameTotalsAdapter.DATASET: MlbGameTotalsSnapshot,
+            NbaGameLogAdapter.DATASET: NbaGameLogSnapshot,
+            NflverseAdapter.PLAYER_STATS: NflversePlayerSnapshot,
+        }.get(manifest["dataset"])
+        if cls is None:
+            raise ValueError("unsupported dataset for inactive record IDs")
         if not isinstance(manifest["inactive_record_ids"], list):
             raise ValueError("archived inactive record IDs must be an array")
         manifest["inactive_record_ids"] = tuple(manifest["inactive_record_ids"])
