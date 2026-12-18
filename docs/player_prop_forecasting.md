@@ -71,6 +71,19 @@ means are `None`. Inspect coverage alongside the comparison, since missing
 outcomes or sparse history can select a different population. This offline
 comparison does not establish calibration, settlement behavior or returns.
 
+Inspect `label_coverage` on each evaluation or pooled holdout report. Each
+row counts `games` and the subset `forecasted` for one observed combination
+of `first` and `second` statuses, in the requested market order. Each side is
+`matched`, `missing` (no outcome by the cutoff) or `conflict` (the outcome or
+opportunity record has a different start time or was already visible at
+decision time). A missing outcome alone cannot establish a zero, a void or
+nonparticipation.
+
+Rows are sorted by status pair and omit empty combinations. The forecasted
+count in the two-matched row equals the number of scored games, or zero if
+that row is absent. Walk-forward totals count only held-out games using
+each window's frozen labels. Validation games never add to those totals.
+
 ### Joint log loss
 
 Read `report.log_loss` for mean `paired` and `independent` log losses on the
