@@ -8,7 +8,7 @@ from typing import Iterable
 from .player_prop_dataset import PlayerDecision, build_chronological_datasets
 from .player_snapshot_store import PlayerSnapshotStore
 
-MODEL_VERSION = "player_prop_baselines_v1"
+MODEL_VERSION = "player_prop_baselines_v2"
 PRIOR_GAMES = 5
 
 
@@ -22,6 +22,19 @@ class PlayerBaselinePrediction:
     projected_opportunity: float
     projected_efficiency: float
     opportunity_based_outcome: float
+    recent_projected_opportunity: float | None = None
+    recent_volume_outcome: float | None = None
+
+
+@dataclass(frozen=True)
+class VolumeComparison:
+    """Errors on the same decisions, varying only the opportunity window."""
+
+    lookback: int
+    recent: int
+    paired_count: int
+    lookback_mae: float | None
+    recent_mae: float | None
 
 
 @dataclass(frozen=True)
@@ -34,6 +47,7 @@ class PlayerBaselineReport:
     predictions: tuple[PlayerBaselinePrediction, ...]
     rolling_outcome_mae: float | None
     opportunity_based_mae: float | None
+    volume_comparison: VolumeComparison
     model_version: str = MODEL_VERSION
 
 
@@ -73,6 +87,11 @@ def compare_player_baselines(
             continue
         volume = _shrink(historical_volume, features.opportunity_games, volume_prior)
         rate = _shrink(historical_rate, features.paired_games, rate_prior)
+        recent_volume = None
+        if features.recent_opportunity_mean is not None:
+            recent_volume = _shrink(
+                features.recent_opportunity_mean, features.recent_opportunity_games, volume_prior,
+            )
         predictions.append(PlayerBaselinePrediction(
             player_id=row.decision.player_id,
             game_id=row.decision.game_id,
@@ -82,8 +101,11 @@ def compare_player_baselines(
             projected_opportunity=volume,
             projected_efficiency=rate,
             opportunity_based_outcome=volume * rate,
+            recent_projected_opportunity=recent_volume,
+            recent_volume_outcome=recent_volume * rate if recent_volume is not None else None,
         ))
 
+    paired = [p for p in predictions if p.recent_volume_outcome is not None]
     return PlayerBaselineReport(
         train_cutoff=train_cutoff,
         train_opportunity_count=len(volume_rows),
@@ -96,4 +118,11 @@ def compare_player_baselines(
         opportunity_based_mae=mean(
             abs(p.actual - p.opportunity_based_outcome) for p in predictions
         ) if predictions else None,
+        volume_comparison=VolumeComparison(
+            lookback=lookback, recent=recent, paired_count=len(paired),
+            lookback_mae=mean(abs(p.actual - p.opportunity_based_outcome) for p in paired)
+            if paired else None,
+            recent_mae=mean(abs(p.actual - p.recent_volume_outcome) for p in paired)
+            if paired else None,
+        ),
     )
