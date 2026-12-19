@@ -1214,6 +1214,61 @@ def test_training_zero_opportunity_affects_volume_but_not_efficiency(store):
     assert prediction.projected_efficiency == 2
 
 
+def test_recent_volume_scores_only_matched_games_without_backfilling_missing_targets(store):
+    decisions = []
+    for i, targets, yards in [(1, 6, 60), (2, None, 0), (4, 0, 0), (5, 3, 30)]:
+        rows = [dict(game_id=str(i), player_id="p", game_start=day(i).isoformat(),
+                     receiving_yards=yards, targets=targets)]
+        available = day(i + 0.5)
+        source = SourceSnapshot(
+            "nflverse", "player_stats", i, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+        decisions.append(PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        ))
+    options = dict(train_cutoff=day(3), labels_as_of=day(9), include_fixtures=True,
+                   lookback=3, recent=1)
+    report = compare_player_baselines(store, decisions, **options)
+    first, second = report.predictions
+    assert first.opportunity_based_outcome == 60
+    assert first.recent_projected_opportunity is first.recent_volume_outcome is None
+    # The latest zero counts as one observation against five prior games at six targets.
+    assert second.recent_projected_opportunity == 5
+    assert second.recent_volume_outcome == 50
+    comparison = report.volume_comparison
+    assert (comparison.lookback, comparison.recent, comparison.paired_count) == (3, 1, 1)
+    assert comparison.recent_mae == 20
+    assert comparison.lookback_mae == pytest.approx(10 * 36 / 7 - 30)
+    assert report.opportunity_based_mae == pytest.approx((60 + comparison.lookback_mae) / 2)
+    unpaired = compare_player_baselines(store, decisions[:-1], **options).volume_comparison
+    assert unpaired.paired_count == 0
+    assert unpaired.lookback_mae is unpaired.recent_mae is None
+    equal = compare_player_baselines(store, decisions, **dict(options, recent=3))
+    assert equal.volume_comparison.paired_count == 2
+    assert equal.volume_comparison.recent_mae == equal.volume_comparison.lookback_mae
+    assert equal.volume_comparison.recent_mae == report.opportunity_based_mae
+
+
+def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(store):
+    append_nba(store, 1, day(1), 20, version=1, available=day(2), minutes=20)
+    append_nba(store, 4, day(4), 32, version=2, available=day(4.5), minutes=32)
+    append_nba(store, 4, day(4), 48, version=3, available=day(6), minutes=48)
+    append_nba(store, 6, day(6), 15, version=4, available=day(7), minutes=10)
+    decisions = [decision(1, day(1)), decision(6, day(6))]
+    options = dict(train_cutoff=day(3), labels_as_of=day(9), include_fixtures=True, recent=1)
+    report = compare_player_baselines(store, decisions, **options)
+    prediction, = report.predictions
+    assert prediction.recent_projected_opportunity == 22
+    assert prediction.recent_volume_outcome == 22
+    append_nba(store, 1, day(1), 40, version=5, available=day(7.5), minutes=40)
+    append_nba(store, 6, day(6), 15, version=6, available=day(8), minutes=42)
+    assert compare_player_baselines(store, decisions, **options) == report
+
+
 def intervals(store, decisions, *, coverage=0.5):
     return evaluate_rolling_intervals(
         store, decisions, train_cutoff=day(3), labels_as_of=day(9),
@@ -1701,6 +1756,10 @@ def test_mlb_game_total_opportunities_pair_with_frozen_outcomes(store):
     assert test.features.efficiency_per_opportunity == pytest.approx(4 / 7)
     assert test.opportunity.value == 4
     assert test.efficiency_label == pytest.approx(1 / 4)
+    report = compare_baselines(store, decisions)
+    prediction, = report.predictions
+    assert prediction.recent_projected_opportunity == pytest.approx((4 + 3 + 5 * 5) / 7)
+    assert report.volume_comparison.recent_mae == report.opportunity_based_mae
 
 
 def prop_quote(game, **changes):

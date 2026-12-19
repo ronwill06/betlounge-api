@@ -65,6 +65,9 @@ class PlayerFeatures:
     rest_days_since_tipoff: float | None
     is_fixture: bool
     feature_version: str = FEATURE_VERSION
+    # Baseline diagnostics only. Keep the v1 fitted-model inputs unchanged.
+    recent_opportunity_games: int = 0
+    recent_opportunity_mean: float | None = None
 
     def numeric(self):
         """Model inputs only; identifiers, cutoffs and labels remain metadata."""
@@ -135,15 +138,19 @@ def build_player_features(
                       key=lambda r: (r.game_start, r.game_id))[-lookback:]
     values = [r.value for r in outcomes]
     opportunities = []
+    recent_opportunities = []
     paired = []
     if opportunity is not None:
-        for row in outcomes:
+        for index, row in enumerate(outcomes):
             denom = latest.get((row.game_id, opportunity))
             if denom is None:
                 continue
             if denom.value < 0:
                 raise ValueError("negative opportunity count")
             opportunities.append(denom.value)
+            # Bound the window by outcomes before dropping missing denominators.
+            if index >= len(outcomes) - recent:
+                recent_opportunities.append(denom.value)
             if denom.value > 0:
                 paired.append((row.value, denom.value))
     total = sum(d for _, d in paired)
@@ -158,6 +165,8 @@ def build_player_features(
         sum(y for y, _ in paired) / total if total > 0 else None,
         (target_utc - outcomes[-1].game_start).total_seconds() / 86400 if outcomes else None,
         include_fixtures,
+        recent_opportunity_games=len(recent_opportunities),
+        recent_opportunity_mean=mean(recent_opportunities) if recent_opportunities else None,
     )
 
 

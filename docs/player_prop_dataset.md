@@ -109,6 +109,24 @@ may use earlier results that were already visible at their decision times.
 The comparison measures point-estimate errors. It leaves uncertainty,
 probability calibration and market benchmarking to later milestones.
 
+### Comparing opportunity windows
+
+`player_prop_baselines_v2` also reports `volume_comparison`. It compares
+the same efficiency estimate multiplied by two projections of playing
+volume, such as minutes, targets or plate appearances. The projections use
+the last `lookback` and `recent` outcome games respectively (defaults 20 and
+5). Each blends its observed opportunities with the same frozen five-game
+prior, weighting player history by the number of games with recorded
+opportunities in that window. A game with zero opportunities counts as one observation.
+
+If the recent window has no opportunity data, the recent estimate abstains
+and the original predictions and aggregate errors remain available. Compare
+`volume_comparison.lookback_mae` and `volume_comparison.recent_mae` only
+against each other. They measure outcome errors on the same `paired_count`
+decisions. Both are absent for zero pairs. Check that count against the
+number of predictions before interpreting the result. Missing recent data
+can change which games are scored. Fix windows before holding out games.
+
 ## Rolling outcome intervals
 
 `app.player_prop_intervals.evaluate_rolling_intervals` measures how often a
