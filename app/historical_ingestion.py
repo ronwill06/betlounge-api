@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from hashlib import sha256
 from math import isfinite
@@ -486,6 +487,19 @@ class NflverseAdapter:
     def player_record_id(cls, row: Mapping[str, Any]) -> str:
         return _source_id(cls.PROVIDER, cls.PLAYER_STATS, row["game_id"], row["player_id"])
 
+    @staticmethod
+    def _player_stat(value: object, field: str) -> float:
+        parsed = _number(value, field)
+        if field in ("attempts", "carries", "targets"):
+            # A fractional CSV value can round to a whole number in float storage.
+            try:
+                exact = Decimal(str(value))
+            except InvalidOperation as exc:
+                raise ValueError(f"{field} must be a nonnegative integer count") from exc
+            if parsed < 0 or not parsed.is_integer() or exact != Decimal.from_float(parsed):
+                raise ValueError(f"{field} must be a nonnegative integer count")
+        return parsed
+
     def normalize_player_stats(
         self, snapshot: SourceSnapshot, rows: Iterable[Mapping[str, Any]]
     ) -> list[NormalizedObservation]:
@@ -511,7 +525,7 @@ class NflverseAdapter:
                         raw_player_id=player_id,
                         market=market,
                         game_start=game_start,
-                        value=_number(row[field], field),
+                        value=self._player_stat(row[field], field),
                         source_record_id=record_id,
                     )
                 )
