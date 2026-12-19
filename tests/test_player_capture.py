@@ -202,6 +202,103 @@ def write_game_totals_capture(path, capture):
     path.write_text(json.dumps(capture))
 
 
+def test_by_market_pairs_nfl_stats_only_with_the_same_player_and_game(tmp_path, capsys):
+    payload = (
+        b"game_id,player_id,played,receiving_yards,targets\n"
+        b"g1,receiver,true,0,0\ng1,receiver,true,0,0\ng1,other,true,-2,3\n"
+        b"g2,receiver,true,15,\ng2,teammate,true,,2\n"
+        b"g2,bench,false,0,0\ng2,,true,20,2\ng3,unused,true,10,1\n"
+    )
+    args = argv(tmp_path, "--validate-only", "--by-market", payload=payload)
+    schedule = tmp_path / "schedule.json"
+    data = json.loads(schedule.read_text())
+    data["games"].append({"game_id": "g2", "game_start": (START - timedelta(days=7)).isoformat()})
+    schedule.write_text(json.dumps(data))
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert "receiver" not in output and "teammate" not in output
+    report = json.loads(output)
+    markets = report["by_market"]
+    assert markets["receiving_yards"] == {
+        "games": 2, "player_games": 3, "opportunity_market": "targets",
+        "missing_opportunities": 1, "zero_opportunities": 1, "positive_opportunities": 1,
+    }
+    assert markets["targets"] == {"games": 2, "player_games": 3, "opportunity_market": None}
+    assert markets["passing_yards"]["games"] == 0
+    assert sum(row["player_games"] for row in markets.values()) == report["observations"] == 6
+    assert not (tmp_path / "private").exists()
+
+
+def test_by_market_mlb_distinguishes_batting_and_pitching_opportunities(tmp_path, capsys):
+    capture = mlb_capture()
+    batter = capture["rows"][0]
+    capture["rows"].extend([
+        dict(batter, game_id="doubleheader-1", plate_appearances=None, batters_faced=6,
+             pitcher_strikeouts=2),
+        dict(batter, player_id="runner", plate_appearances=0),
+    ])
+    path = tmp_path / "game.json"
+    write_game_totals_capture(path, capture)
+    db = tmp_path / "private" / "players.sqlite3"
+    assert main(["--db", str(db), "import-mlb-game-totals", "--file", str(path),
+                 "--fixtures", "--validate-only", "--by-market"]) == 0
+    markets = json.loads(capsys.readouterr().out)["by_market"]
+    assert markets["hits"] == {
+        "games": 2, "player_games": 3, "opportunity_market": "plate_appearances",
+        "missing_opportunities": 1, "zero_opportunities": 1, "positive_opportunities": 1,
+    }
+    assert markets["pitcher_strikeouts"]["opportunity_market"] == "batters_faced"
+    assert markets["pitcher_strikeouts"]["positive_opportunities"] == 1
+    assert not db.parent.exists()
+
+
+def test_by_market_nba_handles_duplicate_rows_and_inactivity_only(tmp_path, capsys):
+    capture = nba_capture()
+    path = tmp_path / "logs.json"
+    write_game_totals_capture(path, capture)
+    db = tmp_path / "private" / "players.sqlite3"
+    args = ["--db", str(db), "import-nba-game-logs", "--file", str(path),
+            "--fixtures", "--validate-only", "--by-market"]
+    assert main(args) == 0
+    markets = json.loads(capsys.readouterr().out)["by_market"]
+    assert markets["points"]["opportunity_market"] == "minutes"
+    assert markets["points"]["positive_opportunities"] == markets["points"]["player_games"] == 1
+    capture["rows"] = [dict(capture["rows"][-1], played=False)]
+    write_game_totals_capture(path, capture)
+    assert main([*args, "--inactivity-only"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["inactive_player_games"] == 1
+    assert report["by_market"].keys() == markets.keys()
+    assert all(row["player_games"] == 0 for row in report["by_market"].values())
+    assert not db.parent.exists()
+
+
+@pytest.mark.parametrize("sport", ["NFL", "NBA", "MLB"])
+def test_by_market_without_validation_never_writes(tmp_path, capsys, sport):
+    if sport == "NFL":
+        args = argv(tmp_path)
+    else:
+        path = tmp_path / "stats.json"
+        command = "import-nba-game-logs" if sport == "NBA" else "import-mlb-game-totals"
+        write_game_totals_capture(path, nba_capture() if sport == "NBA" else mlb_capture())
+        args = ["--db", str(tmp_path / "private" / "players.sqlite3"), command,
+                "--file", str(path), "--fixtures"]
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--by-market"])
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+    assert not (tmp_path / "private").exists()
+
+
+def test_by_market_rejects_negative_opportunities(tmp_path, capsys):
+    payload = b"game_id,player_id,receiving_yards,targets\ng1,p1,12,-1\n"
+    with pytest.raises(SystemExit) as failure:
+        main(argv(tmp_path, "--by-market", "--validate-only", payload=payload))
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+    assert not (tmp_path / "private").exists()
+
+
 def test_mlb_game_totals_cli_validates_and_appends_frozen_revisions(tmp_path, capsys):
     archive = tmp_path / "private" / "players.sqlite3"
     path = tmp_path / "capture.json"

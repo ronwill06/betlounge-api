@@ -103,6 +103,28 @@ python -m pytest tests/test_historical_ingestion.py
 python -m pytest
 ```
 
+## Player market coverage before import
+
+Add `--validate-only --by-market` to `import-nba-game-logs`,
+`import-mlb-game-totals` or `import-nflverse-weekly`. The report uses only
+the current normalized batch. It never opens the archive or fills gaps from
+other versions. Remove both flags to import.
+
+`by_market` lists every supported market for the sport, including those with
+no observations. Each entry counts distinct `games` and `player_games` with
+that statistic. A recorded zero counts as an observation. A blank field
+contributes none. An inactivity-only batch has zero observations throughout.
+
+For statistics with an `opportunity_market`, the report matches the
+denominator on both player and game. For example, receiving yards require
+the same receiver's targets in that game. The counts `missing_opportunities`,
+`zero_opportunities` and `positive_opportunities` sum to `player_games`.
+Negative opportunity counts fail this check. Markets such as targets have
+a null `opportunity_market` and omit the three counts.
+
+These counts describe supplied records. They cannot establish roster
+completeness, availability at a pregame cutoff or forecast accuracy.
+
 ## Offline NBA final game logs
 
 Use a game-log payload you are authorized to retain. Save a private JSON

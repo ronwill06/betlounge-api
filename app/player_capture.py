@@ -11,7 +11,7 @@ import sqlite3
 
 from .historical_ingestion import (
     MlbGameTotalsAdapter, MlbGameTotalsSnapshot, NbaGameLogAdapter, NbaGameLogSnapshot,
-    NflversePlayerSnapshot, SnapshotLedger, SourceSnapshot, _number,
+    NflversePlayerSnapshot, NormalizedObservation, SnapshotLedger, SourceSnapshot, _number,
 )
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_decision_file import (
@@ -21,6 +21,7 @@ from .player_prop_dataset import (
     PlayerDecision, PlayerOutcomeCoverage, SplitDecisionWindowError, _validate_decisions,
     audit_player_outcome_coverage, audit_player_outcome_pair, select_decision_window,
 )
+from .player_prop_features import OPPORTUNITY
 from .player_prop_thresholds import OUTCOMES, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -60,11 +61,44 @@ def schedule_evidence(path: Path, *, observed_at: datetime) -> tuple[dict[str, d
     return games, sha256(payload).hexdigest()
 
 
+def _market_coverage(sport: str, observations: tuple[NormalizedObservation, ...]) -> dict:
+    """Summarize one normalized batch without filling gaps from other snapshots."""
+    markets = OPPORTUNITY[sport]
+    values = {market: {} for market in markets}
+    denominators = set(markets.values())
+    for row in observations:
+        if row.market in denominators and row.value < 0:
+            raise ValueError("negative opportunity count")
+        values[row.market][row.game_id, row.player_id] = row.value
+
+    result = {}
+    for market, opportunity in markets.items():
+        outcomes = values[market]
+        counts = {
+            "games": len({game for game, _ in outcomes}),
+            "player_games": len(outcomes),
+            "opportunity_market": opportunity,
+        }
+        if opportunity is not None:
+            amounts = values[opportunity]
+            paired = outcomes.keys() & amounts.keys()
+            zero = sum(amounts[key] == 0 for key in paired)
+            counts.update(
+                missing_opportunities=len(outcomes) - len(paired),
+                zero_opportunities=zero,
+                positive_opportunities=len(paired) - zero,
+            )
+        result[market] = counts
+    return result
+
+
 def import_nflverse(
     *, db: Path, release_metadata: Path, asset: Path, asset_id: int,
     schedules: Path, observed_at: datetime, version: int, fixtures: bool = False,
-    validate_only: bool = False,
+    validate_only: bool = False, by_market: bool = False,
 ) -> dict:
+    if by_market and not validate_only:
+        raise ValueError("market coverage requires validation-only mode")
     release = json.loads(release_metadata.read_text(encoding="utf-8"))
     if not isinstance(release, dict):
         raise ValueError("expected a release metadata object")
@@ -85,6 +119,8 @@ def import_nflverse(
     if validate_only:
         # Run the store's per-batch provenance and duplicate checks in memory.
         SnapshotLedger().append(batch.manifest, batch.observations)
+        if by_market:
+            report["by_market"] = _market_coverage("NFL", batch.observations)
         inactive = (len(batch.manifest.inactive_record_ids)
                     if isinstance(batch.manifest, NflversePlayerSnapshot) else 0)
         return {
@@ -98,22 +134,22 @@ def import_nflverse(
 
 def import_mlb_game_totals(
     *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
-    inactivity_only: bool = False,
+    inactivity_only: bool = False, by_market: bool = False,
 ) -> dict:
     """Validate caller-mapped final box scores and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path, adapter=MlbGameTotalsAdapter(),
+        db=db, path=path, adapter=MlbGameTotalsAdapter(), by_market=by_market,
         fixtures=fixtures, validate_only=validate_only, inactivity_only=inactivity_only,
     )
 
 
 def import_nba_game_logs(
     *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
-    inactivity_only: bool = False,
+    inactivity_only: bool = False, by_market: bool = False,
 ) -> dict:
     """Validate caller-mapped final game logs and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path, adapter=NbaGameLogAdapter(),
+        db=db, path=path, adapter=NbaGameLogAdapter(), by_market=by_market,
         fixtures=fixtures, validate_only=validate_only, inactivity_only=inactivity_only,
     )
 
@@ -121,8 +157,10 @@ def import_nba_game_logs(
 def _import_game_totals(
     *, db: Path, path: Path,
     adapter: MlbGameTotalsAdapter | NbaGameLogAdapter,
-    fixtures: bool, validate_only: bool, inactivity_only: bool,
+    fixtures: bool, validate_only: bool, inactivity_only: bool, by_market: bool,
 ) -> dict:
+    if by_market and not validate_only:
+        raise ValueError("market coverage requires validation-only mode")
     if type(inactivity_only) is not bool:
         raise ValueError("inactivity_only must be a boolean")
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -152,6 +190,9 @@ def _import_game_totals(
     elif not observations:
         raise ValueError("no player totals to import")
     if validate_only:
+        if by_market:
+            sport = "NBA" if isinstance(adapter, NbaGameLogAdapter) else "MLB"
+            report["by_market"] = _market_coverage(sport, observations)
         return {"validated": True, **report}
     return {"inserted": PlayerSnapshotStore(db).append(batch.manifest, observations), **report}
 
@@ -354,6 +395,10 @@ def main(argv=None) -> int:
         )
     for importer in (nflverse, mlb, nba):
         importer.add_argument(
+            "--by-market", action="store_true",
+            help="Report stat and opportunity coverage per market with --validate-only",
+        )
+        importer.add_argument(
             "--validate-only", action="store_true", help="Check inputs without opening the archive",
         )
     audit = subparsers.add_parser("audit-outcomes", help="Audit outcomes in an existing private archive")
@@ -386,17 +431,17 @@ def main(argv=None) -> int:
                 db=args.db, release_metadata=args.release_metadata, asset=args.asset,
                 asset_id=args.asset_id, schedules=args.schedules,
                 observed_at=args.observed_at, version=args.version, fixtures=args.fixtures,
-                validate_only=args.validate_only,
+                validate_only=args.validate_only, by_market=args.by_market,
             )
         elif args.command == "import-mlb-game-totals":
             result = import_mlb_game_totals(
                 db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
-                inactivity_only=args.inactivity_only,
+                inactivity_only=args.inactivity_only, by_market=args.by_market,
             )
         elif args.command == "import-nba-game-logs":
             result = import_nba_game_logs(
                 db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
-                inactivity_only=args.inactivity_only,
+                inactivity_only=args.inactivity_only, by_market=args.by_market,
             )
         else:
             result = audit_outcomes(
