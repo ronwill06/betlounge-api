@@ -8,7 +8,7 @@ import pytest
 
 from app.historical_ingestion import MlbGameTotalsAdapter, NbaGameLogAdapter, sha256_rows
 from app.nflverse_release import RELEASE_API
-from app.player_capture import main
+from app.player_capture import import_nba_game_logs, main
 from app.player_prop_capture import main as props_main
 from app.player_snapshot_store import PlayerSnapshotStore
 
@@ -396,6 +396,83 @@ def test_nba_game_log_import_rejects_unverified_input_before_opening_archive(tmp
     assert not archive.parent.exists()
 
 
+def test_nba_inactivity_only_import_is_explicit_idempotent_and_time_scoped(tmp_path, capsys):
+    archive = tmp_path / "private" / "players.sqlite3"
+    path = tmp_path / "capture.json"
+    args = ["--db", str(archive), "import-nba-game-logs", "--file", str(path), "--fixtures"]
+    capture = nba_capture()
+    player, _, bench = capture["rows"]
+    capture["rows"] = [player, dict(player, PLAYER_ID="teammate")]
+    write_game_totals_capture(path, capture)
+    assert main(args) == 0
+    capsys.readouterr()
+    stream = dict(provider=NbaGameLogAdapter.PROVIDER, dataset=NbaGameLogAdapter.DATASET,
+                  include_fixtures=True)
+    store = PlayerSnapshotStore(archive, read_only=True)
+    correction = datetime.fromisoformat(capture["manifest"]["observed_at"])
+    later = correction + timedelta(microseconds=1)
+    original = store.player_stream_sha256(**stream, as_of=later)
+    inactive = dict(bench, PLAYER_ID=player["PLAYER_ID"], played=False)
+    capture["rows"] = [inactive, inactive]
+    capture["manifest"].update(version=2, available_at=correction.isoformat())
+    write_game_totals_capture(path, capture)
+    with pytest.raises(ValueError, match="inactivity_only"):
+        import_nba_game_logs(db=archive, path=path, fixtures=True, inactivity_only="false")
+    args.append("--inactivity-only")
+    assert main([*args, "--validate-only"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report.pop("validated") is True
+    assert report["observations"] == report["games"] == 0
+    assert report["inactive_player_games"] == 1
+    assert store.player_stream_sha256(**stream, as_of=later) == original
+    for inserted in (True, False):
+        assert main(args) == 0
+        assert json.loads(capsys.readouterr().out) == {"inserted": inserted, **report}
+    assert store.player_stream_sha256(**stream, as_of=correction) == original
+    assert store.player_stream_sha256(**stream, as_of=later) != original
+    before, after = store.point_in_time_many(**stream, cutoffs=[correction, later])
+    assert len(before) == 16
+    assert len(after) == 8
+    assert after == [row for row in before if row.player_id.endswith(":teammate")]
+
+
+@pytest.mark.parametrize("problem", [
+    "empty", "unflagged", "active", "mixed", "stat", "digest", "nonfinal", "availability",
+])
+def test_inactivity_only_rejects_ambiguous_or_unverified_records(tmp_path, capsys, problem):
+    archive = tmp_path / "private" / "players.sqlite3"
+    path = tmp_path / "capture.json"
+    capture = mlb_capture()
+    row = capture["rows"][0]
+    row.update(played=False, plate_appearances=None)
+    if problem == "empty":
+        capture["rows"] = []
+    if problem == "unflagged":
+        del row["played"]
+    if problem == "active":
+        row["played"] = True
+    if problem == "mixed":
+        capture["rows"].append(dict(row, player_id="other", played=True, hits=None))
+    if problem == "stat":
+        row["hits"] = 1
+    if problem == "nonfinal":
+        row["is_final"] = False
+    if problem == "availability":
+        capture["manifest"]["available_at"] = START.isoformat()
+    write_game_totals_capture(path, capture)
+    if problem == "digest":
+        row["player_id"] = "different"
+        path.write_text(json.dumps(capture))
+    args = ["--db", str(archive), "import-mlb-game-totals", "--file", str(path),
+            "--fixtures", "--inactivity-only"]
+    for options in ([], ["--validate-only"]):
+        with pytest.raises(SystemExit) as failure:
+            main([*args, *options])
+        assert failure.value.code == 1
+        assert capsys.readouterr().out == ""
+    assert not archive.parent.exists()
+
+
 def outcome_decisions(tmp_path):
     decision = {
         "sport": "NFL", "provider": "nflverse", "dataset": "player_stats",
@@ -579,15 +656,16 @@ def test_opportunity_changes_replay_plate_appearances_at_strict_cutoffs(
     # Retract then restore the player so a missing field has no prior value.
     for version, stamp, row in (
         (1, AVAILABLE, dict(batter, plate_appearances=before)),
-        (2, OBSERVED, dict(batter, played=False)),
+        (2, OBSERVED, dict(batter, played=False, plate_appearances=None)),
         (3, OBSERVED + tick, dict(batter, plate_appearances=after)),
-        (4, OBSERVED + 2 * tick, dict(batter, played=False)),
+        (4, OBSERVED + 2 * tick, dict(batter, played=False, plate_appearances=None)),
     ):
         capture["manifest"].update(version=version, available_at=stamp.isoformat(),
                                    observed_at=stamp.isoformat())
-        capture["rows"] = [row, dict(batter, player_id="teammate")]
+        capture["rows"] = [row]
         write_game_totals_capture(path, capture)
-        assert main([*db, "import-mlb-game-totals", "--file", str(path), "--fixtures"]) == 0
+        options = [] if row["played"] else ["--inactivity-only"]
+        assert main([*db, "import-mlb-game-totals", "--file", str(path), "--fixtures", *options]) == 0
         capsys.readouterr()
 
     decisions = outcome_decisions(tmp_path)

@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter, defaultdict
-from collections.abc import Callable
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -10,7 +9,8 @@ from pathlib import Path
 import sqlite3
 
 from .historical_ingestion import (
-    IngestedSnapshot, MlbGameTotalsAdapter, NbaGameLogAdapter, SourceSnapshot,
+    MlbGameTotalsAdapter, MlbGameTotalsSnapshot, NbaGameLogAdapter, NbaGameLogSnapshot,
+    SourceSnapshot, _number,
 )
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_decision_file import (
@@ -84,29 +84,33 @@ def import_nflverse(
 
 def import_mlb_game_totals(
     *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
+    inactivity_only: bool = False,
 ) -> dict:
     """Validate caller-mapped final box scores and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path, ingest=MlbGameTotalsAdapter().ingest,
-        fixtures=fixtures, validate_only=validate_only,
+        db=db, path=path, adapter=MlbGameTotalsAdapter(),
+        fixtures=fixtures, validate_only=validate_only, inactivity_only=inactivity_only,
     )
 
 
 def import_nba_game_logs(
     *, db: Path, path: Path, fixtures: bool = False, validate_only: bool = False,
+    inactivity_only: bool = False,
 ) -> dict:
     """Validate caller-mapped final game logs and optionally append the snapshot."""
     return _import_game_totals(
-        db=db, path=path, ingest=NbaGameLogAdapter().ingest,
-        fixtures=fixtures, validate_only=validate_only,
+        db=db, path=path, adapter=NbaGameLogAdapter(),
+        fixtures=fixtures, validate_only=validate_only, inactivity_only=inactivity_only,
     )
 
 
 def _import_game_totals(
     *, db: Path, path: Path,
-    ingest: Callable[[SourceSnapshot, list[dict]], IngestedSnapshot],
-    fixtures: bool, validate_only: bool,
+    adapter: MlbGameTotalsAdapter | NbaGameLogAdapter,
+    fixtures: bool, validate_only: bool, inactivity_only: bool,
 ) -> dict:
+    if type(inactivity_only) is not bool:
+        raise ValueError("inactivity_only must be a boolean")
     data = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or not isinstance(data.get("manifest"), dict)
             or not isinstance(data.get("rows"), list) or not data["rows"]):
@@ -114,16 +118,25 @@ def _import_game_totals(
     manifest = SourceSnapshot.from_mapping(data["manifest"])
     if manifest.is_fixture != fixtures:
         raise ValueError("fixture mode must match the snapshot manifest")
-    batch = ingest(manifest, data["rows"])
+    batch = adapter.ingest(manifest, data["rows"])
     observations = batch.observations
-    if not observations:
-        raise ValueError("no player totals to import")
     report = {
         "games": len({row.game_id for row in observations}),
         "observations": len(observations),
         "available_at": manifest.available_at.isoformat(),
         "content_sha256": manifest.content_sha256,
     }
+    if inactivity_only:
+        # An empty observation list alone is not evidence of nonparticipation.
+        if (observations or not isinstance(batch.manifest, (MlbGameTotalsSnapshot, NbaGameLogSnapshot))
+                or any(row.get("played") is not False for row in data["rows"])):
+            raise ValueError("inactivity-only imports require explicit inactivity on every row")
+        if any(_number(row[field], field) != 0 for row in data["rows"]
+               for field in adapter.MARKETS if row.get(field) is not None):
+            raise ValueError("inactivity-only imports cannot contain nonzero statistics")
+        report["inactive_player_games"] = len(batch.manifest.inactive_record_ids)
+    elif not observations:
+        raise ValueError("no player totals to import")
     if validate_only:
         return {"validated": True, **report}
     return {"inserted": PlayerSnapshotStore(db).append(batch.manifest, observations), **report}
@@ -322,6 +335,10 @@ def main(argv=None) -> int:
         importer.add_argument("--file", type=Path, required=True)
         importer.add_argument("--fixtures", action="store_true")
         importer.add_argument(
+            "--inactivity-only", action="store_true",
+            help="Require a correction file containing only explicit played=false rows",
+        )
+        importer.add_argument(
             "--validate-only", action="store_true", help="Check inputs without opening the archive",
         )
     audit = subparsers.add_parser("audit-outcomes", help="Audit outcomes in an existing private archive")
@@ -358,10 +375,12 @@ def main(argv=None) -> int:
         elif args.command == "import-mlb-game-totals":
             result = import_mlb_game_totals(
                 db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
+                inactivity_only=args.inactivity_only,
             )
         elif args.command == "import-nba-game-logs":
             result = import_nba_game_logs(
                 db=args.db, path=args.file, fixtures=args.fixtures, validate_only=args.validate_only,
+                inactivity_only=args.inactivity_only,
             )
         else:
             result = audit_outcomes(
