@@ -482,6 +482,95 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     assert archive.read_bytes() == original
 
 
+def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp_path, capsys):
+    archive = tmp_path / "private" / "players.sqlite3"
+    capture = nba_capture()
+    player, _, bench = capture["rows"]
+    start = datetime.fromisoformat(player["GAME_START"])
+    first = datetime.fromisoformat(capture["manifest"]["available_at"])
+    earlier, later = first + timedelta(minutes=10), first + timedelta(minutes=20)
+    path = tmp_path / "box.json"
+    original = [dict(player, PLAYER_ID=name) for name in ("out", "changed", "same")]
+    revised = [
+        dict(bench, PLAYER_ID="out", played=False),
+        dict(player, PLAYER_ID="changed", PTS=0),
+        dict(player, PLAYER_ID="same", MIN=30),
+        dict(player, PLAYER_ID="in"),
+        dict(player, PLAYER_ID="conflict", GAME_ID="other"),
+    ]
+    for version, (stamp, rows) in enumerate((
+        (first, original), (earlier, revised), (later, original),
+    ), start=1):
+        capture["manifest"].update(version=version, available_at=stamp.isoformat())
+        capture["rows"] = rows
+        write_game_totals_capture(path, capture)
+        assert main(["--db", str(archive), "import-nba-game-logs", "--file", str(path), "--fixtures"]) == 0
+        capsys.readouterr()
+
+    decisions = tmp_path / "decisions.json"
+    template = dict(
+        sport="NBA", provider="nba_stats", dataset="player_game_logs", market="points",
+        game_id=f"nba:nba_stats:game:{player['GAME_ID']}", target_start=start.isoformat(),
+        as_of=(start - timedelta(minutes=5)).isoformat(), is_fixture=True,
+        schedule_available_at=(start - timedelta(hours=1)).isoformat(),
+        schedule_evidence="fixture://decision-schedule",
+    )
+    selected = [dict(template, player_id=f"nba:nba_stats:player:{name}")
+                for name in ("changed", "same", "out", "in", "absent")]
+    selected.append(dict(template, player_id="nba:nba_stats:player:conflict",
+                         game_id="nba:nba_stats:game:other",
+                         target_start=(start + timedelta(minutes=1)).isoformat()))
+    decisions.write_text(json.dumps(selected))
+    args = ["--db", str(archive), "audit-outcomes", "--decisions", str(decisions),
+            "--labels-as-of", later.isoformat(), "--earlier-labels-as-of", earlier.isoformat(),
+            "--fixtures", "--by-month", "--fingerprint-archive"]
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert "nba:nba_stats" not in output
+    report = json.loads(output)
+    counts = {"matched_to_missing": 1, "missing_to_matched": 1, "missing_both": 1,
+              "changed_value": 1, "unchanged_value": 1, "conflict_at_either_cutoff": 1}
+    assert report["matched_outcomes"] == 3
+    assert report["label_changes"] == counts
+    assert report["earlier_labels_as_of"] == earlier.isoformat()
+    assert report["by_month"][0]["label_changes"] == counts
+    assert sum(counts.values()) == report["decisions"]
+
+
+def test_label_changes_use_decision_month_and_respect_empty_windows(tmp_path, capsys):
+    assert main(argv(tmp_path)) == 0
+    capsys.readouterr()
+    args = ["--db", str(tmp_path / "private" / "players.sqlite3"), "audit-outcomes",
+            "--decisions", str(outcome_decisions(tmp_path)), "--fixtures", "--by-month",
+            "--labels-as-of", OBSERVED.isoformat(), "--earlier-labels-as-of", AVAILABLE.isoformat()]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    october, november = report["by_month"]
+    assert october["label_changes"]["missing_to_matched"] == 1
+    assert november["label_changes"]["missing_both"] == 1
+    assert report["label_changes"]["matched_to_missing"] == 0
+    for row in (october, november):
+        assert sum(row["label_changes"].values()) == row["decisions"] == 1
+    assert main([*args, "--decision-start", (START + timedelta(hours=1)).isoformat(),
+                 "--decision-end", AVAILABLE.isoformat()]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["by_month"] == []
+    assert sum(empty["label_changes"].values()) == empty["decisions"] == 0
+
+
+@pytest.mark.parametrize("earlier", [OBSERVED, OBSERVED + timedelta(seconds=1), START])
+def test_label_comparison_requires_ordered_cutoffs_after_decisions(tmp_path, capsys, earlier):
+    assert main(argv(tmp_path)) == 0
+    capsys.readouterr()
+    args = ["--db", str(tmp_path / "private" / "players.sqlite3"), "audit-outcomes",
+            "--decisions", str(outcome_decisions(tmp_path)), "--fixtures",
+            "--labels-as-of", OBSERVED.isoformat(), "--earlier-labels-as-of", earlier.isoformat()]
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+
+
 def test_outcome_archive_fingerprint_detects_visible_revisions_only(tmp_path, capsys):
     import_args = argv(tmp_path)
     assert main(import_args) == 0
