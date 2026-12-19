@@ -318,6 +318,19 @@ An opportunity change alone leaves that value unchanged. The comparison
 measures net changes between views. It cannot identify every intermediate
 revision or establish why an outcome disappeared.
 
+With both cutoffs, add `--opportunity-changes` to compare the denominator for
+each outcome matched at both cutoffs. For example, a minutes correction can
+change points per minute even when the point total stays the same. This
+option works with or without `--line-transitions` and needs no lines on its own.
+
+`opportunity_changes` counts transitions between `missing`, `zero` and
+`positive` (for example, `missing_to_zero`). When both values are positive,
+the report distinguishes `positive_increased`, `positive_decreased` and
+`positive_unchanged`. Markets with no denominator, such as passing attempts,
+count as `not_required`. Counts sum to `changed_value` plus `unchanged_value`
+overall and in each requested UTC decision month. These are net changes
+between archive views. They do not change pregame features or eligibility.
+
 With both cutoffs, add `--line-transitions` to classify each matched pair
 against the same predeclared numeric `line`. Supply a finite line on every
 decision, including those outside the selected window. The report includes
