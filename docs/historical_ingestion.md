@@ -139,7 +139,9 @@ python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
 ```
 
 Omit `--validate-only` to append the validated records. Exact retries are
-idempotent. Each import needs at least one observation. Add `--fixtures`
+idempotent. By default each import needs at least one observation. For a
+file containing only explicit nonparticipants, see [inactivity-only
+corrections](#inactivity-only-corrections). Add `--fixtures`
 only for an explicitly marked fixture manifest. The CLI works with local
 files and makes no provider requests.
 
@@ -165,7 +167,7 @@ For versioned imports, the CLI uses `batch = MlbGameTotalsAdapter().ingest(manif
 and stores `batch.manifest` with `batch.observations`. The statistics-only
 `normalize` method omits correction evidence. All rows, including inactive
 players, require a consistent start per game strictly before availability.
-The CLI still requires at least one statistic in the import.
+The CLI requires at least one statistic unless `--inactivity-only` is set.
 
 An explicit `played=false` retracts prior batting and pitching totals for
 that provider, game and player at cutoffs strictly after the revision became
@@ -198,6 +200,23 @@ snapshot. An exact retry reports `inserted: false`. The store checks version
 and availability ordering at import. The command reports the number of games
 with stored observations, the observation count, availability and the digest.
 Add `--fixtures` only for a manifest explicitly marked as a fixture.
+
+## Inactivity-only corrections
+
+For a verified final NBA or MLB correction containing only nonparticipants,
+use `--inactivity-only` on `import-nba-game-logs` or `import-mlb-game-totals`.
+This allows a correction without a teammate's statistics. Supply the original
+player and game IDs, the game start and a new version with the correction's
+own availability evidence. Every row must explicitly set `played` to JSON
+`false`. Supply zero NBA minutes. Other supported statistics must be absent,
+null or zero. Empty files and mixed participation fail in this mode.
+
+Use `--validate-only` to check the file without opening the archive. Omit it
+to append the correction. The report counts unique supplied player-game IDs
+in `inactive_player_games`, even if no prior record exists. Both `games` and
+`observations` are zero because the file contributes no statistics. Earlier
+totals remain visible at the exact availability cutoff. Only later views
+apply the retraction, leaving unrelated player-games untouched.
 
 ## Timestamped nflverse weekly release assets
 
