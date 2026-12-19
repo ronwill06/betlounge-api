@@ -318,6 +318,21 @@ An opportunity change alone leaves that value unchanged. The comparison
 measures net changes between views. It cannot identify every intermediate
 revision or establish why an outcome disappeared.
 
+With both cutoffs, add `--line-transitions` to classify each matched pair
+against the same predeclared numeric `line`. Supply a finite line on every
+decision, including those outside the selected window. The report includes
+the full decision file's `decisions_sha256`. Use `--expected-decisions-sha256`
+with a digest recorded before evaluation to reject changes to those inputs.
+A digest computed during the audit cannot establish when the lines were known.
+
+`line_transitions` counts all nine combinations of `over`, `equal` and
+`under` from earlier to later, overall and by UTC decision month when
+requested. For example, `over_to_equal` counts outcomes revised from above
+the line to exactly the line. The nine counts sum to `changed_value` plus
+`unchanged_value` in `label_changes`. Missing or conflicting outcomes at
+either cutoff are excluded. These comparisons describe revisions only.
+They do not establish settlement, price availability or returns.
+
 Use `--decision-start` and `--decision-end` with the full decision list
 to audit a holdout. The start is inclusive, the end is exclusive, and the
 end must be at or before the label cutoff. Windows that split a game's
