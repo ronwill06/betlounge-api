@@ -269,6 +269,13 @@ inactive players. Only participants contribute observations when the flag
 is supplied. Without this column, the existing mapping is unchanged.
 Zero targets or yards alone cannot establish nonparticipation.
 
+For participating rows, supplied `attempts`, `carries` and `targets` must be
+nonnegative whole numbers that the archive can store exactly. Both validation
+modes and import reject the entire batch before opening the archive if a
+count is invalid. For example, `2.0` is valid and `1.5` is invalid. Empty CSV
+fields remain missing, explicit zeroes are recorded and yardage can be
+negative. This check does not revalidate previously stored snapshots.
+
 An explicit `played=false` in a new weekly import retracts every earlier
 market for that player and game only for cutoffs strictly after the
 release's `available_at`. Earlier views and stored versions stay intact.

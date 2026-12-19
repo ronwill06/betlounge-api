@@ -290,13 +290,42 @@ def test_by_market_without_validation_never_writes(tmp_path, capsys, sport):
     assert not (tmp_path / "private").exists()
 
 
-def test_by_market_rejects_negative_opportunities(tmp_path, capsys):
-    payload = b"game_id,player_id,receiving_yards,targets\ng1,p1,12,-1\n"
+@pytest.mark.parametrize("options", [(), ("--validate-only",), ("--validate-only", "--by-market")])
+@pytest.mark.parametrize("field,value", [
+    ("targets", "-1"), ("carries", "1.5"), ("attempts", "-2"),
+    ("targets", "1.0000000000000001"),
+])
+def test_nfl_invalid_opportunity_counts_reject_entire_batch(tmp_path, capsys, options, field, value):
+    payload = (
+        f"game_id,player_id,{field}\ng1,p1,3\ng1,p2,{value}\n"
+    ).encode()
     with pytest.raises(SystemExit) as failure:
-        main(argv(tmp_path, "--by-market", "--validate-only", payload=payload))
+        main(argv(tmp_path, *options, payload=payload))
     assert failure.value.code == 1
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Player-data import failed. Check the private files and input schema.\n"
     assert not (tmp_path / "private").exists()
+
+
+def test_nfl_opportunity_counts_preserve_zero_missing_and_signed_yards(tmp_path, capsys):
+    payload = (
+        b"game_id,player_id,played,attempts,carries,targets,rushing_yards\n"
+        b"g1,p1,true,0,2.0,,-4\n"
+        b"g1,bench,false,0,0,0,0\n"
+    )
+    args = argv(tmp_path, payload=payload)
+    assert main([*args, "--validate-only", "--by-market"]) == 0
+    markets = json.loads(capsys.readouterr().out)["by_market"]
+    assert markets["rushing_yards"]["positive_opportunities"] == 1
+    assert main(args) == 0
+    rows = PlayerSnapshotStore(tmp_path / "private" / "players.sqlite3").point_in_time(
+        provider="nflverse", dataset="player_stats", as_of=OBSERVED, include_fixtures=True,
+    )
+    assert len(rows) == 3
+    assert {row.market: row.value for row in rows} == {
+        "passing_attempts": 0, "rushing_attempts": 2, "rushing_yards": -4,
+    }
 
 
 def test_mlb_game_totals_cli_validates_and_appends_frozen_revisions(tmp_path, capsys):
