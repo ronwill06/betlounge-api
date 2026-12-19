@@ -9,8 +9,7 @@ from random import Random
 from statistics import mean
 from typing import Iterable, Mapping
 
-from .player_prop_dataset import PlayerDecision, PlayerOutcomeMatch, _utc, audit_player_outcome_coverage
-from .player_prop_features import OPPORTUNITY
+from .player_prop_dataset import PlayerDecision, _utc, audit_player_outcome_coverage
 from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_prop_threshold_walk_forward import validate_market_schedule
 from .player_prop_thresholds import OUTCOMES, PRIOR_WEIGHT, _outcome
@@ -210,14 +209,6 @@ class JointLabelCount:
     forecasted: int
 
 
-def _opportunity_status(match: PlayerOutcomeMatch) -> str:
-    if OPPORTUNITY[match.decision.sport][match.decision.market] is None:
-        return "not_required"
-    if match.opportunity is None:
-        return "missing"
-    return "zero" if match.opportunity.value == 0 else "positive"
-
-
 def _label_coverage(rows: Iterable[JointLabelCount]) -> tuple[JointLabelCount, ...]:
     games, forecasted = Counter(), Counter()
     for row in rows:
@@ -395,7 +386,7 @@ def evaluate_joint_thresholds(
             # Postgame opportunities describe label coverage only, never forecast eligibility.
             first_match, second_match = matches[a], matches[b]
             opportunities.append(JointLabelCount(
-                _opportunity_status(first_match), _opportunity_status(second_match),
+                first_match.opportunity_status, second_match.opportunity_status,
                 1, int(history is not None),
             ))
             if history is not None:

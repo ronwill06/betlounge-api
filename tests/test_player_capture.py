@@ -541,6 +541,90 @@ def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp
     assert report["by_month"][0]["label_changes"] == counts
     assert sum(counts.values()) == report["decisions"]
     assert "line_transitions" not in report
+    assert "opportunity_changes" not in report
+
+
+def test_opportunity_changes_separate_minutes_from_points_and_line_revisions(tmp_path, capsys):
+    args, path, rows, _ = frozen_outcome_inputs(tmp_path, capsys)
+    path.write_text(json.dumps([dict(row, line=26.5) for row in rows]))
+    assert main([*args, "--opportunity-changes", "--line-transitions"]) == 0
+    output = capsys.readouterr().out
+    assert "nba:nba_stats" not in output
+    report = json.loads(output)
+    counts = report["opportunity_changes"]
+    # One player kept 27 points but went from 35 to 30 minutes. The other
+    # crossed the line with unchanged minutes. Missing/conflicted pairs stay out.
+    assert counts["positive_decreased"] == counts["positive_unchanged"] == 1
+    assert sum(counts.values()) == 2
+    assert report["by_month"][0]["opportunity_changes"] == counts
+    assert report["line_transitions"]["over_to_over"] == 1
+    assert report["line_transitions"]["over_to_under"] == 1
+
+
+@pytest.mark.parametrize("before,after,field", [
+    (None, None, "missing_to_missing"), (None, 0, "missing_to_zero"),
+    (None, 4, "missing_to_positive"), (0, None, "zero_to_missing"),
+    (0, 0, "zero_to_zero"), (0, 4, "zero_to_positive"),
+    (4, None, "positive_to_missing"), (4, 0, "positive_to_zero"),
+    (4, 5, "positive_increased"),
+])
+def test_opportunity_changes_replay_plate_appearances_at_strict_cutoffs(
+    tmp_path, capsys, before, after, field,
+):
+    db = ["--db", str(tmp_path / "private" / "players.sqlite3")]
+    path = tmp_path / "capture.json"
+    capture = mlb_capture()
+    batter = capture["rows"][0]
+    tick = timedelta(microseconds=1)
+    # Retract then restore the player so a missing field has no prior value.
+    for version, stamp, row in (
+        (1, AVAILABLE, dict(batter, plate_appearances=before)),
+        (2, OBSERVED, dict(batter, played=False)),
+        (3, OBSERVED + tick, dict(batter, plate_appearances=after)),
+        (4, OBSERVED + 2 * tick, dict(batter, played=False)),
+    ):
+        capture["manifest"].update(version=version, available_at=stamp.isoformat(),
+                                   observed_at=stamp.isoformat())
+        capture["rows"] = [row, dict(batter, player_id="teammate")]
+        write_game_totals_capture(path, capture)
+        assert main([*db, "import-mlb-game-totals", "--file", str(path), "--fixtures"]) == 0
+        capsys.readouterr()
+
+    decisions = outcome_decisions(tmp_path)
+    template = json.loads(decisions.read_text())[0]
+    decisions.write_text(json.dumps([dict(
+        template, sport="MLB", provider="fixture_box_scores", dataset=MlbGameTotalsAdapter.DATASET,
+        market="hits", game_id="mlb:fixture_box_scores:game:doubleheader-2",
+        player_id="mlb:fixture_box_scores:player:batter",
+    )]))
+    assert main([*db, "audit-outcomes", "--decisions", str(decisions), "--fixtures",
+                 "--earlier-labels-as-of", OBSERVED.isoformat(), "--opportunity-changes",
+                 "--labels-as-of", (OBSERVED + 2 * tick).isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["label_changes"]["unchanged_value"] == 1
+    assert report["opportunity_changes"][field] == sum(report["opportunity_changes"].values()) == 1
+
+
+def test_opportunity_changes_require_two_cutoffs_and_distinguish_attempts_market(tmp_path, capsys):
+    assert main(argv(tmp_path)) == 0
+    capsys.readouterr()
+    path = outcome_decisions(tmp_path)
+    rows = [dict(row, market="passing_attempts") for row in json.loads(path.read_text())]
+    path.write_text(json.dumps(rows))
+    args = ["--db", str(tmp_path / "private" / "players.sqlite3"), "audit-outcomes",
+            "--decisions", str(path), "--fixtures", "--by-month", "--opportunity-changes",
+            "--labels-as-of", OBSERVED.isoformat()]
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
+    earlier = AVAILABLE + timedelta(seconds=1)
+    assert main([*args, "--earlier-labels-as-of", earlier.isoformat()]) == 0
+    report = json.loads(capsys.readouterr().out)
+    october, november = report["by_month"]
+    assert report["opportunity_changes"]["not_required"] == 1
+    assert october["opportunity_changes"] == report["opportunity_changes"]
+    assert sum(november["opportunity_changes"].values()) == 0
 
 
 @pytest.mark.parametrize("line,revised,transition", [

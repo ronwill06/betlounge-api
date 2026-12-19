@@ -166,6 +166,14 @@ class PlayerOutcomeMatch:
     outcome: NormalizedObservation
     opportunity: NormalizedObservation | None
 
+    @property
+    def opportunity_status(self) -> str:
+        if OPPORTUNITY[self.decision.sport][self.decision.market] is None:
+            return "not_required"
+        if self.opportunity is None:
+            return "missing"
+        return "zero" if self.opportunity.value == 0 else "positive"
+
 
 @dataclass(frozen=True)
 class PlayerOutcomeCoverage:

@@ -164,6 +164,36 @@ def _line_transitions(
     return groups
 
 
+def _opportunity_changes(
+    earlier: PlayerOutcomeCoverage, later: PlayerOutcomeCoverage,
+) -> dict[str, set[tuple[str, str]]]:
+    """Compare denominators only where the outcome matched at both cutoffs."""
+    states = ("missing", "zero", "positive")
+    groups = {f"{a}_to_{b}": set() for a in states for b in states
+              if (a, b) != ("positive", "positive")}
+    groups.update(not_required=set(), positive_increased=set(),
+                  positive_decreased=set(), positive_unchanged=set())
+    before = {m.decision: m for m in earlier.matched}
+    for match in later.matched:
+        prior = before.get(match.decision)
+        if prior is None:
+            continue
+        start, end = prior.opportunity_status, match.opportunity_status
+        if start == "not_required":
+            field = "not_required"
+        elif start == end == "positive":
+            old, new = prior.opportunity.value, match.opportunity.value
+            field = "positive_unchanged"
+            if new > old:
+                field = "positive_increased"
+            elif new < old:
+                field = "positive_decreased"
+        else:
+            field = f"{start}_to_{end}"
+        groups[field].add(match.decision.key)
+    return groups
+
+
 def audit_outcomes(
     *, db: Path, path: Path, labels_as_of: datetime,
     include_fixtures: bool, by_month: bool = False,
@@ -171,10 +201,13 @@ def audit_outcomes(
     expected_decisions_sha256: str | None = None,
     fingerprint_archive: bool = False, expected_archive_sha256: str | None = None,
     earlier_labels_as_of: datetime | None = None, line_transitions: bool = False,
+    opportunity_changes: bool = False,
 ) -> dict:
     """Report frozen outcome coverage for an explicit decision universe."""
     if line_transitions and earlier_labels_as_of is None:
         raise ValueError("line transitions require two label cutoffs")
+    if opportunity_changes and earlier_labels_as_of is None:
+        raise ValueError("opportunity changes require two label cutoffs")
     rows = json.loads(path.read_text(encoding="utf-8"))
     decisions, lines = parse_decisions_with_lines(
         rows, require_lines=line_transitions or expected_decisions_sha256 is not None,
@@ -230,6 +263,8 @@ def audit_outcomes(
     if earlier is not None:
         report["earlier_labels_as_of"] = earlier.labels_as_of.isoformat()
         breakdowns["label_changes"] = _label_changes(earlier, coverage)
+        if opportunity_changes:
+            breakdowns["opportunity_changes"] = _opportunity_changes(earlier, coverage)
         if line_transitions:
             breakdowns["line_transitions"] = _line_transitions(earlier, coverage, lines)
     for name, groups in breakdowns.items():
@@ -296,6 +331,8 @@ def main(argv=None) -> int:
                        help="Compare outcomes against an earlier cutoff after all selected decisions")
     audit.add_argument("--line-transitions", action="store_true",
                        help="Compare over/equal/under at both cutoffs using a line on every decision")
+    audit.add_argument("--opportunity-changes", action="store_true",
+                       help="Compare opportunity counts for outcomes matched at both label cutoffs")
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
@@ -330,6 +367,7 @@ def main(argv=None) -> int:
             result = audit_outcomes(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
                 earlier_labels_as_of=args.earlier_labels_as_of, line_transitions=args.line_transitions,
+                opportunity_changes=args.opportunity_changes,
                 include_fixtures=args.fixtures, by_month=args.by_month,
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,
