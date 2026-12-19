@@ -17,9 +17,10 @@ from .player_decision_file import (
     DecisionDigestMismatchError, instant, parse_decisions_with_lines, verify_decision_digest,
 )
 from .player_prop_dataset import (
-    PlayerOutcomeCoverage, SplitDecisionWindowError, _validate_decisions,
+    PlayerDecision, PlayerOutcomeCoverage, SplitDecisionWindowError, _validate_decisions,
     audit_player_outcome_coverage, audit_player_outcome_pair, select_decision_window,
 )
+from .player_prop_thresholds import OUTCOMES, _outcome
 from .player_snapshot_store import PlayerSnapshotStore
 
 
@@ -146,21 +147,41 @@ def _label_changes(earlier: PlayerOutcomeCoverage, later: PlayerOutcomeCoverage)
     }
 
 
+def _line_transitions(
+    earlier: PlayerOutcomeCoverage, later: PlayerOutcomeCoverage, lines: dict[PlayerDecision, float],
+) -> dict[str, set[tuple[str, str]]]:
+    """Group only matched pairs using the same decision line at both cutoffs."""
+    groups = {f"{a}_to_{b}": set() for a in OUTCOMES for b in OUTCOMES}
+    before = {m.decision: m.outcome.value for m in earlier.matched}
+    for match in later.matched:
+        decision = match.decision
+        if decision not in before:
+            continue
+        line = lines[decision]
+        start = _outcome(before[decision], line)
+        end = _outcome(match.outcome.value, line)
+        groups[f"{start}_to_{end}"].add(decision.key)
+    return groups
+
+
 def audit_outcomes(
     *, db: Path, path: Path, labels_as_of: datetime,
     include_fixtures: bool, by_month: bool = False,
     decision_start: datetime | None = None, decision_end: datetime | None = None,
     expected_decisions_sha256: str | None = None,
     fingerprint_archive: bool = False, expected_archive_sha256: str | None = None,
-    earlier_labels_as_of: datetime | None = None,
+    earlier_labels_as_of: datetime | None = None, line_transitions: bool = False,
 ) -> dict:
     """Report frozen outcome coverage for an explicit decision universe."""
+    if line_transitions and earlier_labels_as_of is None:
+        raise ValueError("line transitions require two label cutoffs")
     rows = json.loads(path.read_text(encoding="utf-8"))
     decisions, lines = parse_decisions_with_lines(
-        rows, require_lines=expected_decisions_sha256 is not None,
+        rows, require_lines=line_transitions or expected_decisions_sha256 is not None,
     )
-    verify_decision_digest(
+    decisions_sha256 = verify_decision_digest(
         decisions, lines, expected=expected_decisions_sha256, include_fixtures=include_fixtures,
+        fingerprint=line_transitions,
     )
     if decision_start is not None or decision_end is not None:
         _validate_decisions(decisions, include_fixtures=include_fixtures)
@@ -205,13 +226,16 @@ def audit_outcomes(
         "missing_opportunities": len(coverage.missing_opportunity_keys),
         "zero_opportunities": len(coverage.zero_opportunity_keys),
     }
-    changes = {}
+    breakdowns = {}
     if earlier is not None:
-        changes = _label_changes(earlier, coverage)
         report["earlier_labels_as_of"] = earlier.labels_as_of.isoformat()
-        report["label_changes"] = {name: len(keys) for name, keys in changes.items()}
-    if expected_decisions_sha256 is not None:
-        report["decisions_sha256"] = expected_decisions_sha256
+        breakdowns["label_changes"] = _label_changes(earlier, coverage)
+        if line_transitions:
+            breakdowns["line_transitions"] = _line_transitions(earlier, coverage, lines)
+    for name, groups in breakdowns.items():
+        report[name] = {field: len(keys) for field, keys in groups.items()}
+    if decisions_sha256 is not None:
+        report["decisions_sha256"] = decisions_sha256
     if archive_sha256 is not None:
         report["archive_sha256"] = archive_sha256
     if window is not None:
@@ -235,11 +259,11 @@ def audit_outcomes(
             {"month": month, **{field: counts[month][field] for field in cohorts}}
             for month in sorted(counts)
         ]
-        if changes:
+        for name, groups in breakdowns.items():
             monthly = {field: Counter(months[key] for key in keys)
-                       for field, keys in changes.items()}
+                       for field, keys in groups.items()}
             for row in report["by_month"]:
-                row["label_changes"] = {
+                row[name] = {
                     field: values[row["month"]] for field, values in monthly.items()
                 }
     return report
@@ -270,6 +294,8 @@ def main(argv=None) -> int:
     audit.add_argument("--labels-as-of", type=instant, required=True)
     audit.add_argument("--earlier-labels-as-of", type=instant,
                        help="Compare outcomes against an earlier cutoff after all selected decisions")
+    audit.add_argument("--line-transitions", action="store_true",
+                       help="Compare over/equal/under at both cutoffs using a line on every decision")
     audit.add_argument("--fixtures", action="store_true")
     audit.add_argument("--by-month", action="store_true", help="Break down coverage by UTC decision month")
     audit.add_argument("--decision-start", type=instant, help="Inclusive start of the decision window")
@@ -303,7 +329,7 @@ def main(argv=None) -> int:
         else:
             result = audit_outcomes(
                 db=args.db, path=args.decisions, labels_as_of=args.labels_as_of,
-                earlier_labels_as_of=args.earlier_labels_as_of,
+                earlier_labels_as_of=args.earlier_labels_as_of, line_transitions=args.line_transitions,
                 include_fixtures=args.fixtures, by_month=args.by_month,
                 decision_start=args.decision_start, decision_end=args.decision_end,
                 expected_decisions_sha256=args.expected_decisions_sha256,

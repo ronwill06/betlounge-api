@@ -482,7 +482,7 @@ def test_cli_audits_frozen_player_outcomes_without_printing_identifiers(tmp_path
     assert archive.read_bytes() == original
 
 
-def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp_path, capsys):
+def frozen_outcome_inputs(tmp_path, capsys, revised_points=0):
     archive = tmp_path / "private" / "players.sqlite3"
     capture = nba_capture()
     player, _, bench = capture["rows"]
@@ -493,7 +493,7 @@ def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp
     original = [dict(player, PLAYER_ID=name) for name in ("out", "changed", "same")]
     revised = [
         dict(bench, PLAYER_ID="out", played=False),
-        dict(player, PLAYER_ID="changed", PTS=0),
+        dict(player, PLAYER_ID="changed", PTS=revised_points),
         dict(player, PLAYER_ID="same", MIN=30),
         dict(player, PLAYER_ID="in"),
         dict(player, PLAYER_ID="conflict", GAME_ID="other"),
@@ -524,6 +524,11 @@ def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp
     args = ["--db", str(archive), "audit-outcomes", "--decisions", str(decisions),
             "--labels-as-of", later.isoformat(), "--earlier-labels-as-of", earlier.isoformat(),
             "--fixtures", "--by-month", "--fingerprint-archive"]
+    return args, decisions, selected, earlier
+
+
+def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp_path, capsys):
+    args, _, _, earlier = frozen_outcome_inputs(tmp_path, capsys)
     assert main(args) == 0
     output = capsys.readouterr().out
     assert "nba:nba_stats" not in output
@@ -535,6 +540,67 @@ def test_compare_frozen_outcomes_counts_changes_even_when_coverage_is_stable(tmp
     assert report["earlier_labels_as_of"] == earlier.isoformat()
     assert report["by_month"][0]["label_changes"] == counts
     assert sum(counts.values()) == report["decisions"]
+    assert "line_transitions" not in report
+
+
+@pytest.mark.parametrize("line,revised,transition", [
+    (26.5, 0, "over_to_under"), (0, 0, "over_to_equal"), (26, 28, "over_to_over"),
+    (27, 0, "equal_to_under"), (27, 28, "equal_to_over"),
+    (27.5, 28, "under_to_over"), (28, 28, "under_to_equal"), (28, 0, "under_to_under"),
+])
+def test_line_transitions_use_original_lines_only_for_paired_outcomes(
+    tmp_path, capsys, line, revised, transition,
+):
+    args, path, rows, _ = frozen_outcome_inputs(tmp_path, capsys, revised)
+    for row in rows:
+        row["line"] = line if row["player_id"].endswith(":changed") else 27
+    path.write_text(json.dumps(rows[::-1]))
+    assert main([*args, "--line-transitions"]) == 0
+    output = capsys.readouterr().out
+    assert "nba:nba_stats" not in output
+    report = json.loads(output)
+    counts = report["line_transitions"]
+    assert len(counts) == 9
+    assert counts[transition] == counts["equal_to_equal"] == 1
+    assert sum(counts.values()) == 2
+    assert report["label_changes"]["changed_value"] == 1
+    assert report["by_month"][0]["line_transitions"] == counts
+    assert len(report["decisions_sha256"]) == 64
+
+
+def test_line_transitions_verify_full_file_before_window_selection(tmp_path, capsys):
+    assert main(argv(tmp_path)) == 0
+    capsys.readouterr()
+    path = outcome_decisions(tmp_path)
+    rows = json.loads(path.read_text())
+    rows[0]["line"] = 250
+    rows[1]["line"] = 275.5
+    path.write_text(json.dumps(rows))
+    args = ["--db", str(tmp_path / "private" / "players.sqlite3"), "audit-outcomes",
+            "--decisions", str(path), "--fixtures", "--by-month", "--line-transitions",
+            "--labels-as-of", OBSERVED.isoformat(), "--decision-start", rows[0]["as_of"],
+            "--decision-end", START.isoformat()]
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    capsys.readouterr()
+    args.extend(["--earlier-labels-as-of", AVAILABLE.isoformat()])
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["label_changes"]["missing_to_matched"] == 1
+    assert sum(report["line_transitions"].values()) == 0
+    assert report["by_month"][0]["line_transitions"] == report["line_transitions"]
+    rows[1]["line"] = 274.5
+    path.write_text(json.dumps(rows))
+    with pytest.raises(SystemExit):
+        main([*args, "--expected-decisions-sha256", report["decisions_sha256"]])
+    assert "expected digest" in capsys.readouterr().err
+    del rows[1]["line"]
+    path.write_text(json.dumps(rows))
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    assert capsys.readouterr().out == ""
 
 
 def test_label_changes_use_decision_month_and_respect_empty_windows(tmp_path, capsys):
