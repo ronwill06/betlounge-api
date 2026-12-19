@@ -283,15 +283,30 @@ python -m app.player_capture --db ~/.betlounge-private/player_stats.sqlite3 \
   --asset ~/.betlounge-private/stats_player_week_2026.csv \
   --asset-id GITHUB_ASSET_ID \
   --schedules ~/.betlounge-private/nfl-game-starts.json \
-  --observed-at 2026-12-11T10:03:05Z --version 1
+  --observed-at 2026-12-11T10:03:05Z --version 1 --validate-only
 ```
 
-The command performs no network calls. It checks the GitHub asset metadata,
-size and digest, normalizes only the explicitly listed games, and appends one
-immutable version to the private player ledger. Its JSON result reports the
-asset and schedule-file digests, availability time, observations, excluded
-missing player IDs and whether a new version was inserted. It prints no rows,
-credentials or local paths. An exact retry is reported as already stored.
+With `--validate-only`, the command checks the release, schedule, asset and
+normalized batch in memory without opening or creating the archive. The
+report replaces `inserted` with `validated` and adds two counts.
+
+- `games_with_observations` counts requested games with at least one
+  normalized statistic. Compare this with `games` (requested games).
+  Explicit zeroes count. Blank fields do not.
+- `inactive_player_games` counts distinct identified player-game records
+  marked inactive in the selected games. Some may have no prior statistics
+  in the archive.
+
+Validation can succeed with incomplete stat coverage. To import the same
+inputs, rerun without `--validate-only`. Only the actual write checks
+version conflicts and availability ordering against existing snapshots.
+
+Both modes run offline. They check the GitHub asset metadata, size and digest
+and normalize only the explicitly listed games. Both report the asset and
+schedule-file digests, availability time, observation count and number of
+rows excluded for missing player IDs. They print no rows, credentials or
+local paths. Import appends one immutable version to the private player
+ledger. An exact retry reports `inserted: false`.
 
 The schedule file's source and review time are operator evidence. Its digest
 lets an evaluation record the exact file used, while the player ledger does

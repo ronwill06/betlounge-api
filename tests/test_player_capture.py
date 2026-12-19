@@ -20,9 +20,9 @@ ASSET_ID = 123
 CSV = b"game_id,player_id,passing_yards,attempts\ng1,p1,250,35\n"
 
 
-def inputs(tmp_path):
+def inputs(tmp_path, payload=CSV):
     asset = tmp_path / "stats.csv"
-    asset.write_bytes(CSV)
+    asset.write_bytes(payload)
     release = {
         "tag_name": "stats_player", "draft": False, "prerelease": False,
         "published_at": (START - timedelta(days=1)).isoformat(),
@@ -30,7 +30,7 @@ def inputs(tmp_path):
             "id": ASSET_ID, "name": "stats_player_week_2026.csv",
             "url": f"{RELEASE_API}/assets/{ASSET_ID}", "state": "uploaded",
             "created_at": AVAILABLE.isoformat(), "updated_at": AVAILABLE.isoformat(),
-            "size": len(CSV), "digest": f"sha256:{sha256(CSV).hexdigest()}",
+            "size": len(payload), "digest": f"sha256:{sha256(payload).hexdigest()}",
         }],
     }
     metadata = tmp_path / "release.json"
@@ -43,8 +43,8 @@ def inputs(tmp_path):
     return asset, metadata, schedule
 
 
-def argv(tmp_path, *extra):
-    asset, metadata, schedule = inputs(tmp_path)
+def argv(tmp_path, *extra, payload=CSV):
+    asset, metadata, schedule = inputs(tmp_path, payload)
     return [
         "--db", str(tmp_path / "private" / "players.sqlite3"),
         "import-nflverse-weekly", "--release-metadata", str(metadata),
@@ -73,6 +73,81 @@ def test_cli_imports_verified_asset_and_reports_auditable_digests(tmp_path, caps
     assert {row.market: row.value for row in rows} == {
         "passing_yards": 250, "passing_attempts": 35,
     }
+
+
+def test_nfl_validate_only_checks_participation_without_opening_store(tmp_path, capsys, monkeypatch):
+    payload = (b"game_id,player_id,played,targets\n"
+               b"g1,receiver,true,0\ng1,bench,false,0\ng1,bench,false,0\n"
+               b"g1,,true,3\ng2,other,true,5\n")
+    args = argv(tmp_path, payload=payload)
+    with monkeypatch.context() as patch:
+        patch.setattr("app.player_capture.PlayerSnapshotStore",
+                      lambda *a, **kw: pytest.fail("validation opened the archive"))
+        assert main([*args, "--validate-only"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview == {
+        "validated": True, "games": 1, "games_with_observations": 1,
+        "observations": 1, "inactive_player_games": 1, "missing_player_id_rows": 1,
+        "available_at": AVAILABLE.isoformat(), "asset_sha256": sha256(payload).hexdigest(),
+        "schedule_sha256": sha256((tmp_path / "schedule.json").read_bytes()).hexdigest(),
+    }
+    assert not (tmp_path / "private").exists()
+    assert main(args) == 0
+    stored = json.loads(capsys.readouterr().out)
+    assert stored.pop("inserted") is True
+    assert stored.items() <= preview.items()
+
+
+def test_nfl_validate_only_distinguishes_requested_games_from_stat_coverage(tmp_path, capsys):
+    args = argv(tmp_path, "--validate-only", payload=b"game_id,player_id,targets\ng1,p1,\n")
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["games"] == 1
+    assert report["games_with_observations"] == report["observations"] == 0
+    assert report["inactive_player_games"] == 0
+    assert not (tmp_path / "private").exists()
+
+
+def test_nfl_validate_only_leaves_version_conflicts_to_the_archive(tmp_path, capsys):
+    assert main(argv(tmp_path)) == 0
+    capsys.readouterr()
+    revised = argv(tmp_path, payload=CSV.replace(b"250", b"251"))
+    assert main([*revised, "--validate-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["validated"] is True
+    with pytest.raises(SystemExit) as failure:
+        main(revised)
+    assert failure.value.code == 1
+    capsys.readouterr()
+    assert main(argv(tmp_path)) == 0
+    assert json.loads(capsys.readouterr().out)["inserted"] is False
+
+
+@pytest.mark.parametrize("problem", [
+    "metadata", "digest", "malformed", "flag", "inactive", "future", "schedule",
+])
+def test_nfl_validate_only_rejects_invalid_input_privately(tmp_path, capsys, problem):
+    rows = {"malformed": b'g1,"unterminated,true,3\n', "flag": b"g1,p1,unknown,3\n",
+            "inactive": b"g1,p1,false,0\n"}
+    payload = b"game_id,player_id,played,targets\n" + rows.get(problem, b"g1,p1,true,3\n")
+    args = argv(tmp_path, "--validate-only", payload=payload)
+    if problem == "metadata":
+        (tmp_path / "release.json").write_text("[]")
+    if problem == "digest":
+        (tmp_path / "stats.csv").write_bytes(payload.replace(b",3", b",4"))
+    if problem == "future":
+        args[args.index("--observed-at") + 1] = (AVAILABLE - timedelta(seconds=1)).isoformat()
+    if problem == "schedule":
+        schedule = tmp_path / "schedule.json"
+        data = json.loads(schedule.read_text())
+        data["games"][0]["game_start"] = AVAILABLE.isoformat()
+        schedule.write_text(json.dumps(data))
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Player-data import failed. Check the private files and input schema.\n"
+    assert not (tmp_path / "private").exists()
 
 
 def test_cli_rejects_schedule_review_after_observation_without_exposing_paths(tmp_path, capsys):

@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+import csv
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -10,7 +11,7 @@ import sqlite3
 
 from .historical_ingestion import (
     MlbGameTotalsAdapter, MlbGameTotalsSnapshot, NbaGameLogAdapter, NbaGameLogSnapshot,
-    SourceSnapshot, _number,
+    NflversePlayerSnapshot, SnapshotLedger, SourceSnapshot, _number,
 )
 from .nflverse_release import normalize_nflverse_weekly_release
 from .player_decision_file import (
@@ -62,17 +63,18 @@ def schedule_evidence(path: Path, *, observed_at: datetime) -> tuple[dict[str, d
 def import_nflverse(
     *, db: Path, release_metadata: Path, asset: Path, asset_id: int,
     schedules: Path, observed_at: datetime, version: int, fixtures: bool = False,
+    validate_only: bool = False,
 ) -> dict:
     release = json.loads(release_metadata.read_text(encoding="utf-8"))
+    if not isinstance(release, dict):
+        raise ValueError("expected a release metadata object")
     starts, schedule_sha256 = schedule_evidence(schedules, observed_at=observed_at)
     batch = normalize_nflverse_weekly_release(
         asset.read_bytes(), release=release, asset_id=asset_id,
         game_starts=starts, observed_at=observed_at, version=version,
         is_fixture=fixtures,
     )
-    inserted = PlayerSnapshotStore(db).append(batch.manifest, batch.observations)
-    return {
-        "inserted": inserted,
+    report = {
         "games": len(starts),
         "observations": len(batch.observations),
         "missing_player_id_rows": batch.missing_player_id_rows,
@@ -80,6 +82,18 @@ def import_nflverse(
         "asset_sha256": batch.asset_sha256,
         "schedule_sha256": schedule_sha256,
     }
+    if validate_only:
+        # Run the store's per-batch provenance and duplicate checks in memory.
+        SnapshotLedger().append(batch.manifest, batch.observations)
+        inactive = (len(batch.manifest.inactive_record_ids)
+                    if isinstance(batch.manifest, NflversePlayerSnapshot) else 0)
+        return {
+            "validated": True,
+            "games_with_observations": len({row.game_id for row in batch.observations}),
+            "inactive_player_games": inactive,
+            **report,
+        }
+    return {"inserted": PlayerSnapshotStore(db).append(batch.manifest, batch.observations), **report}
 
 
 def import_mlb_game_totals(
@@ -338,6 +352,7 @@ def main(argv=None) -> int:
             "--inactivity-only", action="store_true",
             help="Require a correction file containing only explicit played=false rows",
         )
+    for importer in (nflverse, mlb, nba):
         importer.add_argument(
             "--validate-only", action="store_true", help="Check inputs without opening the archive",
         )
@@ -371,6 +386,7 @@ def main(argv=None) -> int:
                 db=args.db, release_metadata=args.release_metadata, asset=args.asset,
                 asset_id=args.asset_id, schedules=args.schedules,
                 observed_at=args.observed_at, version=args.version, fixtures=args.fixtures,
+                validate_only=args.validate_only,
             )
         elif args.command == "import-mlb-game-totals":
             result = import_mlb_game_totals(
@@ -397,7 +413,7 @@ def main(argv=None) -> int:
     except (OutcomeArchiveError, OutcomeArchiveDigestMismatchError,
             SplitDecisionWindowError, DecisionDigestMismatchError) as exc:
         parser.exit(1, f"Player-data audit failed. {exc}\n")
-    except (OSError, ValueError, KeyError, TypeError, OverflowError,
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, csv.Error,
             json.JSONDecodeError, argparse.ArgumentTypeError, sqlite3.Error):
         action = "audit" if args.command == "audit-outcomes" else "import"
         parser.exit(1, f"Player-data {action} failed. Check the private files and input schema.\n")
