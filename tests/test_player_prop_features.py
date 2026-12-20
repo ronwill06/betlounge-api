@@ -53,6 +53,17 @@ def test_rolling_window_and_pooled_efficiency():
     assert "target_game_id" not in f.numeric()
 
 
+def test_recent_volume_uses_only_available_minutes_inside_recent_outcome_window():
+    rows = nba_rows(1, minutes=40)[1] + nba_rows(2, minutes=10)[1]
+    rows += [r for r in nba_rows(3)[1] if r.market == "points"]
+    f = nba_features(reversed(rows), lookback=3, recent=2)
+    assert f.opportunity_mean == 25
+    assert (f.recent_opportunity_games, f.recent_opportunity_mean) == (1, 10)
+    assert "recent_opportunity_mean" not in f.numeric()
+    minutes = nba_features(rows, market="minutes")
+    assert (minutes.recent_opportunity_games, minutes.recent_opportunity_mean) == (0, None)
+
+
 def test_cutoffs_and_revisions():
     old = nba_rows(1, 20, 30)[1]
     correction = nba_rows(1, 40, 30, version=2, delay=48)[1]

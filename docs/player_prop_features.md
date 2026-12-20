@@ -18,6 +18,12 @@ defaults, not optimized window lengths.
 
 - Outcome sample count, rolling mean, sample standard deviation and recent mean.
 - Opportunity count, mean and sample standard deviation for matching games.
+- The opportunity baseline also uses `recent_opportunity_games` and
+  `recent_opportunity_mean`. Select the most recent outcome games first,
+  then average their recorded opportunities including zeroes. Missing values
+  leave gaps. Older games never fill them. With no recorded opportunities the
+  count is zero and the mean is absent. These summaries stay outside the
+  v1 numeric inputs used by ridge and boosted models.
 - Pooled efficiency = sum of matched outcome values / sum of matched positive
   opportunity values. Count paired games separately. This is not an independent
   probability or a fitted rate model.
