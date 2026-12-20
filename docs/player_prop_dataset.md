@@ -127,6 +127,23 @@ decisions. Both are absent for zero pairs. Check that count against the
 number of predictions before interpreting the result. Missing recent data
 can change which games are scored. Fix windows before holding out games.
 
+### Walk-forward opportunity comparison
+
+Call `app.player_prop_baselines.compare_walk_forward_player_baselines` with
+one decision stream and ordered, disjoint `PlayerIntervalWindow` test periods.
+Each period refits both priors from training labels visible strictly before
+`train_cutoff`. It scores decisions from that instant up to, but excluding,
+`test_end`, using outcomes visible before that period's `labels_as_of`.
+The replay reads one committed archive snapshot. A period that splits a
+game or lacks positive training opportunities raises a dated error.
+
+Inspect each fold's report alongside the pooled `volume_comparison`. The
+pooled MAEs give every matched decision equal weight, so larger periods
+contribute more. Compare `holdout_decisions`, `holdout_labeled`,
+`scored_decisions` (longer baseline) and `volume_comparison.paired_count`
+to see where coverage drops. Periods without pairs remain in the report
+and contribute no errors. With no pairs overall, both pooled MAEs are absent.
+
 ## Rolling outcome intervals
 
 `app.player_prop_intervals.evaluate_rolling_intervals` measures how often a
