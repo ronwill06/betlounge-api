@@ -256,6 +256,26 @@ outcome MAEs give equal weight to each paired decision, exclude unpaired
 forecasts, and are absent when no pairs exist. Outcome counts may differ
 from opportunity counts.
 
+Pass the selection report to
+`app.player_prop_interval_uncertainty.bootstrap_selected_outcome_mae_differences`
+to estimate the selected-minus-lookback and selected-minus-recent outcome
+MAE gaps. Negative values favor the selected policy. It uses each fold's
+paired outcome count and three frozen outcome MAEs, not the opportunity
+cohort or the pooled summary. Each draw samples whole scored folds with
+replacement and weights them by their paired outcome counts. Both
+comparisons use identical draws; empty folds count only toward the total
+window count. At least five scored folds and 200 draws are required
+(defaults: 2,000 draws, seed 0). The results include the pooled difference,
+a 95% percentile range, fold and decision counts, seed and draw count.
+
+The bootstrap is conditional on the observed sequence of forecasts and
+window choices; it does not refit priors, rerun selection on reordered
+history, or validate the underlying raw rows independently of the original
+selection evaluation. Nearby folds may be dependent (shared players,
+overlapping training and prior validation histories), so the ranges can
+understate uncertainty. Use a later independent period to assess the
+policy; these two intervals are exploratory, not simultaneous guarantees.
+
 This is a retrospective comparison of a prespecified policy, not a live
 selector or a recommendation to change production forecasts. It may
 conservatively exclude usable earlier labels until their entire fold

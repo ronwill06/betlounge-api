@@ -7,7 +7,7 @@ from random import Random
 from statistics import mean
 from typing import Iterable, Literal
 
-from .player_prop_baselines import WalkForwardPlayerBaselines
+from .player_prop_baselines import WalkForwardOpportunitySelection, WalkForwardPlayerBaselines
 from .player_prop_dataset import _utc
 from .player_prop_intervals import (
     PlayerInterval, PlayerIntervalWindow, _validate_coverage, mean_interval_score,
@@ -147,6 +147,46 @@ def _bootstrap_baseline_mae_difference(
         if gaps:
             blocks.append((len(gaps), mean(gaps)))
     return _bootstrap_blocks(blocks, len(report.folds), metric, resamples, seed)
+
+
+@dataclass(frozen=True)
+class SelectedOutcomeMAEDifferences:
+    selected_minus_lookback: IntervalScoreUncertainty
+    selected_minus_recent: IntervalScoreUncertainty
+
+
+def bootstrap_selected_outcome_mae_differences(
+    report: WalkForwardOpportunitySelection, *, resamples: int = 2000, seed: int = 0,
+) -> SelectedOutcomeMAEDifferences:
+    """Resample fixed selection-policy outcome gaps, without replaying selection."""
+    validated_interval_windows(fold.window for fold in report.folds)
+    lookback, recent = [], []
+    for fold in report.folds:
+        outcome = fold.outcome_comparison
+        count = outcome.paired_count
+        if type(count) is not int or count < 0:
+            raise ValueError("paired outcome count must be a nonnegative integer")
+        if fold.selected_window not in ("lookback", "recent"):
+            raise ValueError("unknown selected window")
+        values = (outcome.lookback_mae, outcome.recent_mae, outcome.selected_mae)
+        if not count:
+            if any(x is not None for x in values):
+                raise ValueError("empty outcome cohort must have absent MAEs")
+            continue
+        if any(x is None or not isfinite(x) or x < 0 for x in values):
+            raise ValueError("finite nonnegative paired outcome MAEs required")
+        expected = outcome.lookback_mae if fold.selected_window == "lookback" else outcome.recent_mae
+        if outcome.selected_mae != expected:
+            raise ValueError("outcome MAE must match the selected window")
+        # Difference of MAEs on the same paired rows is the mean paired error gap.
+        lookback.append((count, outcome.selected_mae - outcome.lookback_mae))
+        recent.append((count, outcome.selected_mae - outcome.recent_mae))
+
+    # Equal block order, count and seed give both comparisons identical draws.
+    return SelectedOutcomeMAEDifferences(
+        _bootstrap_blocks(lookback, len(report.folds), "mae", resamples, seed),
+        _bootstrap_blocks(recent, len(report.folds), "mae", resamples, seed),
+    )
 
 
 def bootstrap_outcome_mae_differences(

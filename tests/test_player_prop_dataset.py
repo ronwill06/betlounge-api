@@ -30,7 +30,8 @@ from app.player_prop_interval_uncertainty import (
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
     bootstrap_joint_brier_difference, bootstrap_joint_shrinkage_differences,
     bootstrap_mae_difference, bootstrap_outcome_mae_differences,
-    bootstrap_opportunity_mae_difference, bootstrap_volume_mae_difference,
+    bootstrap_opportunity_mae_difference, bootstrap_selected_outcome_mae_differences,
+    bootstrap_volume_mae_difference,
 )
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
@@ -2934,6 +2935,124 @@ def test_opportunity_bootstrap_rejects_invalid_and_sparse_reports(volume_backtes
         empty = replace(first, report=replace(first.report, predictions=(unpaired,)))
         with pytest.raises(ValueError, match="five scored windows"):
             bootstrap_opportunity_mae_difference(replace(report, folds=(empty, second, *rest)))
+
+
+@pytest.fixture
+def selected_outcome_backtest(store):
+    minutes = (10, 40, 40, 40, 10, 10, 20, 25, 30, 35)
+    points = (10, 40, 40, 10, 20, 30, 0, 15, 22, 18)
+    for i, (volume, outcome) in enumerate(zip(minutes, points, strict=True)):
+        append_nba(store, i, day(i), outcome, minutes=volume,
+                   version=i + 1, available=day(i + 0.2))
+    return compare_walk_forward_opportunity_selection(
+        store, [decision(i, day(i)) for i in range(11)],
+        windows=[PlayerIntervalWindow(day(i), day(j), day(j))
+                 for i, j in [(3, 4), (4, 6), (6, 7), (7, 9), (9, 10), (10, 11)]],
+        include_fixtures=True, lookback=3, recent=1, min_validation=1,
+    )
+
+
+def test_selected_outcome_bootstrap_matches_frozen_pooled_maes(selected_outcome_backtest):
+    report = selected_outcome_backtest
+    result = bootstrap_selected_outcome_mae_differences(report, resamples=300, seed=42)
+    assert result == bootstrap_selected_outcome_mae_differences(report, resamples=300, seed=42)
+    assert {f.selected_window for f in report.folds[:-1]} == {"lookback", "recent"}
+    pooled = report.outcome_comparison
+    assert pooled.paired_count == 7
+    for reference, estimate in (("lookback", result.selected_minus_lookback),
+                                ("recent", result.selected_minus_recent)):
+        assert estimate.difference == pytest.approx(pooled.selected_mae - getattr(pooled, reference + "_mae"))
+        assert (estimate.window_count, estimate.scored_windows, estimate.scored_decisions) == (6, 5, 7)
+        assert (estimate.metric, estimate.resamples, estimate.seed) == ("mae", 300, 42)
+        assert estimate.lower < estimate.upper
+    trimmed = bootstrap_selected_outcome_mae_differences(
+        replace(report, folds=report.folds[:-1]), resamples=300, seed=42,
+    )
+    assert trimmed.selected_minus_lookback == replace(result.selected_minus_lookback, window_count=5)
+    assert trimmed.selected_minus_recent == replace(result.selected_minus_recent, window_count=5)
+
+
+def test_selected_outcome_bootstrap_resamples_shared_whole_folds(selected_outcome_backtest):
+    from random import Random
+    from app.probability_metrics import percentile_95
+
+    report = selected_outcome_backtest
+    scored = [f.outcome_comparison for f in report.folds if f.outcome_comparison.paired_count]
+    assert [f.paired_count for f in scored] == [1, 2, 1, 2, 1]
+    rng = Random(19)
+    samples = [rng.choices(scored, k=len(scored)) for _ in range(200)]
+    result = bootstrap_selected_outcome_mae_differences(report, resamples=200, seed=19)
+    for reference, estimate in (("lookback", result.selected_minus_lookback),
+                                ("recent", result.selected_minus_recent)):
+        def gap(sample):
+            count = sum(f.paired_count for f in sample)
+            selected = sum(f.selected_mae * f.paired_count for f in sample) / count
+            fixed = sum(getattr(f, reference + "_mae") * f.paired_count for f in sample) / count
+            return selected - fixed
+
+        assert estimate.difference == pytest.approx(gap(scored))
+        equal_weight_gap = sum(f.selected_mae - getattr(f, reference + "_mae") for f in scored) / len(scored)
+        assert estimate.difference != pytest.approx(equal_weight_gap)
+        assert (estimate.lower, estimate.upper) == pytest.approx(percentile_95([gap(s) for s in samples]))
+
+
+def test_selected_outcome_bootstrap_keeps_outcomes_with_missing_observed_opportunity(store):
+    decisions = []
+    targets = (2, 8, 8, 8, 3, 4, 5, 6, 5, None)
+    for i, count in enumerate(targets):
+        rows = [dict(game_id=str(i), player_id="p", game_start=day(i).isoformat(),
+                     receiving_yards=20 + i, targets=count)]
+        available = day(i + 0.2)
+        source = SourceSnapshot(
+            "nflverse", "player_stats", i + 1, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+        decisions.append(PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        ))
+    report = compare_walk_forward_opportunity_selection(
+        store, decisions, include_fixtures=True, lookback=3, recent=1, min_validation=1,
+        windows=[PlayerIntervalWindow(day(i), day(j), day(j))
+                 for i, j in [(3, 4), (4, 6), (6, 7), (7, 9), (9, 10)]],
+    )
+    assert report.folds[-1].holdout.paired_count == 0
+    assert report.folds[-1].outcome_comparison.paired_count == 1
+    assert report.paired_count == 6 and report.outcome_comparison.paired_count == 7
+    result = bootstrap_selected_outcome_mae_differences(report, resamples=200)
+    for estimate in (result.selected_minus_lookback, result.selected_minus_recent):
+        assert (estimate.scored_windows, estimate.scored_decisions) == (5, 7)
+
+
+def test_selected_outcome_bootstrap_rejects_invalid_or_sparse_reports(selected_outcome_backtest):
+    report = selected_outcome_backtest
+    with pytest.raises(ValueError, match="five scored windows"):
+        bootstrap_selected_outcome_mae_differences(replace(report, folds=report.folds[1:]))
+    with pytest.raises(ValueError, match="disjoint"):
+        bootstrap_selected_outcome_mae_differences(replace(report, folds=report.folds * 2))
+    with pytest.raises(ValueError, match="200 resamples"):
+        bootstrap_selected_outcome_mae_differences(report, resamples=199)
+    with pytest.raises(ValueError, match="integer seed"):
+        bootstrap_selected_outcome_mae_differences(report, seed=True)
+    first, *rest = report.folds
+    outcome = first.outcome_comparison
+    for edits, message in [
+        ({"paired_count": -1}, "count"),
+        ({"paired_count": True}, "count"),
+        ({"paired_count": 0}, "empty"),
+        ({"selected_mae": float("nan")}, "finite"),
+        ({"recent_mae": -1}, "nonnegative"),
+        ({"lookback_mae": None}, "finite"),
+        ({"selected_mae": outcome.selected_mae + 1}, "selected window"),
+    ]:
+        bad = replace(first, outcome_comparison=replace(outcome, **edits))
+        with pytest.raises(ValueError, match=message):
+            bootstrap_selected_outcome_mae_differences(replace(report, folds=(bad, *rest)))
+    bad = replace(first, selected_window="unknown")
+    with pytest.raises(ValueError, match="selected window"):
+        bootstrap_selected_outcome_mae_differences(replace(report, folds=(bad, *rest)))
 
 
 def test_outcome_bootstrap_matches_pooled_maes_and_excludes_empty_folds(outcome_backtest):
