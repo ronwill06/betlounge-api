@@ -15,7 +15,7 @@ from app.historical_ingestion import (
     AvailabilityBasis, MlbGameTotalsAdapter, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
 )
-from app.player_prop_baselines import compare_player_baselines
+from app.player_prop_baselines import compare_player_baselines, compare_walk_forward_player_baselines
 from app.player_prop_joint import (
     JointLabelCount, compare_decisive_joint_outcomes, compare_joint_shrinkage,
     compare_walk_forward_joint_shrinkage,
@@ -1252,6 +1252,15 @@ def test_recent_volume_scores_only_matched_games_without_backfilling_missing_tar
     assert equal.volume_comparison.recent_mae == equal.volume_comparison.lookback_mae
     assert equal.volume_comparison.recent_mae == report.opportunity_based_mae
 
+    replay = compare_walk_forward_player_baselines(
+        store, decisions, include_fixtures=True, lookback=3, recent=1,
+        windows=[PlayerIntervalWindow(day(3), day(5), day(5)),
+                 PlayerIntervalWindow(day(5), day(6), day(9))],
+    )
+    assert replay.scored_decisions == 2
+    assert replay.volume_comparison.paired_count == 1
+    assert replay.volume_comparison == replay.folds[1].report.volume_comparison
+
 
 def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(store):
     append_nba(store, 1, day(1), 20, version=1, available=day(2), minutes=20)
@@ -1267,6 +1276,76 @@ def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(st
     append_nba(store, 1, day(1), 40, version=5, available=day(7.5), minutes=40)
     append_nba(store, 6, day(6), 15, version=6, available=day(8), minutes=42)
     assert compare_player_baselines(store, decisions, **options) == report
+
+
+def test_volume_walk_forward_refits_priors_and_pools_matched_decisions(store):
+    for i, minutes in enumerate((10, 20, 30, 40, 20)):
+        append_nba(store, i, day(i), minutes, minutes=minutes, version=i + 1, available=day(i + 0.2))
+    # The later label cutoff can see this correction, but the first fold cannot.
+    append_nba(store, 2, day(2), 50, minutes=50, version=6, available=day(5.5))
+    decisions = [decision(i, day(i)) for i in range(6)]
+    windows = [
+        PlayerIntervalWindow(day(2), day(3), day(3)),
+        PlayerIntervalWindow(day(3), day(5), day(6)),
+        PlayerIntervalWindow(day(5), day(6), day(7)),
+    ]
+    options = dict(include_fixtures=True, lookback=2, recent=1)
+    result = compare_walk_forward_player_baselines(
+        store, iter(decisions), windows=iter(windows), **options,
+    )
+    assert [fold.window for fold in result.folds] == windows
+    assert (result.holdout_decisions, result.holdout_labeled, result.scored_decisions) == (4, 3, 3)
+    first, second, empty = (fold.report for fold in result.folds)
+    assert first.predictions[0].actual == 30
+    assert first.train_opportunity_count == 2 and second.train_opportunity_count == 3
+    # The prior changes from 15 to 20 minutes. Every game has one point per minute.
+    assert first.predictions[0].recent_projected_opportunity == pytest.approx((20 + 5 * 15) / 6)
+    assert second.predictions[0].recent_projected_opportunity == pytest.approx((30 + 5 * 20) / 6)
+    assert empty.volume_comparison.paired_count == 0
+    pooled = result.volume_comparison
+    assert (pooled.lookback, pooled.recent, pooled.paired_count) == (2, 1, 3)
+    for metric in ("lookback_mae", "recent_mae"):
+        a, b = (getattr(report.volume_comparison, metric) for report in (first, second))
+        assert getattr(pooled, metric) == pytest.approx((a + 2 * b) / 3)
+    unscored = compare_walk_forward_player_baselines(store, decisions, windows=windows[-1:], **options)
+    assert unscored.volume_comparison.lookback_mae is unscored.volume_comparison.recent_mae is None
+
+
+def test_volume_walk_forward_preserves_one_snapshot_during_a_correction(store, monkeypatch):
+    from app import player_prop_baselines
+
+    for i in range(3):
+        append_nba(store, i, day(i), 20, version=i + 1, available=day(i + 0.2))
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    decisions = [decision(i, day(i)) for i in range(3)]
+    options = dict(include_fixtures=True, windows=[
+        PlayerIntervalWindow(day(1), day(2), day(2)),
+        PlayerIntervalWindow(day(2), day(3), day(4)),
+    ])
+
+    def correct_between_folds(reader, rows, **settings):
+        if settings["train_cutoff"] == day(2):
+            append_nba(store, 2, day(2), 40, version=4, available=day(3))
+        return compare_player_baselines(reader, rows, **settings)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(player_prop_baselines, "compare_player_baselines", correct_between_folds)
+        original = compare_walk_forward_player_baselines(store, decisions, **options)
+    revised = compare_walk_forward_player_baselines(store, decisions, **options)
+    assert original.volume_comparison.recent_mae == 0
+    assert revised.volume_comparison.recent_mae == 10
+    assert original.folds[0] == revised.folds[0]
+
+
+def test_volume_walk_forward_rejects_bad_schedules_and_missing_training_data(store):
+    window = PlayerIntervalWindow(day(2), day(3), day(4))
+    with pytest.raises(ValueError, match="at least one"):
+        compare_walk_forward_player_baselines(store, (), windows=[])
+    with pytest.raises(ValueError, match="ordered and disjoint"):
+        compare_walk_forward_player_baselines(store, (), windows=[window, window])
+    with pytest.raises(ValueError, match="window starting .*positive training opportunity"):
+        compare_walk_forward_player_baselines(store, (), windows=[window])
 
 
 def intervals(store, decisions, *, coverage=0.5):
@@ -1359,6 +1438,9 @@ def test_interval_rejects_insufficient_residuals_and_invalid_coverage(store):
 
 
 @pytest.mark.parametrize("evaluate, options", [
+    (compare_walk_forward_player_baselines, dict(
+        windows=[PlayerIntervalWindow(day(8), day(11), day(12))],
+    )),
     (compare_walk_forward_boosted_outcomes, dict(
         windows=[PlayerIntervalWindow(day(8), day(11), day(12))], min_train=3,
     )),

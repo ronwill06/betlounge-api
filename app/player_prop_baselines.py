@@ -5,7 +5,8 @@ from datetime import datetime
 from statistics import mean
 from typing import Iterable
 
-from .player_prop_dataset import PlayerDecision, build_chronological_datasets
+from .player_prop_dataset import PlayerDecision, build_chronological_datasets, walk_forward_decisions
+from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_snapshot_store import PlayerSnapshotStore
 
 MODEL_VERSION = "player_prop_baselines_v2"
@@ -53,6 +54,19 @@ class PlayerBaselineReport:
 
 def _shrink(value: float, games: int, prior: float) -> float:
     return (value * games + prior * PRIOR_GAMES) / (games + PRIOR_GAMES)
+
+
+def _compare_volume(
+    predictions: Iterable[PlayerBaselinePrediction], lookback: int, recent: int,
+) -> VolumeComparison:
+    paired = [p for p in predictions if p.recent_volume_outcome is not None]
+    return VolumeComparison(
+        lookback=lookback, recent=recent, paired_count=len(paired),
+        lookback_mae=mean(abs(p.actual - p.opportunity_based_outcome) for p in paired)
+        if paired else None,
+        recent_mae=mean(abs(p.actual - p.recent_volume_outcome) for p in paired)
+        if paired else None,
+    )
 
 
 def compare_player_baselines(
@@ -105,7 +119,6 @@ def compare_player_baselines(
             recent_volume_outcome=recent_volume * rate if recent_volume is not None else None,
         ))
 
-    paired = [p for p in predictions if p.recent_volume_outcome is not None]
     return PlayerBaselineReport(
         train_cutoff=train_cutoff,
         train_opportunity_count=len(volume_rows),
@@ -118,11 +131,54 @@ def compare_player_baselines(
         opportunity_based_mae=mean(
             abs(p.actual - p.opportunity_based_outcome) for p in predictions
         ) if predictions else None,
-        volume_comparison=VolumeComparison(
-            lookback=lookback, recent=recent, paired_count=len(paired),
-            lookback_mae=mean(abs(p.actual - p.opportunity_based_outcome) for p in paired)
-            if paired else None,
-            recent_mae=mean(abs(p.actual - p.recent_volume_outcome) for p in paired)
-            if paired else None,
-        ),
+        volume_comparison=_compare_volume(predictions, lookback, recent),
+    )
+
+
+@dataclass(frozen=True)
+class PlayerBaselineFold:
+    window: PlayerIntervalWindow
+    report: PlayerBaselineReport
+
+
+@dataclass(frozen=True)
+class WalkForwardPlayerBaselines:
+    folds: tuple[PlayerBaselineFold, ...]
+    holdout_decisions: int
+    holdout_labeled: int
+    scored_decisions: int
+    volume_comparison: VolumeComparison
+
+
+def compare_walk_forward_player_baselines(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    windows: Iterable[PlayerIntervalWindow], include_fixtures: bool = False,
+    lookback: int = 20, recent: int = 5,
+) -> WalkForwardPlayerBaselines:
+    """Refit priors per cutoff and pool matched outcome errors by decision."""
+    windows = validated_interval_windows(windows)
+    decisions = tuple(decisions)
+    folds = []
+    with store.read_snapshot() as reader:
+        for window in windows:
+            try:
+                selected = walk_forward_decisions(
+                    decisions, test_start=window.train_cutoff, test_end=window.test_end,
+                )
+                report = compare_player_baselines(
+                    reader, selected, train_cutoff=window.train_cutoff,
+                    labels_as_of=window.labels_as_of, include_fixtures=include_fixtures,
+                    lookback=lookback, recent=recent,
+                )
+            except ValueError as exc:
+                raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
+            folds.append(PlayerBaselineFold(window, report))
+
+    predictions = (p for fold in folds for p in fold.report.predictions)
+    return WalkForwardPlayerBaselines(
+        folds=tuple(folds),
+        holdout_decisions=sum(f.report.holdout_decisions for f in folds),
+        holdout_labeled=sum(f.report.holdout_labeled for f in folds),
+        scored_decisions=sum(len(f.report.predictions) for f in folds),
+        volume_comparison=_compare_volume(predictions, lookback, recent),
     )
