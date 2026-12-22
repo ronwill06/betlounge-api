@@ -22,6 +22,7 @@ from .private_files import write_new_private_file
 
 REPORT_FORMAT = "betlounge-player-opportunity-selection-report-v1"
 PLAN_FORMAT = "betlounge-player-opportunity-selection-plan-v1"
+ARCHIVE_FORMAT = "betlounge-player-opportunity-selection-archive-v1"
 WINDOW_FIELDS = ("train_cutoff", "test_end", "labels_as_of")
 
 
@@ -57,6 +58,10 @@ class _SelectionPlan:
     holdout_counts: tuple[int, ...]
     options: dict
     sha256: str
+
+    @property
+    def archive_cutoff(self) -> datetime:
+        return max(w.labels_as_of for w in self.windows)
 
     @property
     def stream(self) -> dict:
@@ -95,6 +100,10 @@ def _prepare_plan(
 def fingerprint_selection_plan(*, decisions_path: Path, windows_path: Path, **options) -> dict:
     """Register an evaluation plan without opening an archive or scoring forecasts."""
     plan = _prepare_plan(decisions_path=decisions_path, windows_path=windows_path, **options)
+    return _plan_summary(plan)
+
+
+def _plan_summary(plan: _SelectionPlan) -> dict:
     return dict(
         format=PLAN_FORMAT, plan_sha256=plan.sha256, stream=plan.stream, options=plan.options,
         input_decisions=len(plan.decisions), holdout_decisions=sum(plan.holdout_counts),
@@ -108,6 +117,45 @@ def _validate_expected_digest(value: str | None) -> None:
         raise ValueError("expected SHA-256 must be 64 lowercase hexadecimal characters")
 
 
+def _checked_plan(*, expected_plan_sha256: str | None, expected_archive_sha256: str | None,
+                  **options) -> _SelectionPlan:
+    _validate_expected_digest(expected_plan_sha256)
+    _validate_expected_digest(expected_archive_sha256)
+    plan = _prepare_plan(**options)
+    if expected_plan_sha256 is not None and plan.sha256 != expected_plan_sha256:
+        raise SelectionDigestMismatchError("The evaluation inputs differ from the registered plan fingerprint.")
+    return plan
+
+
+def _checked_archive(reader, plan: _SelectionPlan, expected_archive_sha256: str | None) -> str:
+    _, provider, dataset, _, fixtures = plan.decisions[0].stream
+    digest = reader.player_stream_sha256(
+        provider=provider, dataset=dataset, as_of=plan.archive_cutoff,
+        include_fixtures=fixtures,
+    )
+    if expected_archive_sha256 is not None and digest != expected_archive_sha256:
+        raise SelectionDigestMismatchError("The visible inputs differ from the registered archive fingerprint.")
+    return digest
+
+
+def fingerprint_selection_archive(
+    *, db: Path, decisions_path: Path, windows_path: Path,
+    expected_plan_sha256: str, expected_archive_sha256: str | None = None, **options,
+) -> dict:
+    """Identify the visible archive for a registered plan without evaluating forecasts."""
+    if expected_plan_sha256 is None:
+        raise ValueError("an expected plan fingerprint is required")
+    plan = _checked_plan(
+        decisions_path=decisions_path, windows_path=windows_path,
+        expected_plan_sha256=expected_plan_sha256, expected_archive_sha256=expected_archive_sha256,
+        **options,
+    )
+    with PlayerSnapshotStore(db, read_only=True).read_snapshot() as reader:
+        digest = _checked_archive(reader, plan, expected_archive_sha256)
+    return {**_plan_summary(plan), "format": ARCHIVE_FORMAT,
+            "archive_sha256": digest, "archive_cutoff": plan.archive_cutoff}
+
+
 def evaluate_selection_report(
     *, db: Path, decisions_path: Path, windows_path: Path, include_fixtures: bool = False,
     lookback: int = 20, recent: int = 5, min_validation: int = 20,
@@ -115,27 +163,17 @@ def evaluate_selection_report(
     expected_plan_sha256: str | None = None, expected_archive_sha256: str | None = None,
 ) -> dict:
     """Return aggregate frozen scores and input identities, without exposing raw rows."""
-    _validate_expected_digest(expected_plan_sha256)
-    _validate_expected_digest(expected_archive_sha256)
-    plan = _prepare_plan(
+    plan = _checked_plan(
         decisions_path=decisions_path, windows_path=windows_path, include_fixtures=include_fixtures,
         lookback=lookback, recent=recent, min_validation=min_validation, resamples=resamples, seed=seed,
+        expected_plan_sha256=expected_plan_sha256, expected_archive_sha256=expected_archive_sha256,
     )
-    if expected_plan_sha256 is not None and plan.sha256 != expected_plan_sha256:
-        raise SelectionDigestMismatchError("The evaluation inputs differ from the registered plan fingerprint.")
     decisions, windows, holdout_counts = plan.decisions, plan.windows, plan.holdout_counts
-    _, provider, dataset, _, _ = decisions[0].stream
-    archive_cutoff = max(w.labels_as_of for w in windows)
     store = PlayerSnapshotStore(db, read_only=True)
     # Nested reads share this transaction, so the digest and scores cannot
     # describe different archive states if another process imports a snapshot.
     with store.read_snapshot() as reader:
-        archive_sha256 = reader.player_stream_sha256(
-            provider=provider, dataset=dataset, as_of=archive_cutoff,
-            include_fixtures=include_fixtures,
-        )
-        if expected_archive_sha256 is not None and archive_sha256 != expected_archive_sha256:
-            raise SelectionDigestMismatchError("The visible inputs differ from the registered archive fingerprint.")
+        archive_sha256 = _checked_archive(reader, plan, expected_archive_sha256)
         replay = compare_walk_forward_opportunity_selection(
             reader, decisions, windows=windows, include_fixtures=include_fixtures,
             lookback=lookback, recent=recent, min_validation=min_validation,
@@ -154,7 +192,7 @@ def evaluate_selection_report(
     return dict(
         format=REPORT_FORMAT, model_version=MODEL_VERSION,
         stream=plan.stream, options=plan.options, plan_sha256=plan.sha256, archive_sha256=archive_sha256,
-        archive_cutoff=archive_cutoff, input_decisions=len(decisions),
+        archive_cutoff=plan.archive_cutoff, input_decisions=len(decisions),
         holdout_decisions=sum(holdout_counts), selection=selection,
         uncertainty=dict(
             status="estimated" if differences is not None else "insufficient_scored_folds",
@@ -167,7 +205,9 @@ def evaluate_selection_report(
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, help="Existing private player archive (required for evaluation)")
-    parser.add_argument("--fingerprint-plan", action="store_true", help="Register a plan without an archive")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--fingerprint-plan", action="store_true", help="Register a plan without an archive")
+    modes.add_argument("--fingerprint-archive", action="store_true", help="Register an archive without scoring")
     parser.add_argument("--expected-plan-sha256", help="Require a matching registered plan")
     parser.add_argument("--expected-archive-sha256", help="Require a matching visible archive")
     parser.add_argument("--decisions", type=Path, required=True, help="Line-free decision JSON array")
@@ -186,18 +226,23 @@ def main(argv=None) -> int:
         )):
             parser.error("--fingerprint-plan does not accept --db or expected fingerprints")
     elif args.db is None:
-        parser.error("--db is required for evaluation")
+        parser.error("--db is required for evaluation or archive fingerprinting")
+    elif args.fingerprint_archive and args.expected_plan_sha256 is None:
+        parser.error("--fingerprint-archive requires --expected-plan-sha256")
     options = dict(
         decisions_path=args.decisions, windows_path=args.windows,
         include_fixtures=args.fixtures, lookback=args.lookback, recent=args.recent,
         min_validation=args.min_validation, resamples=args.resamples, seed=args.seed,
     )
     try:
-        result = (fingerprint_selection_plan(**options) if args.fingerprint_plan else
-                  evaluate_selection_report(
-                      db=args.db, expected_plan_sha256=args.expected_plan_sha256,
-                      expected_archive_sha256=args.expected_archive_sha256, **options,
-                  ))
+        if args.fingerprint_plan:
+            result = fingerprint_selection_plan(**options)
+        else:
+            operation = fingerprint_selection_archive if args.fingerprint_archive else evaluate_selection_report
+            result = operation(
+                db=args.db, expected_plan_sha256=args.expected_plan_sha256,
+                expected_archive_sha256=args.expected_archive_sha256, **options,
+            )
         payload = _encode(result) + "\n"
         if args.save_report is not None:
             write_new_private_file(args.save_report, payload.encode("utf-8"))

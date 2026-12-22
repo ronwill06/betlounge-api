@@ -324,8 +324,32 @@ python -m app.player_prop_selection_report --fingerprint-plan \
 Use the recorded plan's `plan_sha256` (not a freshly calculated replacement
 after reviewing results) as `--expected-plan-sha256` on the evaluation
 command. Set the shell variable `REGISTERED_PLAN_SHA256` to that recorded
-64-character lowercase hexadecimal value before running the example. A mismatch stops before archive access,
-without producing or saving scores.
+64-character lowercase hexadecimal value before running the example.
+A mismatch stops before archive access, without producing or saving scores.
+
+To record the matching archive before scoring, run the read-only archive
+preflight. It requires the registered plan fingerprint and the existing
+database. It returns the plan summary, the latest label cutoff and the
+visible archive SHA-256, without forecasting, bootstrapping, or printing
+outcomes. This is an input identity check, not a coverage or quality audit.
+
+```sh
+python -m app.player_prop_selection_report --fingerprint-archive \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  --decisions ~/.betlounge-private/player-decisions-no-lines.json \
+  --windows ~/.betlounge-private/opportunity-windows.json \
+  --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --expected-plan-sha256 "$REGISTERED_PLAN_SHA256" \
+  --save-report ~/.betlounge-private/opportunity-selection-archive.json
+```
+
+Record the preflight's `archive_sha256` independently and set
+`REGISTERED_ARCHIVE_SHA256` to it. Supply both expected digests when
+scoring. The evaluator recomputes the archive digest in its own read
+snapshot before scoring, so an intervening in-scope correction fails
+rather than silently changing the registered experiment. The preflight
+also accepts `--expected-archive-sha256` to check an earlier digest without
+scoring. Do not substitute a new fingerprint after seeing the results.
 
 ```sh
 python -m app.player_prop_selection_report \
@@ -334,6 +358,7 @@ python -m app.player_prop_selection_report \
   --windows ~/.betlounge-private/opportunity-windows.json \
   --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
   --expected-plan-sha256 "$REGISTERED_PLAN_SHA256" \
+  --expected-archive-sha256 "$REGISTERED_ARCHIVE_SHA256" \
   --save-report ~/.betlounge-private/opportunity-selection-report.json
 ```
 
@@ -362,7 +387,8 @@ the fingerprint even if the individual fold had already frozen. For a repeat eva
 within the same read snapshot before model evaluation. An in-scope archive
 change fails closed even if the scores would have been unchanged; an
 addition at or after the latest freeze leaves the fingerprint unchanged.
-Both expected fingerprints are optional for exploratory runs.
+Both expected fingerprints are optional for exploratory evaluation runs;
+archive preflight always requires the expected plan fingerprint.
 
 These digests identify inputs for comparison but do not prove when the
 plan was registered, whether results were previously inspected, historical
