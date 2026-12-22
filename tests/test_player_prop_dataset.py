@@ -1276,6 +1276,22 @@ def test_recent_volume_scores_only_matched_games_without_backfilling_missing_tar
     assert replay.volume_comparison.paired_count == 1
     assert replay.volume_comparison == replay.folds[1].report.volume_comparison
     assert replay.opportunity_comparison == replay.folds[1].report.opportunity_comparison
+    selected = compare_walk_forward_opportunity_selection(
+        store, decisions, include_fixtures=True, lookback=3, recent=1, min_validation=1,
+        windows=[fold.window for fold in replay.folds],
+    )
+    first, second = (fold.outcome_comparison for fold in selected.folds)
+    assert first.paired_count == 0
+    assert first.lookback_mae is first.recent_mae is first.selected_mae is None
+    assert selected.outcome_comparison == second
+    assert second.paired_count == 1
+    assert second.lookback_mae == second.selected_mae == replay.volume_comparison.lookback_mae
+    assert second.recent_mae == replay.volume_comparison.recent_mae
+    empty = compare_walk_forward_opportunity_selection(
+        store, decisions, include_fixtures=True, lookback=3, recent=1, min_validation=1,
+        windows=[replay.folds[0].window],
+    ).outcome_comparison
+    assert empty == first
 
 
 def test_opportunity_errors_exclude_missing_labels_and_keep_zero_labels(store):
@@ -1338,6 +1354,14 @@ def test_opportunity_errors_exclude_missing_labels_and_keep_zero_labels(store):
     empty = compare_walk_forward_opportunity_selection(store, decisions, windows=windows[:1], **options)
     assert empty.paired_count == 0
     assert empty.lookback_mae is empty.recent_mae is empty.selected_mae is None
+    # Missing observed targets do not prevent scoring a known receiving-yard outcome.
+    assert selected.folds[0].outcome_comparison.paired_count == 1
+    assert empty.outcome_comparison == selected.folds[0].outcome_comparison
+    assert selected.outcome_comparison.paired_count == replay.volume_comparison.paired_count == 3
+    assert selected.outcome_comparison.lookback_mae == replay.volume_comparison.lookback_mae
+    assert selected.outcome_comparison.recent_mae == replay.volume_comparison.recent_mae
+    assert selected.outcome_comparison.selected_mae == pytest.approx(
+        selected.outcome_comparison.lookback_mae)
 
 
 def test_efficiency_diagnostics_do_not_require_recent_volume(store):
@@ -1497,6 +1521,41 @@ def test_opportunity_window_selection_uses_earlier_frozen_labels(opportunity_sel
     a, b, c = unequal.folds
     assert (a.holdout.paired_count, b.holdout.paired_count, c.holdout.paired_count) == (2, 1, 0)
     assert unequal.selected_mae == pytest.approx((2 * a.selected_mae + b.selected_mae) / 3)
+    assert unequal.outcome_comparison.paired_count == 3
+    assert unequal.outcome_comparison.selected_mae == pytest.approx(
+        (2 * a.outcome_comparison.selected_mae + b.outcome_comparison.selected_mae) / 3)
+    assert c.outcome_comparison.selected_mae is None
+
+
+def test_opportunity_window_selection_outcome_error_is_not_selection_input(store):
+    # Recent minutes are closer in fold one, but the longer window predicts points better.
+    for i, (minutes, points) in enumerate([(10, 10), (40, 40), (40, 40), (40, 10), (30, 30)]):
+        append_nba(store, i, day(i), points, minutes=minutes, version=i + 1,
+                   available=day(i + 0.2))
+    options = dict(include_fixtures=True, lookback=3, recent=1, windows=[
+        PlayerIntervalWindow(day(3), day(4), day(4)),
+        PlayerIntervalWindow(day(4), day(5), day(5)),
+    ])
+    decisions = [decision(i, day(i)) for i in range(5)]
+    baseline = compare_walk_forward_player_baselines(store, decisions, **options)
+    replay = compare_walk_forward_opportunity_selection(store, decisions, min_validation=1, **options)
+    first, second = replay.folds
+    assert first.selected_window == "lookback"
+    assert first.holdout.recent_mae < first.holdout.lookback_mae
+    assert first.outcome_comparison.lookback_mae == 20
+    assert first.outcome_comparison.recent_mae == pytest.approx(40 / 6 + 15)
+    assert first.outcome_comparison.selected_mae == first.outcome_comparison.lookback_mae
+    assert second.selected_window == "recent"  # Selection still uses opportunity errors only.
+    assert second.outcome_comparison.selected_mae == second.outcome_comparison.recent_mae
+    for fold, fixed in zip(replay.folds, baseline.folds):
+        assert fold.outcome_comparison.paired_count == fixed.report.volume_comparison.paired_count
+        assert fold.outcome_comparison.lookback_mae == fixed.report.volume_comparison.lookback_mae
+        assert fold.outcome_comparison.recent_mae == fixed.report.volume_comparison.recent_mae
+    assert replay.outcome_comparison.paired_count == 2
+    assert replay.outcome_comparison.lookback_mae == baseline.volume_comparison.lookback_mae
+    assert replay.outcome_comparison.recent_mae == baseline.volume_comparison.recent_mae
+    assert replay.outcome_comparison.selected_mae == pytest.approx(
+        (first.outcome_comparison.lookback_mae + second.outcome_comparison.recent_mae) / 2)
 
 
 def test_opportunity_window_selection_freeze_boundary_excludes_correction(store):

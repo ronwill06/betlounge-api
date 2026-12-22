@@ -246,11 +246,21 @@ missing opportunity labels or recent forecasts. Empty folds have no
 selected error. The pooled MAEs weight each paired decision equally;
 they do not average fold means equally.
 
+Each fold and the pooled report also expose `outcome_comparison`:
+the paired count and outcome-unit MAEs for the two fixed windows and the
+selected policy. This reuses the existing volume comparison cohort (both
+forecasts and an observed outcome); an observed opportunity is not required.
+The selected outcome MAE uses the same window chosen by prior opportunity
+errors, even if the other window predicts outcomes better. All three
+outcome MAEs give equal weight to each paired decision, exclude unpaired
+forecasts, and are absent when no pairs exist. Outcome counts may differ
+from opportunity counts.
+
 This is a retrospective comparison of a prespecified policy, not a live
-selector or a recommendation to change production forecasts. It evaluates
-opportunity error rather than outcome error, does not score unpaired games,
-and may conservatively exclude usable earlier labels until their entire
-fold freezes. It does not establish probability calibration or profitability.
+selector or a recommendation to change production forecasts. It may
+conservatively exclude usable earlier labels until their entire fold
+freezes. Lower opportunity error need not yield lower outcome error;
+neither metric establishes probability calibration or profitability.
 Do not tune the policy threshold or window candidates on these holdouts
 without a new independent validation period.
 
