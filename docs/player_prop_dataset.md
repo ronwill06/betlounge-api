@@ -351,6 +351,46 @@ rather than silently changing the registered experiment. The preflight
 also accepts `--expected-archive-sha256` to check an earlier digest without
 scoring. Do not substitute a new fingerprint after seeing the results.
 
+### Audit frozen labels before evaluating
+
+Once both fingerprints are registered, use the optional coverage report on
+the same complete plan and existing archive. The report checks both digests
+before reading labels, within one read-only snapshot. It produces aggregate
+counts for every planned fold without building features, fitting priors,
+computing forecasts, or scoring outcomes.
+
+```sh
+python -m app.player_prop_selection_report --audit-coverage \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  --decisions ~/.betlounge-private/player-decisions-no-lines.json \
+  --windows ~/.betlounge-private/opportunity-windows.json \
+  --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --expected-plan-sha256 "$REGISTERED_PLAN_SHA256" \
+  --expected-archive-sha256 "$REGISTERED_ARCHIVE_SHA256" \
+  --save-report ~/.betlounge-private/opportunity-selection-coverage.json
+```
+
+Each fold reports training decisions strictly before its training cutoff,
+with labels frozen before that cutoff; holdout decisions in its half-open
+test window use labels strictly before the fold's separate label cutoff.
+For each partition, matched outcomes, missing outcomes and identity
+conflicts sum to decisions. Among matched outcomes, missing, zero, positive
+and not-required opportunity counts sum to matched outcomes. A missing
+denominator is not a zero. Markets with no denominator have a null
+`opportunity_market`.
+
+The `folds_without_positive_training_opportunity` count identifies folds
+where the existing opportunity/efficiency baseline cannot fit its prior.
+Training decisions can recur across folds, so do not sum training counts
+as independent observations. Empty holdouts are included. Label coverage
+is necessary but not sufficient for evaluation: this audit cannot establish
+pregame feature availability, sample adequacy, representative coverage,
+source validity or predictive quality. Keep the plan fixed and report all
+folds; do not choose or discard test periods based on these counts. Any
+revised research design needs a separately registered later evaluation.
+
+### Score the registered evaluation
+
 ```sh
 python -m app.player_prop_selection_report \
   --db ~/.betlounge-private/player_stats.sqlite3 \
