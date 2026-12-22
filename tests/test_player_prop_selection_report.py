@@ -583,3 +583,157 @@ def test_selection_coverage_audit_distinguishes_markets_without_denominator(eval
             counts = fold[partition]
             assert counts["not_required_opportunities"] == counts["matched_outcomes"]
             assert counts["missing_opportunities"] == counts["positive_opportunities"] == 0
+
+
+def _registered_feature_args(args, capsys):
+    guarded, archive = _registered_coverage_args(args, capsys)
+    return [*guarded[:-1], "--audit-features"], archive
+
+
+def test_selection_feature_audit_matches_scoring_cohorts_at_frozen_cutoffs(tmp_path, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+    from app.historical_ingestion import NflverseAdapter
+
+    store = PlayerSnapshotStore(tmp_path / "private" / "nfl.sqlite3")
+    # Synthetic games. A correction exactly at game four's decision must
+    # not backfill the missing recent targets at that prediction cutoff.
+    for version, (i, player, targets, yards, available) in enumerate(
+        ((1, "p", 6, 60, day(1.5)), (2, "p", None, 10, day(2.5)),
+         (2, "p", 3, 10, day(4)), (4, "p", 0, 0, day(4.5)),
+         (5, "p", None, 20, day(5.5)), (6, "cold", 2, 15, day(6.5))), start=1,
+    ):
+        rows = [dict(game_id=f"g{i}", player_id=player, game_start=day(i).isoformat(),
+                     receiving_yards=yards, targets=targets, played=True)]
+        source = SourceSnapshot("nflverse", "player_stats", version, "fixture://nfl",
+                                "fixture://terms", available, available,
+                                AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True)
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+    rows = [
+        dict(sport="NFL", provider="nflverse", dataset="player_stats",
+             player_id=f"nfl:nflverse:player:{'cold' if i == 6 else 'p'}",
+             game_id=f"nfl:nflverse:game:g{i}", market="receiving_yards",
+             target_start=day(i).isoformat(), as_of=day(i).isoformat(),
+             schedule_available_at=day(i - 0.1).isoformat(),
+             schedule_evidence="fixture://schedule", is_fixture=True)
+        for i in (1, 2, 4, 5, 6, 7)
+    ]
+    windows = [dict(train_cutoff=day(i).isoformat(), test_end=day(j).isoformat(),
+                    labels_as_of=day(j).isoformat()) for i, j in ((4, 5), (5, 6), (6, 8), (8, 9))]
+    dp, wp = tmp_path / "decisions.json", tmp_path / "windows.json"
+    write(dp, rows)
+    write(wp, windows)
+    args = ["--db", str(store.path), "--decisions", str(dp), "--windows", str(wp),
+            "--fixtures", "--lookback", "3", "--recent", "1", "--resamples", "200"]
+    guarded, archive = _registered_feature_args(args, capsys)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("feature audit must not fit or score forecasts")
+
+    output = tmp_path / "features.json"
+    before = store.path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "compare_walk_forward_opportunity_selection", forbidden)
+        patch.setattr(reports, "bootstrap_selected_outcome_mae_differences", forbidden)
+        from app import player_prop_baselines
+        patch.setattr(player_prop_baselines, "_shrink", forbidden)
+        assert reports.main([*guarded, "--save-report", str(output)]) == 0
+    stdout = capsys.readouterr().out
+    result = json.loads(stdout)
+    assert result["format"] == "betlounge-player-opportunity-selection-features-v1"
+    assert result["plan_sha256"] == archive["plan_sha256"]
+    assert result["archive_sha256"] == archive["archive_sha256"]
+    assert result["archive_cutoff"] == archive["archive_cutoff"]
+    assert "selection" not in result and "uncertainty" not in result
+    assert "nfl:nflverse:player:p" not in stdout and "fixture://schedule" not in stdout
+    assert output.read_text() == stdout and S_IMODE(output.stat().st_mode) == 0o600
+    assert store.path.read_bytes() == before
+    first, second, third, empty = result["windows"]
+    assert first["lookback_only"] == 1 and first["paired_feature_support"] == 0
+    assert second["paired_feature_support"] == 1 and second["paired_with_opportunity_label"] == 0
+    assert third["unavailable_feature_support"] == 1 and third["missing_outcomes"] == 1
+    assert empty["holdout_decisions"] == empty["matched_outcomes"] == 0
+    assert all(f["positive_training_opportunity_labels"] > 0 for f in result["windows"])
+    for fold in result["windows"]:
+        assert fold["matched_outcomes"] == sum(fold[k] for k in (
+            "unavailable_feature_support", "lookback_only", "paired_feature_support"))
+    assert reports.main(guarded[:-1]) == 0
+    scored = json.loads(capsys.readouterr().out)
+    for candidate, actual in zip(result["windows"], scored["selection"]["folds"], strict=True):
+        assert candidate["paired_feature_support"] == actual["outcome_comparison"]["paired_count"]
+        assert candidate["paired_with_opportunity_label"] == actual["holdout"]["paired_count"]
+
+
+def test_selection_feature_audit_distinguishes_missing_priors_from_feature_support(evaluation, capsys):
+    from app.player_prop_selection_report import main
+
+    _, rows, windows, dp, wp, args = evaluation
+    # Register just the later decision: existing archived pregame history
+    # supports both windows but the plan has no explicit training labels.
+    write(dp, [rows[3]])
+    write(wp, windows[:1])
+    guarded, _ = _registered_feature_args(args, capsys)
+    assert main(guarded) == 0
+    result = json.loads(capsys.readouterr().out)
+    fold, = result["windows"]
+    assert fold["positive_training_opportunity_labels"] == 0
+    assert fold["paired_feature_support"] == fold["paired_with_opportunity_label"] == 1
+    assert result["folds_without_positive_training_opportunity"] == 1
+    with pytest.raises(SystemExit) as exc:
+        main(guarded[:-1])
+    assert exc.value.code == 1 and not capsys.readouterr().out
+
+
+def test_selection_feature_audit_uses_same_snapshot_and_fails_closed(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    store, _, _, _, _, args = evaluation
+    guarded, _ = _registered_feature_args(args, capsys)
+    assert reports.main(guarded) == 0
+    initial = json.loads(capsys.readouterr().out)
+    assert initial["windows"][-1]["missing_outcomes"] == 1
+    assert sum(f["paired_feature_support"] for f in initial["windows"]) == 7
+    assert sum(f["paired_with_opportunity_label"] for f in initial["windows"]) == 7
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    original = PlayerSnapshotStore.player_stream_sha256
+
+    def import_after_digest(reader, **kwargs):
+        digest = original(reader, **kwargs)
+        append(store, 10, 20, 17, 11, day(10.8))
+        return digest
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PlayerSnapshotStore, "player_stream_sha256", import_after_digest)
+        assert reports.main(guarded) == 0
+    assert json.loads(capsys.readouterr().out) == initial
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("stale archive digest must reject before feature building")
+
+    monkeypatch.setattr(reports, "build_chronological_datasets", forbidden)
+    with pytest.raises(SystemExit) as exc:
+        reports.main(guarded)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1 and "registered archive fingerprint" in captured.err and not captured.out
+
+
+def test_selection_feature_audit_requires_both_fingerprints(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    _, _, _, _, _, args = evaluation
+    guarded, _ = _registered_feature_args(args, capsys)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid registered inputs must fail before archive access")
+
+    monkeypatch.setattr(reports, "PlayerSnapshotStore", forbidden)
+    for invalid in ([*args, "--audit-features"],
+                    [*args, "--audit-features", "--expected-plan-sha256", "a" * 64],
+                    [*args, "--audit-features", "--expected-archive-sha256", "a" * 64],
+                    [*guarded, "--audit-coverage"]):
+        with pytest.raises(SystemExit) as exc:
+            reports.main(invalid)
+        assert exc.value.code == 2 and not capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        reports.main([*guarded, "--seed", "24"])
+    assert exc.value.code == 1 and "registered plan fingerprint" in capsys.readouterr().err

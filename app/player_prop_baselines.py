@@ -6,6 +6,7 @@ from statistics import mean
 from typing import Iterable, Literal
 
 from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets, walk_forward_decisions
+from .player_prop_features import PlayerFeatures
 from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -140,6 +141,14 @@ def _diagnose_efficiency(
     )
 
 
+def opportunity_feature_support(features: PlayerFeatures) -> Literal["unavailable", "lookback_only", "paired"]:
+    """Report the existing baseline's feature eligibility, independent of priors and labels."""
+    if (features.outcome_mean is None or features.opportunity_mean is None
+            or features.efficiency_per_opportunity is None):
+        return "unavailable"
+    return "lookback_only" if features.recent_opportunity_mean is None else "paired"
+
+
 def compare_player_baselines(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
     train_cutoff: datetime, labels_as_of: datetime, include_fixtures: bool = False,
@@ -168,12 +177,13 @@ def compare_player_baselines(
         rolling = features.outcome_mean
         historical_volume = features.opportunity_mean
         historical_rate = features.efficiency_per_opportunity
-        if rolling is None or historical_volume is None or historical_rate is None:
+        support = opportunity_feature_support(features)
+        if support == "unavailable":
             continue
         volume = _shrink(historical_volume, features.opportunity_games, volume_prior)
         rate = _shrink(historical_rate, features.paired_games, rate_prior)
         recent_volume = None
-        if features.recent_opportunity_mean is not None:
+        if support == "paired":
             recent_volume = _shrink(
                 features.recent_opportunity_mean, features.recent_opportunity_games, volume_prior,
             )
