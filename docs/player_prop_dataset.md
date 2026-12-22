@@ -223,6 +223,37 @@ overlapping training histories can make periods dependent and the range
 too narrow. Evaluating several window lengths and selecting one on these
 same outcomes would require further independent validation.
 
+### Chronological opportunity window selection
+
+Call `app.player_prop_baselines.compare_walk_forward_opportunity_selection`
+with the same decisions and windows to replay a fixed selection policy.
+Choose `lookback`, `recent`, and `min_validation` (default 20 paired
+decisions) before inspecting results. It first builds the existing
+walk-forward forecasts on one archive snapshot. For each fold, compare
+the two opportunity MAEs using only earlier folds whose frozen
+`labels_as_of` is at or before this fold's training cutoff. Labels at the
+freeze instant itself are excluded by the dataset builder. An earlier
+window whose labels are not frozen yet contributes nothing until a
+later cutoff; do not reinterpret revisions from any future archive view.
+
+The policy selects the recent window only when enough matched prior
+decisions exist and recent MAE is strictly lower. Ties and insufficient
+history select the longer window. Each fold exposes the frozen validation
+comparison, selected window, and held-out opportunity comparison.
+The selected and two fixed baselines are scored on exactly the same
+paired held-out opportunity rows, including explicit zeros and excluding
+missing opportunity labels or recent forecasts. Empty folds have no
+selected error. The pooled MAEs weight each paired decision equally;
+they do not average fold means equally.
+
+This is a retrospective comparison of a prespecified policy, not a live
+selector or a recommendation to change production forecasts. It evaluates
+opportunity error rather than outcome error, does not score unpaired games,
+and may conservatively exclude usable earlier labels until their entire
+fold freezes. It does not establish probability calibration or profitability.
+Do not tune the policy threshold or window candidates on these holdouts
+without a new independent validation period.
+
 ## Rolling outcome intervals
 
 `app.player_prop_intervals.evaluate_rolling_intervals` measures how often a
