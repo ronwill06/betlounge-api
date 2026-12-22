@@ -205,9 +205,130 @@ def test_selection_report_digest_and_scores_share_one_snapshot(evaluation, capsy
 
     with monkeypatch.context() as patch:
         patch.setattr(PlayerSnapshotStore, "player_stream_sha256", import_after_digest)
-        assert main(args) == 0
+        assert main([*args, "--expected-archive-sha256", initial["archive_sha256"]]) == 0
     assert json.loads(capsys.readouterr().out) == initial
+    with pytest.raises(SystemExit):
+        main([*args, "--expected-archive-sha256", initial["archive_sha256"]])
+    assert "registered archive fingerprint" in capsys.readouterr().err
     assert main(args) == 0
     revised = json.loads(capsys.readouterr().out)
     assert revised["archive_sha256"] != initial["archive_sha256"]
     assert revised["selection"]["outcome_comparison"] != initial["selection"]["outcome_comparison"]
+
+
+def test_selection_plan_fingerprint_does_not_open_archive_or_score(evaluation, tmp_path, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    _, rows, windows, decisions_path, windows_path, args = evaluation
+    assert reports.main(args) == 0
+    original = json.loads(capsys.readouterr().out)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("plan fingerprint must not open the archive or score outcomes")
+
+    monkeypatch.setattr(reports, "PlayerSnapshotStore", forbidden)
+    monkeypatch.setattr(reports, "compare_walk_forward_opportunity_selection", forbidden)
+    plan_args = [*args[2:], "--fingerprint-plan"]
+    output = tmp_path / "registered-plan.json"
+    assert reports.main([*plan_args, "--save-report", str(output)]) == 0
+    stdout = capsys.readouterr().out
+    plan = json.loads(stdout)
+    assert output.read_text() == stdout and S_IMODE(output.stat().st_mode) == 0o600
+    assert plan["format"] == "betlounge-player-opportunity-selection-plan-v1"
+    assert plan["plan_sha256"] == original["plan_sha256"]
+    assert plan["input_decisions"] == 11 and plan["holdout_decisions"] == 8
+    assert plan["options"] == original["options"]
+    assert "selection" not in plan and "uncertainty" not in plan and "archive_sha256" not in plan
+    assert "nba:nba_stats:player:p" not in json.dumps(plan)
+    zone = timezone(timedelta(hours=-8))
+    write(decisions_path, [
+        {**row, **{k: datetime.fromisoformat(row[k]).astimezone(zone).isoformat()
+                    for k in ("target_start", "as_of", "schedule_available_at")}}
+        for row in reversed(rows)
+    ])
+    write(windows_path, [
+        {k: datetime.fromisoformat(v).astimezone(zone).isoformat() for k, v in row.items()}
+        for row in windows
+    ])
+    assert reports.main(plan_args) == 0
+    assert json.loads(capsys.readouterr().out) == plan
+
+
+def test_selection_plan_guard_rejects_changed_inputs_before_opening_archive(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    _, rows, windows, decisions_path, windows_path, args = evaluation
+    assert reports.main([*args[2:], "--fingerprint-plan"]) == 0
+    digest = json.loads(capsys.readouterr().out)["plan_sha256"]
+    guarded = [*args, "--expected-plan-sha256", digest]
+    assert reports.main(guarded) == 0
+    assert json.loads(capsys.readouterr().out)["plan_sha256"] == digest
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a changed or invalid registered plan must fail before archive access")
+
+    monkeypatch.setattr(reports, "PlayerSnapshotStore", forbidden)
+    for override in (["--recent", "2"], ["--seed", "24"], ["--resamples", "201"],
+                     ["--min-validation", "2"]):
+        with pytest.raises(SystemExit) as exc:
+            reports.main([*guarded, *override])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "registered plan fingerprint" in captured.err and not captured.out
+    # Even a correction to a decision that isn't scored by a fold changes the plan.
+    write(decisions_path, [{**rows[0], "schedule_evidence": "fixture://changed"}, *rows[1:]])
+    with pytest.raises(SystemExit):
+        reports.main(guarded)
+    assert "registered plan fingerprint" in capsys.readouterr().err
+    write(decisions_path, rows)
+    write(windows_path, [{**windows[0], "labels_as_of": day(5).isoformat()}, *windows[1:]])
+    with pytest.raises(SystemExit):
+        reports.main(guarded)
+    assert "registered plan fingerprint" in capsys.readouterr().err
+    write(windows_path, windows)
+    for flag in ("--expected-plan-sha256", "--expected-archive-sha256"):
+        with pytest.raises(SystemExit):
+            reports.main([*args, flag, "not-a-sha256"])
+        assert not capsys.readouterr().out
+
+
+def test_selection_archive_guard_rejects_changed_visible_inputs_before_scoring(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    store, _, _, _, _, args = evaluation
+    assert reports.main(args) == 0
+    initial = json.loads(capsys.readouterr().out)
+    guarded = [*args, "--expected-plan-sha256", initial["plan_sha256"],
+               "--expected-archive-sha256", initial["archive_sha256"]]
+    assert reports.main(guarded) == 0
+    assert json.loads(capsys.readouterr().out) == initial
+    append(store, 9, 35, 99, 11, day(9.8))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("archive fingerprint mismatch must fail before evaluation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "compare_walk_forward_opportunity_selection", forbidden)
+        with pytest.raises(SystemExit) as exc:
+            reports.main(guarded)
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "registered archive fingerprint" in captured.err and not captured.out
+    assert reports.main(args) == 0
+    revised = json.loads(capsys.readouterr().out)
+    append(store, 9, 35, 100, 12, day(11))
+    assert reports.main([*args, "--expected-archive-sha256", revised["archive_sha256"]]) == 0
+    assert json.loads(capsys.readouterr().out) == revised
+
+
+def test_selection_plan_cli_modes_reject_incompatible_flags(evaluation, capsys):
+    from app.player_prop_selection_report import main
+
+    _, _, _, _, _, args = evaluation
+    for invalid in ([*args, "--fingerprint-plan"], args[2:],
+                    [*args[2:], "--fingerprint-plan", "--expected-archive-sha256", "a" * 64],
+                    [*args[2:], "--fingerprint-plan", "--expected-plan-sha256", "a" * 64]):
+        with pytest.raises(SystemExit) as exc:
+            main(invalid)
+        assert exc.value.code == 2
+        assert not capsys.readouterr().out

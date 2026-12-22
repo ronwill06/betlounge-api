@@ -306,7 +306,26 @@ example, one entry in a hypothetical plan is:
 ]
 ```
 
-Run the following with your own authorized data and prespecified windows:
+Register the plan **before** examining outcome scores. This mode validates
+the same complete decision universe, windows and options as the evaluator
+and prints their normalized SHA-256 with aggregate counts. It does not
+open an archive or score a forecast; omit `--db`. Keep the original inputs
+and record the resulting fingerprint independently (for example, in a
+dated private experiment record).
+
+```sh
+python -m app.player_prop_selection_report --fingerprint-plan \
+  --decisions ~/.betlounge-private/player-decisions-no-lines.json \
+  --windows ~/.betlounge-private/opportunity-windows.json \
+  --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --save-report ~/.betlounge-private/opportunity-selection-plan.json
+```
+
+Use the recorded plan's `plan_sha256` (not a freshly calculated replacement
+after reviewing results) as `--expected-plan-sha256` on the evaluation
+command. Set the shell variable `REGISTERED_PLAN_SHA256` to that recorded
+64-character lowercase hexadecimal value before running the example. A mismatch stops before archive access,
+without producing or saving scores.
 
 ```sh
 python -m app.player_prop_selection_report \
@@ -314,6 +333,7 @@ python -m app.player_prop_selection_report \
   --decisions ~/.betlounge-private/player-decisions-no-lines.json \
   --windows ~/.betlounge-private/opportunity-windows.json \
   --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --expected-plan-sha256 "$REGISTERED_PLAN_SHA256" \
   --save-report ~/.betlounge-private/opportunity-selection-report.json
 ```
 
@@ -337,11 +357,17 @@ seed), independent of decision row order and equivalent UTC offsets.
 the latest label cutoff, including versions not necessarily consumed by a
 particular fold. Both the archive fingerprint and scores are read in a
 single snapshot; a later correction within that outer cutoff can change
-the fingerprint even if the individual fold had already frozen. These
-digests identify inputs for comparison but do not prove historical
-availability or guarantee predictive quality. Register the plan before
-examining scores, keep source rights and timestamp evidence, and use a
-later independent holdout for any revised policy.
+the fingerprint even if the individual fold had already frozen. For a repeat evaluation, also supply the original report's
+`archive_sha256` as `--expected-archive-sha256`. The comparison happens
+within the same read snapshot before model evaluation. An in-scope archive
+change fails closed even if the scores would have been unchanged; an
+addition at or after the latest freeze leaves the fingerprint unchanged.
+Both expected fingerprints are optional for exploratory runs.
+
+These digests identify inputs for comparison but do not prove when the
+plan was registered, whether results were previously inspected, historical
+availability, or predictive quality. Keep source rights and timestamp
+evidence, and use a later independent holdout for any revised policy.
 
 ## Rolling outcome intervals
 
