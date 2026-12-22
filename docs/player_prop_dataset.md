@@ -144,6 +144,24 @@ contribute more. Compare `holdout_decisions`, `holdout_labeled`,
 to see where coverage drops. Periods without pairs remain in the report
 and contribute no errors. With no pairs overall, both pooled MAEs are absent.
 
+Pass the walk-forward report to
+`app.player_prop_interval_uncertainty.bootstrap_volume_mae_difference`
+to estimate the uncertainty of recent-minus-lookback outcome MAE. Negative
+differences favor the recent opportunity window. The function recomputes
+paired absolute error differences from the saved predictions and outcomes.
+It samples whole scored periods with replacement, weighting each draw by
+the number of paired player-game decisions in the sampled periods.
+Unpaired decisions and periods with no pairs contribute no errors.
+At least five scored periods and 200 draws are required (defaults 2,000
+draws and seed 0). The result includes total and scored period counts,
+paired decision count and a 95% percentile range.
+
+This range is conditional on the existing forecasts. It does not refit
+the model or select a window length. Shared players, nearby periods and
+overlapping training histories can make periods dependent and the range
+too narrow. Evaluating several window lengths and selecting one on these
+same outcomes would require further independent validation.
+
 ## Rolling outcome intervals
 
 `app.player_prop_intervals.evaluate_rolling_intervals` measures how often a

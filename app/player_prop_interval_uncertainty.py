@@ -7,6 +7,7 @@ from random import Random
 from statistics import mean
 from typing import Iterable, Literal
 
+from .player_prop_baselines import WalkForwardPlayerBaselines
 from .player_prop_dataset import _utc
 from .player_prop_intervals import (
     PlayerInterval, PlayerIntervalWindow, _validate_coverage, mean_interval_score,
@@ -92,6 +93,36 @@ class OutcomeMAEDifferences:
     ridge_minus_rolling: IntervalScoreUncertainty
     boosted_minus_rolling: IntervalScoreUncertainty
     boosted_minus_ridge: IntervalScoreUncertainty
+
+
+def bootstrap_volume_mae_difference(
+    report: WalkForwardPlayerBaselines, *, resamples: int = 2000, seed: int = 0,
+) -> IntervalScoreUncertainty:
+    """Resample whole matched test periods for recent-minus-lookback MAE."""
+    validated_interval_windows(fold.window for fold in report.folds)
+    blocks = []
+    seen = set()
+    game_windows = {}
+    for index, fold in enumerate(report.folds):
+        start, end = _utc(fold.window.train_cutoff), _utc(fold.window.test_end)
+        gaps = []
+        for row in fold.report.predictions:
+            if not start <= _utc(row.as_of) < end:
+                raise ValueError("prediction outside its test window")
+            key = (row.game_id, row.player_id)
+            if key in seen or game_windows.setdefault(row.game_id, index) != index:
+                raise ValueError("duplicate prediction or game split across test windows")
+            seen.add(key)
+            if row.recent_volume_outcome is None:
+                continue
+            values = (row.actual, row.opportunity_based_outcome, row.recent_volume_outcome)
+            if any(x is None or not isfinite(x) for x in values):
+                raise ValueError("finite paired outcomes and forecasts required")
+            gaps.append(abs(row.actual - row.recent_volume_outcome)
+                        - abs(row.actual - row.opportunity_based_outcome))
+        if gaps:
+            blocks.append((len(gaps), mean(gaps)))
+    return _bootstrap_blocks(blocks, len(report.folds), "mae", resamples, seed)
 
 
 def bootstrap_outcome_mae_differences(
