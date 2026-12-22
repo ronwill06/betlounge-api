@@ -20,7 +20,7 @@ from .player_prop_threshold_walk_forward import validated_calibration_windows
 from .player_prop_xgboost import WalkForwardBoostedIntervals, WalkForwardBoostedOutcomes, _center_mae
 from .probability_metrics import percentile_95
 
-Metric = Literal["interval_score", "mae", "coverage_gap", "joint_brier", "joint_log_loss"]
+Metric = Literal["interval_score", "mae", "opportunity_mae", "coverage_gap", "joint_brier", "joint_log_loss"]
 Model = Literal["rolling", "ridge", "boosted"]
 
 
@@ -98,7 +98,21 @@ class OutcomeMAEDifferences:
 def bootstrap_volume_mae_difference(
     report: WalkForwardPlayerBaselines, *, resamples: int = 2000, seed: int = 0,
 ) -> IntervalScoreUncertainty:
-    """Resample whole matched test periods for recent-minus-lookback MAE."""
+    """Resample whole matched test periods for recent-minus-lookback outcome MAE."""
+    return _bootstrap_baseline_mae_difference(report, "mae", resamples, seed)
+
+
+def bootstrap_opportunity_mae_difference(
+    report: WalkForwardPlayerBaselines, *, resamples: int = 2000, seed: int = 0,
+) -> IntervalScoreUncertainty:
+    """Estimate the paired window gap in opportunity units, not outcome units."""
+    return _bootstrap_baseline_mae_difference(report, "opportunity_mae", resamples, seed)
+
+
+def _bootstrap_baseline_mae_difference(
+    report: WalkForwardPlayerBaselines, metric: Literal["mae", "opportunity_mae"],
+    resamples: int, seed: int,
+) -> IntervalScoreUncertainty:
     validated_interval_windows(fold.window for fold in report.folds)
     blocks = []
     seen = set()
@@ -113,16 +127,26 @@ def bootstrap_volume_mae_difference(
             if key in seen or game_windows.setdefault(row.game_id, index) != index:
                 raise ValueError("duplicate prediction or game split across test windows")
             seen.add(key)
-            if row.recent_volume_outcome is None:
-                continue
-            values = (row.actual, row.opportunity_based_outcome, row.recent_volume_outcome)
-            if any(x is None or not isfinite(x) for x in values):
-                raise ValueError("finite paired outcomes and forecasts required")
-            gaps.append(abs(row.actual - row.recent_volume_outcome)
-                        - abs(row.actual - row.opportunity_based_outcome))
+            if metric == "opportunity_mae":
+                actual, reference, recent = (
+                    row.actual_opportunity, row.projected_opportunity, row.recent_projected_opportunity,
+                )
+                if actual is None or recent is None:
+                    continue
+                if any(x is None or not isfinite(x) or x < 0 for x in (actual, reference, recent)):
+                    raise ValueError("finite nonnegative paired opportunities and forecasts required")
+            else:
+                actual, reference, recent = (
+                    row.actual, row.opportunity_based_outcome, row.recent_volume_outcome,
+                )
+                if recent is None:
+                    continue
+                if any(x is None or not isfinite(x) for x in (actual, reference, recent)):
+                    raise ValueError("finite paired outcomes and forecasts required")
+            gaps.append(abs(actual - recent) - abs(actual - reference))
         if gaps:
             blocks.append((len(gaps), mean(gaps)))
-    return _bootstrap_blocks(blocks, len(report.folds), "mae", resamples, seed)
+    return _bootstrap_blocks(blocks, len(report.folds), metric, resamples, seed)
 
 
 def bootstrap_outcome_mae_differences(

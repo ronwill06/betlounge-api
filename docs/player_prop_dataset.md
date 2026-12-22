@@ -203,6 +203,20 @@ At least five scored periods and 200 draws are required (defaults 2,000
 draws and seed 0). The result includes total and scored period counts,
 paired decision count and a 95% percentile range.
 
+For uncertainty in opportunity units instead, call
+`app.player_prop_interval_uncertainty.bootstrap_opportunity_mae_difference`.
+It computes recent-minus-lookback absolute opportunity error differences
+from the same frozen prediction rows as `opportunity_comparison`. Explicit
+zero opportunity labels are included; rows missing an observed opportunity
+or recent forecast are excluded, with no backfilling. The returned
+`metric="opportunity_mae"` distinguishes this result from the outcome MAE
+gap (e.g., minutes rather than points). The estimate matches the pooled
+opportunity MAE difference; each resample weights sampled periods by their
+eligible paired decision counts. Counts and minimum sample requirements
+apply to this eligible cohort, which can be smaller than the outcome
+cohort. The same seed is reproducible for the same report; different
+eligible cohorts need not sample identical periods.
+
 This range is conditional on the existing forecasts. It does not refit
 the model or select a window length. Shared players, nearby periods and
 overlapping training histories can make periods dependent and the range

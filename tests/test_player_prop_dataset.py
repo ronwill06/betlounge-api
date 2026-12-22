@@ -27,7 +27,7 @@ from app.player_prop_interval_uncertainty import (
     bootstrap_interval_score_difference, bootstrap_interval_score_differences,
     bootstrap_joint_brier_difference, bootstrap_joint_shrinkage_differences,
     bootstrap_mae_difference, bootstrap_outcome_mae_differences,
-    bootstrap_volume_mae_difference,
+    bootstrap_opportunity_mae_difference, bootstrap_volume_mae_difference,
 )
 from app.player_prop_dataset import (
     PlayerDecision, audit_player_outcome_coverage, build_chronological_datasets,
@@ -2684,6 +2684,88 @@ def test_volume_bootstrap_rejects_invalid_and_sparse_reports(volume_backtest):
     )))
     with pytest.raises(ValueError, match="five scored windows"):
         bootstrap_volume_mae_difference(replace(report, folds=(unpaired, second, *rest)))
+
+
+def test_opportunity_bootstrap_matches_pooled_opportunity_maes(volume_backtest):
+    report = volume_backtest
+    result = bootstrap_opportunity_mae_difference(report, resamples=300, seed=42)
+    assert result == bootstrap_opportunity_mae_difference(report, resamples=300, seed=42)
+    assert result.difference == pytest.approx(
+        report.opportunity_comparison.recent_mae - report.opportunity_comparison.lookback_mae)
+    assert (result.window_count, result.scored_windows, result.scored_decisions) == (6, 5, 7)
+    assert (result.metric, result.seed, result.resamples) == ("opportunity_mae", 42, 300)
+    assert result.lower < result.upper
+    assert result.difference != pytest.approx(
+        bootstrap_volume_mae_difference(report, resamples=300, seed=42).difference)
+    assert bootstrap_opportunity_mae_difference(
+        replace(report, folds=report.folds[:-1]), resamples=300, seed=42,
+    ) == replace(result, window_count=5)
+
+
+def test_opportunity_bootstrap_preserves_blocks_and_zero_labels(volume_backtest):
+    folds = []
+    for i, fold in enumerate(volume_backtest.folds):
+        rows = fold.report.predictions
+        offsets = (-1, 1) if len(rows) == 2 else (0,) * len(rows)
+        predictions = tuple(
+            replace(p, actual_opportunity=0, projected_opportunity=5,
+                    recent_projected_opportunity=3 + offset,
+                    recent_volume_outcome=p.actual + 1000)
+            for p, offset in zip(rows, offsets, strict=True)
+        )
+        if i == 1:
+            p = rows[0]
+            predictions += (
+                replace(p, player_id="missing_actual", actual_opportunity=None,
+                        projected_opportunity=1000, recent_projected_opportunity=1),
+                replace(p, player_id="missing_recent", actual_opportunity=40,
+                        projected_opportunity=1000, recent_projected_opportunity=None),
+            )
+        folds.append(replace(fold, report=replace(fold.report, predictions=predictions)))
+    result = bootstrap_opportunity_mae_difference(replace(volume_backtest, folds=tuple(folds)))
+    assert (result.window_count, result.scored_windows, result.scored_decisions) == (6, 5, 7)
+    assert result.lower == result.difference == result.upper == -2
+
+
+def test_opportunity_bootstrap_rejects_invalid_and_sparse_reports(volume_backtest):
+    report = volume_backtest
+    with pytest.raises(ValueError, match="five scored windows"):
+        bootstrap_opportunity_mae_difference(replace(report, folds=report.folds[1:]))
+    with pytest.raises(ValueError, match="disjoint"):
+        bootstrap_opportunity_mae_difference(replace(report, folds=report.folds * 2))
+    with pytest.raises(ValueError, match="200 resamples"):
+        bootstrap_opportunity_mae_difference(report, resamples=199)
+    with pytest.raises(ValueError, match="integer seed"):
+        bootstrap_opportunity_mae_difference(report, seed=True)
+    first, second, *rest = report.folds
+    row, = first.report.predictions
+    for invalid, message in (
+        (replace(row, as_of=first.window.test_end, actual_opportunity=None), "outside"),
+        (replace(row, actual_opportunity=float("nan")), "finite"),
+        (replace(row, recent_projected_opportunity=float("inf")), "finite"),
+        (replace(row, projected_opportunity=None), "finite"),
+        (replace(row, actual_opportunity=-1), "nonnegative"),
+        (replace(row, recent_projected_opportunity=-1), "nonnegative"),
+        (replace(row, projected_opportunity=-1), "nonnegative"),
+    ):
+        bad = replace(first, report=replace(first.report, predictions=(invalid,)))
+        with pytest.raises(ValueError, match=message):
+            bootstrap_opportunity_mae_difference(replace(report, folds=(bad, second, *rest)))
+    duplicate = replace(first, report=replace(first.report, predictions=(
+        row, replace(row, actual_opportunity=None),
+    )))
+    with pytest.raises(ValueError, match="duplicate"):
+        bootstrap_opportunity_mae_difference(replace(report, folds=(duplicate, second, *rest)))
+    split = replace(second, report=replace(second.report, predictions=second.report.predictions + (
+        replace(row, as_of=second.window.train_cutoff, player_id="other"),
+    )))
+    with pytest.raises(ValueError, match="game split"):
+        bootstrap_opportunity_mae_difference(replace(report, folds=(first, split, *rest)))
+    for unpaired in (replace(row, actual_opportunity=None),
+                     replace(row, recent_projected_opportunity=None)):
+        empty = replace(first, report=replace(first.report, predictions=(unpaired,)))
+        with pytest.raises(ValueError, match="five scored windows"):
+            bootstrap_opportunity_mae_difference(replace(report, folds=(empty, second, *rest)))
 
 
 def test_outcome_bootstrap_matches_pooled_maes_and_excludes_empty_folds(outcome_backtest):
