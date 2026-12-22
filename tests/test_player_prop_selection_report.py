@@ -435,3 +435,151 @@ def test_selection_archive_preflight_rejects_incompatible_modes_and_missing_data
               "--expected-plan-sha256", plan["plan_sha256"]])
     assert exc.value.code == 1 and not capsys.readouterr().out
     assert not missing.exists()
+
+
+def _registered_coverage_args(args, capsys):
+    from app.player_prop_selection_report import main
+
+    assert main([*args[2:], "--fingerprint-plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    guarded = [*args, "--expected-plan-sha256", plan["plan_sha256"]]
+    assert main([*guarded, "--fingerprint-archive"]) == 0
+    archive = json.loads(capsys.readouterr().out)
+    return [*guarded, "--expected-archive-sha256", archive["archive_sha256"], "--audit-coverage"], archive
+
+
+def test_selection_coverage_audit_counts_frozen_labels_without_scoring(tmp_path, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+    from app.historical_ingestion import NflverseAdapter
+    from app import player_prop_dataset
+
+    store = PlayerSnapshotStore(tmp_path / "private" / "nfl.sqlite3")
+    # All observations here are synthetic fixtures. Game one's positive
+    # opportunity becomes visible exactly at the second fold's train cutoff.
+    for i, stats, available in (
+        (1, {"receiving_yards": 20, "targets": 2}, day(2)),
+        (2, {"receiving_yards": 0, "targets": 0}, day(2.5)),
+        (3, {"receiving_yards": 10}, day(3.5)),
+        (4, {"receiving_yards": 9, "targets": 1}, day(4.5)),
+    ):
+        rows = [dict(game_id=f"g{i}", player_id="p", game_start=day(i).isoformat(),
+                     played=True, **stats)]
+        source = SourceSnapshot("nflverse", "player_stats", i, "fixture://nfl",
+                                "fixture://terms", available, available,
+                                AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True)
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+    decisions = [
+        dict(sport="NFL", provider="nflverse", dataset="player_stats",
+             player_id="nfl:nflverse:player:p", game_id=f"nfl:nflverse:game:g{i}",
+             market="receiving_yards", target_start=day(i + (0.1 if i == 4 else 0)).isoformat(),
+             as_of=day(i).isoformat(), schedule_available_at=day(i - 0.1).isoformat(),
+             schedule_evidence="fixture://schedule", is_fixture=True)
+        for i in range(1, 6)
+    ]
+    windows = [dict(train_cutoff=day(i).isoformat(), test_end=day(j).isoformat(),
+                    labels_as_of=day(k).isoformat()) for i, j, k in
+               ((1, 2, 2), (2, 4, 4), (4, 6, 6), (6, 7, 7))]
+    dp, wp = tmp_path / "decisions.json", tmp_path / "windows.json"
+    write(dp, decisions)
+    write(wp, windows)
+    args = ["--db", str(store.path), "--decisions", str(dp), "--windows", str(wp), "--fixtures"]
+    guarded, archive = _registered_coverage_args(args, capsys)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("coverage audit must not fit, score, bootstrap or build features")
+
+    monkeypatch.setattr(reports, "compare_walk_forward_opportunity_selection", forbidden)
+    monkeypatch.setattr(reports, "bootstrap_selected_outcome_mae_differences", forbidden)
+    monkeypatch.setattr(player_prop_dataset, "build_player_features", forbidden)
+    output = tmp_path / "coverage.json"
+    before = store.path.read_bytes()
+    assert reports.main([*guarded, "--save-report", str(output)]) == 0
+    stdout = capsys.readouterr().out
+    result = json.loads(stdout)
+    assert result["format"] == "betlounge-player-opportunity-selection-coverage-v1"
+    assert result["plan_sha256"] == archive["plan_sha256"]
+    assert result["archive_sha256"] == archive["archive_sha256"]
+    assert result["opportunity_market"] == "targets"
+    assert result["archive_cutoff"] == archive["archive_cutoff"]
+    assert "selection" not in result and "uncertainty" not in result
+    assert "nfl:nflverse:player:p" not in stdout and "fixture://schedule" not in stdout
+    assert output.read_text() == stdout and S_IMODE(output.stat().st_mode) == 0o600
+    assert store.path.read_bytes() == before
+    first, second, third, empty = result["windows"]
+    assert first["training"]["decisions"] == 0 and first["holdout"]["missing_outcomes"] == 1
+    assert second["training"]["missing_outcomes"] == 1
+    assert second["training"]["positive_opportunities"] == 0
+    assert second["holdout"] == dict(decisions=2, matched_outcomes=2, missing_outcomes=0,
+                                    identity_conflicts=0, missing_opportunities=1,
+                                    zero_opportunities=1, positive_opportunities=0,
+                                    not_required_opportunities=0)
+    assert third["training"]["positive_opportunities"] == 1
+    assert third["holdout"]["identity_conflicts"] == third["holdout"]["missing_outcomes"] == 1
+    assert empty["holdout"]["decisions"] == 0
+    assert result["folds_without_positive_training_opportunity"] == 2
+
+
+def test_selection_coverage_audit_uses_registered_snapshot(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    store, _, _, _, _, args = evaluation
+    guarded, _ = _registered_coverage_args(args, capsys)
+    assert reports.main(guarded) == 0
+    initial = json.loads(capsys.readouterr().out)
+    assert initial["windows"][-1]["holdout"]["missing_outcomes"] == 1
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    original = PlayerSnapshotStore.player_stream_sha256
+
+    def import_after_digest(reader, **kwargs):
+        digest = original(reader, **kwargs)
+        append(store, 10, 20, 17, 11, day(10.8))
+        return digest
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PlayerSnapshotStore, "player_stream_sha256", import_after_digest)
+        assert reports.main(guarded) == 0
+    assert json.loads(capsys.readouterr().out) == initial
+    with pytest.raises(SystemExit) as exc:
+        reports.main(guarded)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1 and "registered archive fingerprint" in captured.err and not captured.out
+
+
+def test_selection_coverage_audit_requires_both_registered_digests(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    _, _, _, _, _, args = evaluation
+    guarded, _ = _registered_coverage_args(args, capsys)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid registered inputs must fail before archive access")
+
+    monkeypatch.setattr(reports, "PlayerSnapshotStore", forbidden)
+    for invalid in ([*args, "--audit-coverage"],
+                    [*args, "--audit-coverage", "--expected-plan-sha256", "a" * 64],
+                    [*args, "--audit-coverage", "--expected-archive-sha256", "a" * 64],
+                    [*guarded, "--fingerprint-archive"]):
+        with pytest.raises(SystemExit) as exc:
+            reports.main(invalid)
+        assert exc.value.code == 2 and not capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        reports.main([*guarded, "--seed", "24"])
+    assert exc.value.code == 1 and "registered plan fingerprint" in capsys.readouterr().err
+
+
+def test_selection_coverage_audit_distinguishes_markets_without_denominator(evaluation, capsys):
+    from app.player_prop_selection_report import main
+
+    _, rows, _, decisions_path, _, args = evaluation
+    write(decisions_path, [{**row, "market": "minutes"} for row in rows])
+    guarded, _ = _registered_coverage_args(args, capsys)
+    assert main(guarded) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["opportunity_market"] is None
+    assert result["folds_without_positive_training_opportunity"] == len(result["windows"])
+    for fold in result["windows"]:
+        for partition in ("training", "holdout"):
+            counts = fold[partition]
+            assert counts["not_required_opportunities"] == counts["matched_outcomes"]
+            assert counts["missing_opportunities"] == counts["positive_opportunities"] == 0

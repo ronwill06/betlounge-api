@@ -1,6 +1,7 @@
 """Run a prespecified opportunity-window benchmark on an existing private archive."""
 
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -11,7 +12,11 @@ import sqlite3
 
 from .player_decision_file import instant, parse_decisions
 from .player_prop_baselines import MODEL_VERSION, compare_walk_forward_opportunity_selection
-from .player_prop_dataset import PlayerDecision, _validate_decisions, select_decision_window
+from .player_prop_dataset import (
+    PlayerDecision, PlayerOutcomeCoverage, _validate_decisions, audit_player_outcome_coverage,
+    select_decision_window,
+)
+from .player_prop_features import OPPORTUNITY
 from .player_prop_interval_uncertainty import (
     MIN_BOOTSTRAP_RESAMPLES, MIN_BOOTSTRAP_WINDOWS, bootstrap_selected_outcome_mae_differences,
 )
@@ -23,6 +28,7 @@ from .private_files import write_new_private_file
 REPORT_FORMAT = "betlounge-player-opportunity-selection-report-v1"
 PLAN_FORMAT = "betlounge-player-opportunity-selection-plan-v1"
 ARCHIVE_FORMAT = "betlounge-player-opportunity-selection-archive-v1"
+COVERAGE_FORMAT = "betlounge-player-opportunity-selection-coverage-v1"
 WINDOW_FIELDS = ("train_cutoff", "test_end", "labels_as_of")
 
 
@@ -156,6 +162,60 @@ def fingerprint_selection_archive(
             "archive_sha256": digest, "archive_cutoff": plan.archive_cutoff}
 
 
+def _coverage_summary(coverage: PlayerOutcomeCoverage) -> dict:
+    statuses = Counter(match.opportunity_status for match in coverage.matched)
+    return dict(
+        decisions=coverage.decision_count, matched_outcomes=len(coverage.matched),
+        missing_outcomes=len(coverage.missing_outcome_keys),
+        identity_conflicts=len(coverage.identity_conflict_keys),
+        missing_opportunities=statuses["missing"], zero_opportunities=statuses["zero"],
+        positive_opportunities=statuses["positive"], not_required_opportunities=statuses["not_required"],
+    )
+
+
+def audit_selection_coverage(
+    *, db: Path, decisions_path: Path, windows_path: Path,
+    expected_plan_sha256: str, expected_archive_sha256: str, **options,
+) -> dict:
+    """Count frozen labels for all registered folds without fitting or scoring."""
+    if expected_plan_sha256 is None or expected_archive_sha256 is None:
+        raise ValueError("both registered fingerprints are required")
+    plan = _checked_plan(
+        decisions_path=decisions_path, windows_path=windows_path,
+        expected_plan_sha256=expected_plan_sha256, expected_archive_sha256=expected_archive_sha256,
+        **options,
+    )
+    sport, _, _, market, fixtures = plan.decisions[0].stream
+    folds = []
+    with PlayerSnapshotStore(db, read_only=True).read_snapshot() as reader:
+        digest = _checked_archive(reader, plan, expected_archive_sha256)
+        for window in plan.windows:
+            # Match the evaluator's half-open holdout and earlier training
+            # decisions, but never build prediction features or fit priors.
+            holdout, _ = select_decision_window(
+                plan.decisions, start=window.train_cutoff, end=window.test_end,
+            )
+            training = tuple(d for d in plan.decisions if d.as_of < window.train_cutoff)
+            train_coverage = audit_player_outcome_coverage(
+                reader, training, labels_as_of=window.train_cutoff, include_fixtures=fixtures,
+            )
+            test_coverage = audit_player_outcome_coverage(
+                reader, holdout, labels_as_of=window.labels_as_of, include_fixtures=fixtures,
+            )
+            folds.append(dict(
+                **asdict(window), holdout_decisions=len(holdout),
+                training=_coverage_summary(train_coverage), holdout=_coverage_summary(test_coverage),
+            ))
+    return {
+        **_plan_summary(plan), "format": COVERAGE_FORMAT,
+        "archive_sha256": digest, "archive_cutoff": plan.archive_cutoff,
+        "opportunity_market": OPPORTUNITY[sport][market], "windows": folds,
+        "folds_without_positive_training_opportunity": sum(
+            fold["training"]["positive_opportunities"] == 0 for fold in folds
+        ),
+    }
+
+
 def evaluate_selection_report(
     *, db: Path, decisions_path: Path, windows_path: Path, include_fixtures: bool = False,
     lookback: int = 20, recent: int = 5, min_validation: int = 20,
@@ -204,10 +264,11 @@ def evaluate_selection_report(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, help="Existing private player archive (required for evaluation)")
+    parser.add_argument("--db", type=Path, help="Existing private player archive (required except for plan fingerprinting)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fingerprint-plan", action="store_true", help="Register a plan without an archive")
     modes.add_argument("--fingerprint-archive", action="store_true", help="Register an archive without scoring")
+    modes.add_argument("--audit-coverage", action="store_true", help="Audit registered fold labels without scoring")
     parser.add_argument("--expected-plan-sha256", help="Require a matching registered plan")
     parser.add_argument("--expected-archive-sha256", help="Require a matching visible archive")
     parser.add_argument("--decisions", type=Path, required=True, help="Line-free decision JSON array")
@@ -226,9 +287,11 @@ def main(argv=None) -> int:
         )):
             parser.error("--fingerprint-plan does not accept --db or expected fingerprints")
     elif args.db is None:
-        parser.error("--db is required for evaluation or archive fingerprinting")
+        parser.error("--db is required except for plan fingerprinting")
     elif args.fingerprint_archive and args.expected_plan_sha256 is None:
         parser.error("--fingerprint-archive requires --expected-plan-sha256")
+    elif args.audit_coverage and (args.expected_plan_sha256 is None or args.expected_archive_sha256 is None):
+        parser.error("--audit-coverage requires both expected fingerprints")
     options = dict(
         decisions_path=args.decisions, windows_path=args.windows,
         include_fixtures=args.fixtures, lookback=args.lookback, recent=args.recent,
@@ -238,7 +301,12 @@ def main(argv=None) -> int:
         if args.fingerprint_plan:
             result = fingerprint_selection_plan(**options)
         else:
-            operation = fingerprint_selection_archive if args.fingerprint_archive else evaluate_selection_report
+            if args.fingerprint_archive:
+                operation = fingerprint_selection_archive
+            elif args.audit_coverage:
+                operation = audit_selection_coverage
+            else:
+                operation = evaluate_selection_report
             result = operation(
                 db=args.db, expected_plan_sha256=args.expected_plan_sha256,
                 expected_archive_sha256=args.expected_archive_sha256, **options,
