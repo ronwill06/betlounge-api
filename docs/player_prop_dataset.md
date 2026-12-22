@@ -284,6 +284,65 @@ neither metric establishes probability calibration or profitability.
 Do not tune the policy threshold or window candidates on these holdouts
 without a new independent validation period.
 
+### Run the selection benchmark on a private archive
+
+The offline report command reuses the chronological evaluator and paired
+outcome bootstrap above. It needs an **existing** private player archive,
+a line-free JSON array of explicit `PlayerDecision` objects for one
+sport/provider/dataset/market (including earlier training decisions), and
+a predeclared JSON array of test periods. Each window object contains
+exactly `train_cutoff`, `test_end` and `labels_as_of` as ISO-8601 timestamps
+with explicit offsets. Windows must be ordered and disjoint; the end is
+exclusive and labels are frozen strictly before the label cutoff. For
+example, one entry in a hypothetical plan is:
+
+```json
+[
+  {
+    "train_cutoff": "2026-11-01T00:00:00Z",
+    "test_end": "2026-11-08T00:00:00Z",
+    "labels_as_of": "2026-11-10T00:00:00Z"
+  }
+]
+```
+
+Run the following with your own authorized data and prespecified windows:
+
+```sh
+python -m app.player_prop_selection_report \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  --decisions ~/.betlounge-private/player-decisions-no-lines.json \
+  --windows ~/.betlounge-private/opportunity-windows.json \
+  --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --save-report ~/.betlounge-private/opportunity-selection-report.json
+```
+
+Use `--fixtures` only with synthetic fixture decisions and archive rows;
+the default is real-data mode. The full decision universe is validated
+before the database is opened, including decisions outside test windows.
+No provider requests, archive creation, quote fetching, or production
+forecasts are performed. The command prints aggregate JSON; the optional
+saved report is an owner-only file and cannot replace an existing path.
+
+The report records the model version, stream, options, all fold cutoffs,
+planned holdout counts, paired counts, selected windows and both types of
+MAE. If fewer than five folds have paired outcomes, it reports
+`insufficient_scored_folds` and null uncertainty instead of manufacturing
+bounds. Sparse training data still fails the evaluation.
+
+Keep the original decision/window files and code revision. `plan_sha256`
+fingerprints normalized decisions, cutoffs and options (including the
+seed), independent of decision row order and equivalent UTC offsets.
+`archive_sha256` fingerprints the selected archived stream strictly before
+the latest label cutoff, including versions not necessarily consumed by a
+particular fold. Both the archive fingerprint and scores are read in a
+single snapshot; a later correction within that outer cutoff can change
+the fingerprint even if the individual fold had already frozen. These
+digests identify inputs for comparison but do not prove historical
+availability or guarantee predictive quality. Register the plan before
+examining scores, keep source rights and timestamp evidence, and use a
+later independent holdout for any revised policy.
+
 ## Rolling outcome intervals
 
 `app.player_prop_intervals.evaluate_rolling_intervals` measures how often a
