@@ -1169,7 +1169,7 @@ def test_baselines_share_holdout_and_use_only_pregame_inputs(store):
     append_nba(store, 1, day(1), 90, version=4, available=day(7.5), minutes=38)
     append_nba(store, 6, day(6), 20, version=5, available=day(8), minutes=35)
     revised = compare_baselines(store, decisions)
-    assert revised.predictions == (replace(prediction, actual=20),)
+    assert revised.predictions == (replace(prediction, actual=20, actual_opportunity=35),)
     assert revised.rolling_outcome_mae == 5
 
 
@@ -1182,6 +1182,9 @@ def test_baseline_abstentions_show_label_and_prediction_coverage(store):
     assert report.holdout_labeled == 1
     assert report.predictions == ()
     assert report.rolling_outcome_mae is report.opportunity_based_mae is None
+    summary = report.opportunity_comparison
+    assert summary.paired_count == summary.missing_actual_count == summary.zero_actual_count == 0
+    assert summary.lookback_mae is summary.recent_mae is None
 
 
 def test_baselines_require_positive_training_opportunity(store):
@@ -1252,6 +1255,11 @@ def test_recent_volume_scores_only_matched_games_without_backfilling_missing_tar
     assert equal.volume_comparison.paired_count == 2
     assert equal.volume_comparison.recent_mae == equal.volume_comparison.lookback_mae
     assert equal.volume_comparison.recent_mae == report.opportunity_based_mae
+    # A recorded zero is a valid observed opportunity, even with zero yards.
+    assert first.actual_opportunity == 0
+    assert equal.opportunity_comparison.paired_count == 2
+    assert equal.opportunity_comparison.zero_actual_count == 1
+    assert equal.opportunity_comparison.missing_actual_count == 0
 
     replay = compare_walk_forward_player_baselines(
         store, decisions, include_fixtures=True, lookback=3, recent=1,
@@ -1261,6 +1269,47 @@ def test_recent_volume_scores_only_matched_games_without_backfilling_missing_tar
     assert replay.scored_decisions == 2
     assert replay.volume_comparison.paired_count == 1
     assert replay.volume_comparison == replay.folds[1].report.volume_comparison
+    assert replay.opportunity_comparison == replay.folds[1].report.opportunity_comparison
+
+
+def test_opportunity_errors_exclude_missing_labels_and_keep_zero_labels(store):
+    decisions = []
+    for i, targets, yards in [(1, 6, 60), (4, None, 20), (5, 0, 0), (6, 3, 18)]:
+        rows = [dict(game_id=str(i), player_id="p", game_start=day(i).isoformat(),
+                     receiving_yards=yards, targets=targets)]
+        available = day(i + 0.5)
+        source = SourceSnapshot(
+            "nflverse", "player_stats", i, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+        decisions.append(PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        ))
+    options = dict(train_cutoff=day(3), labels_as_of=day(9), include_fixtures=True,
+                   lookback=3, recent=2)
+    report = compare_player_baselines(store, decisions, **options)
+    assert report.volume_comparison.paired_count == 3
+    assert [p.actual_opportunity for p in report.predictions] == [None, 0, 3]
+    summary = report.opportunity_comparison
+    assert (summary.paired_count, summary.missing_actual_count, summary.zero_actual_count) == (2, 1, 1)
+    assert summary.lookback_mae == pytest.approx((6 + (36 / 7 - 3)) / 2)
+    assert summary.recent_mae == pytest.approx((6 + (5 - 3)) / 2)
+    missing = compare_player_baselines(store, decisions[:2], **options).opportunity_comparison
+    assert missing.paired_count == 0 and missing.missing_actual_count == 1
+    assert missing.lookback_mae is missing.recent_mae is None
+    replay = compare_walk_forward_player_baselines(
+        store, decisions, include_fixtures=True, lookback=3, recent=2,
+        windows=[PlayerIntervalWindow(day(3), day(5), day(5)),
+                 PlayerIntervalWindow(day(5), day(7), day(9))],
+    )
+    assert replay.folds[0].report.opportunity_comparison == missing
+    second = replay.folds[1].report.opportunity_comparison
+    assert replay.opportunity_comparison == replace(second, missing_actual_count=1)
+    assert replay.opportunity_comparison.paired_count == 2
+    assert replay.opportunity_comparison.zero_actual_count == 1
 
 
 def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(store):
@@ -1276,7 +1325,12 @@ def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(st
     assert prediction.recent_volume_outcome == 22
     append_nba(store, 1, day(1), 40, version=5, available=day(7.5), minutes=40)
     append_nba(store, 6, day(6), 15, version=6, available=day(8), minutes=42)
-    assert compare_player_baselines(store, decisions, **options) == report
+    revised = compare_player_baselines(store, decisions, **options)
+    assert revised.predictions == (replace(prediction, actual_opportunity=42),)
+    assert revised.volume_comparison == report.volume_comparison
+    assert report.opportunity_comparison.recent_mae == 12
+    assert revised.opportunity_comparison.recent_mae == 20
+    assert compare_player_baselines(store, decisions, **dict(options, labels_as_of=day(8))) == report
 
 
 def test_volume_walk_forward_refits_priors_and_pools_matched_decisions(store):
@@ -1310,6 +1364,12 @@ def test_volume_walk_forward_refits_priors_and_pools_matched_decisions(store):
         assert getattr(pooled, metric) == pytest.approx((a + 2 * b) / 3)
     unscored = compare_walk_forward_player_baselines(store, decisions, windows=windows[-1:], **options)
     assert unscored.volume_comparison.lookback_mae is unscored.volume_comparison.recent_mae is None
+    assert result.opportunity_comparison.paired_count == 3
+    for metric in ("lookback_mae", "recent_mae"):
+        a, b = (getattr(fold.opportunity_comparison, metric) for fold in (first, second))
+        assert getattr(result.opportunity_comparison, metric) == pytest.approx((a + 2 * b) / 3)
+    assert unscored.opportunity_comparison.paired_count == 0
+    assert unscored.opportunity_comparison.lookback_mae is None
 
 
 def test_volume_walk_forward_preserves_one_snapshot_during_a_correction(store, monkeypatch):
@@ -1843,6 +1903,9 @@ def test_mlb_game_total_opportunities_pair_with_frozen_outcomes(store):
     prediction, = report.predictions
     assert prediction.recent_projected_opportunity == pytest.approx((4 + 3 + 5 * 5) / 7)
     assert report.volume_comparison.recent_mae == report.opportunity_based_mae
+    assert prediction.actual_opportunity == 4
+    assert report.opportunity_comparison.recent_mae == pytest.approx(abs(
+        (4 + 3 + 5 * 5) / 7 - 4))
 
 
 def prop_quote(game, **changes):
