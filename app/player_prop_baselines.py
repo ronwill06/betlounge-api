@@ -9,7 +9,7 @@ from .player_prop_dataset import PlayerDecision, build_chronological_datasets, w
 from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_snapshot_store import PlayerSnapshotStore
 
-MODEL_VERSION = "player_prop_baselines_v3"
+MODEL_VERSION = "player_prop_baselines_v4"
 PRIOR_GAMES = 5
 
 
@@ -26,6 +26,13 @@ class PlayerBaselinePrediction:
     recent_projected_opportunity: float | None = None
     recent_volume_outcome: float | None = None
     actual_opportunity: float | None = None
+
+    @property
+    def actual_efficiency(self) -> float | None:
+        """Observed rate from frozen holdout labels, never a forecast input."""
+        if self.actual_opportunity is None or self.actual_opportunity <= 0:
+            return None
+        return self.actual / self.actual_opportunity
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,17 @@ class OpportunityComparison:
 
 
 @dataclass(frozen=True)
+class EfficiencyDiagnostics:
+    """Per-decision errors in outcome units per opportunity."""
+
+    scored_count: int
+    missing_actual_count: int
+    zero_actual_count: int
+    mae: float | None
+    mean_error: float | None
+
+
+@dataclass(frozen=True)
 class PlayerBaselineReport:
     train_cutoff: datetime
     train_opportunity_count: int
@@ -62,6 +80,7 @@ class PlayerBaselineReport:
     opportunity_based_mae: float | None
     volume_comparison: VolumeComparison
     opportunity_comparison: OpportunityComparison
+    efficiency_diagnostics: EfficiencyDiagnostics
     model_version: str = MODEL_VERSION
 
 
@@ -95,6 +114,29 @@ def _compare_opportunity(
         if paired else None,
         recent_mae=mean(abs(p.actual_opportunity - p.recent_projected_opportunity) for p in paired)
         if paired else None,
+    )
+
+
+def _diagnose_efficiency(
+    predictions: Iterable[PlayerBaselinePrediction],
+) -> EfficiencyDiagnostics:
+    errors = []
+    missing = zero = 0
+    for prediction in predictions:
+        if prediction.actual_opportunity is None:
+            missing += 1
+        elif prediction.actual_opportunity == 0:
+            zero += 1
+        else:
+            actual_rate = prediction.actual_efficiency
+            if actual_rate is not None:
+                errors.append(prediction.projected_efficiency - actual_rate)
+    return EfficiencyDiagnostics(
+        scored_count=len(errors),
+        missing_actual_count=missing,
+        zero_actual_count=zero,
+        mae=mean(abs(error) for error in errors) if errors else None,
+        mean_error=mean(errors) if errors else None,
     )
 
 
@@ -163,6 +205,7 @@ def compare_player_baselines(
         ) if predictions else None,
         volume_comparison=_compare_volume(predictions, lookback, recent),
         opportunity_comparison=_compare_opportunity(predictions),
+        efficiency_diagnostics=_diagnose_efficiency(predictions),
     )
 
 
@@ -180,6 +223,7 @@ class WalkForwardPlayerBaselines:
     scored_decisions: int
     volume_comparison: VolumeComparison
     opportunity_comparison: OpportunityComparison
+    efficiency_diagnostics: EfficiencyDiagnostics
 
 
 def compare_walk_forward_player_baselines(
@@ -214,4 +258,5 @@ def compare_walk_forward_player_baselines(
         scored_decisions=sum(len(f.report.predictions) for f in folds),
         volume_comparison=_compare_volume(predictions, lookback, recent),
         opportunity_comparison=_compare_opportunity(predictions),
+        efficiency_diagnostics=_diagnose_efficiency(predictions),
     )

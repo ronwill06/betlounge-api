@@ -1185,6 +1185,9 @@ def test_baseline_abstentions_show_label_and_prediction_coverage(store):
     summary = report.opportunity_comparison
     assert summary.paired_count == summary.missing_actual_count == summary.zero_actual_count == 0
     assert summary.lookback_mae is summary.recent_mae is None
+    efficiency = report.efficiency_diagnostics
+    assert efficiency.scored_count == efficiency.missing_actual_count == efficiency.zero_actual_count == 0
+    assert efficiency.mae is efficiency.mean_error is None
 
 
 def test_baselines_require_positive_training_opportunity(store):
@@ -1300,6 +1303,13 @@ def test_opportunity_errors_exclude_missing_labels_and_keep_zero_labels(store):
     missing = compare_player_baselines(store, decisions[:2], **options).opportunity_comparison
     assert missing.paired_count == 0 and missing.missing_actual_count == 1
     assert missing.lookback_mae is missing.recent_mae is None
+    efficiency = report.efficiency_diagnostics
+    assert [p.actual_efficiency for p in report.predictions] == [None, None, 6]
+    assert (efficiency.scored_count, efficiency.missing_actual_count, efficiency.zero_actual_count) == (1, 1, 1)
+    assert efficiency.mae == efficiency.mean_error == pytest.approx(4)
+    no_rate = compare_player_baselines(store, decisions[:3], **options).efficiency_diagnostics
+    assert (no_rate.scored_count, no_rate.missing_actual_count, no_rate.zero_actual_count) == (0, 1, 1)
+    assert no_rate.mae is no_rate.mean_error is None
     replay = compare_walk_forward_player_baselines(
         store, decisions, include_fixtures=True, lookback=3, recent=2,
         windows=[PlayerIntervalWindow(day(3), day(5), day(5)),
@@ -1310,6 +1320,63 @@ def test_opportunity_errors_exclude_missing_labels_and_keep_zero_labels(store):
     assert replay.opportunity_comparison == replace(second, missing_actual_count=1)
     assert replay.opportunity_comparison.paired_count == 2
     assert replay.opportunity_comparison.zero_actual_count == 1
+    assert replay.efficiency_diagnostics == replace(
+        replay.folds[1].report.efficiency_diagnostics, missing_actual_count=1,
+    )
+
+
+def test_efficiency_diagnostics_do_not_require_recent_volume(store):
+    decisions = []
+    for i, targets, yards in [(1, 6, 60), (2, None, 0), (4, 2, 0)]:
+        rows = [dict(game_id=str(i), player_id="p", game_start=day(i).isoformat(),
+                     receiving_yards=yards, targets=targets)]
+        available = day(i + 0.5)
+        source = SourceSnapshot(
+            "nflverse", "player_stats", i, "fixture://nfl", "fixture://terms",
+            available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+        )
+        store.append(source, NflverseAdapter().normalize_player_stats(source, rows))
+        decisions.append(PlayerDecision(
+            "NFL", "nflverse", "player_stats", "nfl:nflverse:player:p",
+            f"nfl:nflverse:game:{i}", "receiving_yards", day(i), day(i),
+            day(i - 0.1), "fixture://schedule", True,
+        ))
+    report = compare_player_baselines(
+        store, decisions, train_cutoff=day(3), labels_as_of=day(9),
+        include_fixtures=True, lookback=3, recent=1,
+    )
+    prediction, = report.predictions
+    assert prediction.recent_projected_opportunity is None
+    assert report.opportunity_comparison.paired_count == 0
+    assert prediction.actual_efficiency == 0
+    assert prediction.projected_efficiency == 10
+    efficiency = report.efficiency_diagnostics
+    assert (efficiency.scored_count, efficiency.missing_actual_count, efficiency.zero_actual_count) == (1, 0, 0)
+    assert efficiency.mae == efficiency.mean_error == 10
+
+
+def test_efficiency_diagnostics_pool_decisions_not_folds(store):
+    for i, (game, points) in enumerate([(1, 20), (4, 40), (5, 0), (6, 20)]):
+        append_nba(store, game, day(game), points, minutes=20, version=i+1,
+                   available=day(game + 0.2))
+    decisions = [decision(game, day(game)) for game in (1, 4, 5, 6, 7)]
+    result = compare_walk_forward_player_baselines(
+        store, decisions, include_fixtures=True, lookback=3, recent=1,
+        windows=[PlayerIntervalWindow(day(3), day(5), day(5)),
+                 PlayerIntervalWindow(day(5), day(7), day(7)),
+                 PlayerIntervalWindow(day(7), day(8), day(9))],
+    )
+    first, second, empty = (fold.report.efficiency_diagnostics for fold in result.folds)
+    assert first.scored_count == 1
+    assert first.mae == 1 and first.mean_error == -1
+    assert second.scored_count == 2
+    assert second.mae == second.mean_error == pytest.approx((1.5 + 0.3125) / 2)
+    assert empty.scored_count == 0 and empty.mae is empty.mean_error is None
+    pooled = result.efficiency_diagnostics
+    assert pooled.scored_count == result.scored_decisions == 3
+    assert pooled.missing_actual_count == pooled.zero_actual_count == 0
+    assert pooled.mae == pytest.approx((1 + 1.5 + 0.3125) / 3)
+    assert pooled.mean_error == pytest.approx((-1 + 1.5 + 0.3125) / 3)
 
 
 def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(store):
@@ -1330,6 +1397,11 @@ def test_recent_volume_freezes_training_prior_and_excludes_boundary_revisions(st
     assert revised.volume_comparison == report.volume_comparison
     assert report.opportunity_comparison.recent_mae == 12
     assert revised.opportunity_comparison.recent_mae == 20
+    assert prediction.actual_efficiency == 1.5
+    assert report.efficiency_diagnostics.mae == 0.5
+    assert report.efficiency_diagnostics.mean_error == -0.5
+    assert revised.efficiency_diagnostics.mae == pytest.approx(1 - 15 / 42)
+    assert revised.efficiency_diagnostics.mean_error == pytest.approx(1 - 15 / 42)
     assert compare_player_baselines(store, decisions, **dict(options, labels_as_of=day(8))) == report
 
 
@@ -1906,6 +1978,12 @@ def test_mlb_game_total_opportunities_pair_with_frozen_outcomes(store):
     assert prediction.actual_opportunity == 4
     assert report.opportunity_comparison.recent_mae == pytest.approx(abs(
         (4 + 3 + 5 * 5) / 7 - 4))
+    assert prediction.actual_efficiency == 0.25
+    assert report.efficiency_diagnostics.scored_count == 1
+    assert report.efficiency_diagnostics.mae == pytest.approx(abs(
+        prediction.projected_efficiency - 0.25))
+    assert report.efficiency_diagnostics.mean_error == pytest.approx(
+        prediction.projected_efficiency - 0.25)
 
 
 def prop_quote(game, **changes):
