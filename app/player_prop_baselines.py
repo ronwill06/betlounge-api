@@ -3,9 +3,9 @@
 from dataclasses import dataclass
 from datetime import datetime
 from statistics import mean
-from typing import Iterable
+from typing import Iterable, Literal
 
-from .player_prop_dataset import PlayerDecision, build_chronological_datasets, walk_forward_decisions
+from .player_prop_dataset import PlayerDecision, _utc, build_chronological_datasets, walk_forward_decisions
 from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_snapshot_store import PlayerSnapshotStore
 
@@ -259,4 +259,70 @@ def compare_walk_forward_player_baselines(
         volume_comparison=_compare_volume(predictions, lookback, recent),
         opportunity_comparison=_compare_opportunity(predictions),
         efficiency_diagnostics=_diagnose_efficiency(predictions),
+    )
+
+
+@dataclass(frozen=True)
+class OpportunityWindowSelectionFold:
+    window: PlayerIntervalWindow
+    selected_window: Literal["lookback", "recent"]
+    validation: OpportunityComparison
+    holdout: OpportunityComparison
+
+    @property
+    def selected_mae(self) -> float | None:
+        return self.holdout.recent_mae if self.selected_window == "recent" else self.holdout.lookback_mae
+
+
+@dataclass(frozen=True)
+class WalkForwardOpportunitySelection:
+    folds: tuple[OpportunityWindowSelectionFold, ...]
+    lookback: int
+    recent: int
+    min_validation: int
+    paired_count: int
+    lookback_mae: float | None
+    recent_mae: float | None
+    selected_mae: float | None
+
+
+def compare_walk_forward_opportunity_selection(
+    store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
+    windows: Iterable[PlayerIntervalWindow], include_fixtures: bool = False,
+    lookback: int = 20, recent: int = 5, min_validation: int = 20,
+) -> WalkForwardOpportunitySelection:
+    """Replay a fixed two-window selection rule using only matured prior folds."""
+    if type(min_validation) is not int or min_validation < 1:
+        raise ValueError("min_validation must be a positive integer")
+    baseline = compare_walk_forward_player_baselines(
+        store, decisions, windows=windows, include_fixtures=include_fixtures,
+        lookback=lookback, recent=recent,
+    )
+    folds = []
+    for index, fold in enumerate(baseline.folds):
+        # An earlier test period is not necessarily available for validation:
+        # its frozen labels can have a cutoff later than this training instant.
+        validation = _compare_opportunity(
+            row
+            for earlier in baseline.folds[:index]
+            if _utc(earlier.window.labels_as_of) <= _utc(fold.window.train_cutoff)
+            for row in earlier.report.predictions
+        )
+        selected = (
+            "recent" if validation.paired_count >= min_validation
+            and validation.recent_mae < validation.lookback_mae else "lookback"
+        )
+        folds.append(OpportunityWindowSelectionFold(
+            fold.window, selected, validation, fold.report.opportunity_comparison,
+        ))
+    paired_count = baseline.opportunity_comparison.paired_count
+    selected_mae = (
+        sum(fold.holdout.paired_count * fold.selected_mae
+            for fold in folds if fold.holdout.paired_count) / paired_count
+        if paired_count else None
+    )
+    return WalkForwardOpportunitySelection(
+        tuple(folds), lookback, recent, min_validation, paired_count,
+        baseline.opportunity_comparison.lookback_mae,
+        baseline.opportunity_comparison.recent_mae, selected_mae,
     )

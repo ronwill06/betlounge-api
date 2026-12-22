@@ -15,7 +15,10 @@ from app.historical_ingestion import (
     AvailabilityBasis, MlbGameTotalsAdapter, NbaGameLogAdapter, NflverseAdapter, SourceSnapshot,
     sha256_rows,
 )
-from app.player_prop_baselines import compare_player_baselines, compare_walk_forward_player_baselines
+from app.player_prop_baselines import (
+    compare_player_baselines, compare_walk_forward_opportunity_selection,
+    compare_walk_forward_player_baselines,
+)
 from app.player_prop_joint import (
     JointLabelCount, compare_decisive_joint_outcomes, compare_joint_shrinkage,
     compare_walk_forward_joint_shrinkage,
@@ -1323,6 +1326,18 @@ def test_opportunity_errors_exclude_missing_labels_and_keep_zero_labels(store):
     assert replay.efficiency_diagnostics == replace(
         replay.folds[1].report.efficiency_diagnostics, missing_actual_count=1,
     )
+    options = dict(include_fixtures=True, lookback=3, recent=2, min_validation=1)
+    windows = [fold.window for fold in replay.folds]
+    selected = compare_walk_forward_opportunity_selection(store, decisions, windows=windows, **options)
+    assert selected.folds[0].selected_mae is None
+    assert selected.folds[1].validation == missing
+    assert selected.folds[1].selected_window == "lookback"
+    assert selected.paired_count == second.paired_count == 2
+    assert selected.lookback_mae == selected.selected_mae == second.lookback_mae
+    assert selected.recent_mae == second.recent_mae
+    empty = compare_walk_forward_opportunity_selection(store, decisions, windows=windows[:1], **options)
+    assert empty.paired_count == 0
+    assert empty.lookback_mae is empty.recent_mae is empty.selected_mae is None
 
 
 def test_efficiency_diagnostics_do_not_require_recent_volume(store):
@@ -1442,6 +1457,100 @@ def test_volume_walk_forward_refits_priors_and_pools_matched_decisions(store):
         assert getattr(result.opportunity_comparison, metric) == pytest.approx((a + 2 * b) / 3)
     assert unscored.opportunity_comparison.paired_count == 0
     assert unscored.opportunity_comparison.lookback_mae is None
+
+
+@pytest.fixture
+def opportunity_selection_data(store):
+    for i, minutes in enumerate((10, 40, 40, 40, 10, 10)):
+        append_nba(store, i, day(i), minutes, minutes=minutes, version=i + 1,
+                   available=day(i + 0.2))
+    decisions = [decision(i, day(i)) for i in range(7)]
+    windows = [PlayerIntervalWindow(day(i), day(i + 1), day(i + 1)) for i in range(3, 7)]
+    return store, decisions, windows
+
+
+def test_opportunity_window_selection_uses_earlier_frozen_labels(opportunity_selection_data):
+    store, decisions, windows = opportunity_selection_data
+    options = dict(windows=windows, include_fixtures=True, lookback=3, recent=1, min_validation=1)
+    result = compare_walk_forward_opportunity_selection(store, decisions, **options)
+    first, second, third, empty = result.folds
+    assert first.selected_window == "lookback" and first.validation.paired_count == 0
+    assert first.validation.recent_mae is None
+    assert first.holdout.lookback_mae == 10
+    assert first.holdout.recent_mae == pytest.approx(40 - (40 + 5 * 30) / 6)
+    assert second.selected_window == "recent"
+    assert second.validation == first.holdout
+    assert third.validation.paired_count == 2
+    assert third.selected_window == "recent"
+    assert empty.holdout.paired_count == 0 and empty.selected_mae is None
+    assert (result.lookback, result.recent, result.min_validation, result.paired_count) == (3, 1, 1, 3)
+    assert result.lookback_mae == pytest.approx(sum(
+        f.holdout.lookback_mae for f in (first, second, third)) / 3)
+    assert result.recent_mae == pytest.approx(sum(
+        f.holdout.recent_mae for f in (first, second, third)) / 3)
+    assert result.selected_mae == pytest.approx(
+        (first.holdout.lookback_mae + second.holdout.recent_mae + third.holdout.recent_mae) / 3)
+    # Unequal fold sizes must not receive equal weight in the pooled error.
+    unequal = compare_walk_forward_opportunity_selection(
+        store, decisions, **dict(options, windows=[PlayerIntervalWindow(day(3), day(5), day(5)), *windows[2:]]),
+    )
+    a, b, c = unequal.folds
+    assert (a.holdout.paired_count, b.holdout.paired_count, c.holdout.paired_count) == (2, 1, 0)
+    assert unequal.selected_mae == pytest.approx((2 * a.selected_mae + b.selected_mae) / 3)
+
+
+def test_opportunity_window_selection_freeze_boundary_excludes_correction(store):
+    for i, minutes in enumerate((10, 40, 40, 40)):
+        append_nba(store, i, day(i), minutes, minutes=minutes, version=i + 1,
+                   available=day(i + 0.2))
+    append_nba(store, 3, day(3), 5, minutes=5, version=5, available=day(4))
+    append_nba(store, 4, day(4), 10, minutes=10, version=6, available=day(4.2))
+    result = compare_walk_forward_opportunity_selection(
+        store, [decision(i, day(i)) for i in range(5)], include_fixtures=True,
+        lookback=3, recent=1, min_validation=1,
+        windows=[PlayerIntervalWindow(day(3), day(4), day(4)),
+                 PlayerIntervalWindow(day(4), day(5), day(5))],
+    )
+    first, second = result.folds
+    assert first.holdout.lookback_mae == 10
+    assert second.validation == first.holdout and second.selected_window == "recent"
+    # The correction also cannot alter features or priors at the second cutoff.
+    assert second.holdout.recent_mae == pytest.approx((40 + 5 * 32.5) / 6 - 10)
+
+
+def test_opportunity_window_selection_excludes_delayed_folds(opportunity_selection_data):
+    store, decisions, windows = opportunity_selection_data
+    delayed = [replace(windows[0], labels_as_of=day(6)), *windows[1:]]
+    options = dict(windows=delayed, include_fixtures=True, lookback=3, recent=1, min_validation=1)
+    result = compare_walk_forward_opportunity_selection(store, decisions, **options)
+    first, second, third, fourth = result.folds
+    assert first.holdout.paired_count == 1
+    assert second.validation.paired_count == 0 and second.selected_window == "lookback"
+    assert third.validation == second.holdout
+    assert fourth.validation.paired_count == 3
+    # A late correction changes the first fold's frozen label but cannot
+    # influence the second or third fold's selection before day 6.
+    append_nba(store, 3, day(3), 5, minutes=5, version=7, available=day(5.5))
+    revised = compare_walk_forward_opportunity_selection(store, decisions, **options)
+    assert revised.folds[0].holdout != first.holdout
+    assert revised.folds[1:3] == result.folds[1:3]
+    assert revised.folds[3].validation != fourth.validation
+
+
+def test_opportunity_window_selection_requires_history_and_breaks_ties_to_lookback(opportunity_selection_data):
+    store, decisions, windows = opportunity_selection_data
+    options = dict(windows=windows[:3], include_fixtures=True, lookback=3, recent=1)
+    sparse = compare_walk_forward_opportunity_selection(store, decisions, min_validation=3, **options)
+    assert all(f.selected_window == "lookback" for f in sparse.folds)
+    assert sparse.selected_mae == sparse.lookback_mae
+    tied = compare_walk_forward_opportunity_selection(
+        store, decisions, min_validation=1, **dict(options, recent=3),
+    )
+    assert all(f.selected_window == "lookback" for f in tied.folds)
+    assert tied.selected_mae == tied.lookback_mae == tied.recent_mae
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            compare_walk_forward_opportunity_selection(store, decisions, min_validation=invalid, **options)
 
 
 def test_volume_walk_forward_preserves_one_snapshot_during_a_correction(store, monkeypatch):
