@@ -148,6 +148,32 @@ This diagnostic does not evaluate games without an eligible outcome or
 historical efficiency estimate, and it does not measure probability
 calibration or profitability.
 
+### Diagnosing efficiency forecast errors
+
+`player_prop_baselines_v4` adds `efficiency_diagnostics` to the single-fold
+and pooled walk-forward reports. The observed rate (`actual_efficiency`)
+divides the frozen outcome by the frozen positive opportunity, such as
+points per minute, yards per target or hits per plate appearance. The
+pregame efficiency forecast is unchanged. A zero outcome on a positive
+opportunity is a valid rate of zero; a zero or missing denominator has
+no observed rate.
+
+All existing scored outcome predictions can contribute, even when the
+recent opportunity forecast abstains. `scored_count`, `missing_actual_count`
+and `zero_actual_count` partition those predictions. `mae` averages
+absolute rate errors and `mean_error` averages signed forecast-minus-actual
+rate errors (positive means overprediction on average); both are absent
+when no rates can be scored. Pooled metrics weight each eligible held-out
+decision equally, not each fold or each observed opportunity.
+
+These are conditional rate diagnostics on games with both labels and
+sufficient pregame history. They use the same frozen labels as the
+outcome and volume reports, do not refit or select a model, and do not
+partition outcome MAE additively. Small positive denominators can produce
+large rate errors, and missing or zero denominators can affect coverage.
+Compare only within a common statistic and opportunity unit. No predictive
+performance, calibration or profitability improvement is established.
+
 ### Walk-forward opportunity comparison
 
 Call `app.player_prop_baselines.compare_walk_forward_player_baselines` with
