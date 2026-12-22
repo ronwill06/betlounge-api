@@ -9,7 +9,7 @@ from .player_prop_dataset import PlayerDecision, build_chronological_datasets, w
 from .player_prop_intervals import PlayerIntervalWindow, validated_interval_windows
 from .player_snapshot_store import PlayerSnapshotStore
 
-MODEL_VERSION = "player_prop_baselines_v2"
+MODEL_VERSION = "player_prop_baselines_v3"
 PRIOR_GAMES = 5
 
 
@@ -25,6 +25,7 @@ class PlayerBaselinePrediction:
     opportunity_based_outcome: float
     recent_projected_opportunity: float | None = None
     recent_volume_outcome: float | None = None
+    actual_opportunity: float | None = None
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,17 @@ class VolumeComparison:
     lookback: int
     recent: int
     paired_count: int
+    lookback_mae: float | None
+    recent_mae: float | None
+
+
+@dataclass(frozen=True)
+class OpportunityComparison:
+    """Opportunity-unit errors on decisions with both forecasts and a label."""
+
+    paired_count: int
+    missing_actual_count: int
+    zero_actual_count: int
     lookback_mae: float | None
     recent_mae: float | None
 
@@ -49,6 +61,7 @@ class PlayerBaselineReport:
     rolling_outcome_mae: float | None
     opportunity_based_mae: float | None
     volume_comparison: VolumeComparison
+    opportunity_comparison: OpportunityComparison
     model_version: str = MODEL_VERSION
 
 
@@ -65,6 +78,22 @@ def _compare_volume(
         lookback_mae=mean(abs(p.actual - p.opportunity_based_outcome) for p in paired)
         if paired else None,
         recent_mae=mean(abs(p.actual - p.recent_volume_outcome) for p in paired)
+        if paired else None,
+    )
+
+
+def _compare_opportunity(
+    predictions: Iterable[PlayerBaselinePrediction],
+) -> OpportunityComparison:
+    both = [p for p in predictions if p.recent_projected_opportunity is not None]
+    paired = [p for p in both if p.actual_opportunity is not None]
+    return OpportunityComparison(
+        paired_count=len(paired),
+        missing_actual_count=len(both) - len(paired),
+        zero_actual_count=sum(p.actual_opportunity == 0 for p in paired),
+        lookback_mae=mean(abs(p.actual_opportunity - p.projected_opportunity) for p in paired)
+        if paired else None,
+        recent_mae=mean(abs(p.actual_opportunity - p.recent_projected_opportunity) for p in paired)
         if paired else None,
     )
 
@@ -117,6 +146,7 @@ def compare_player_baselines(
             opportunity_based_outcome=volume * rate,
             recent_projected_opportunity=recent_volume,
             recent_volume_outcome=recent_volume * rate if recent_volume is not None else None,
+            actual_opportunity=row.opportunity.value if row.opportunity is not None else None,
         ))
 
     return PlayerBaselineReport(
@@ -132,6 +162,7 @@ def compare_player_baselines(
             abs(p.actual - p.opportunity_based_outcome) for p in predictions
         ) if predictions else None,
         volume_comparison=_compare_volume(predictions, lookback, recent),
+        opportunity_comparison=_compare_opportunity(predictions),
     )
 
 
@@ -148,6 +179,7 @@ class WalkForwardPlayerBaselines:
     holdout_labeled: int
     scored_decisions: int
     volume_comparison: VolumeComparison
+    opportunity_comparison: OpportunityComparison
 
 
 def compare_walk_forward_player_baselines(
@@ -174,11 +206,12 @@ def compare_walk_forward_player_baselines(
                 raise ValueError(f"window starting {window.train_cutoff.isoformat()}: {exc}") from exc
             folds.append(PlayerBaselineFold(window, report))
 
-    predictions = (p for fold in folds for p in fold.report.predictions)
+    predictions = tuple(p for fold in folds for p in fold.report.predictions)
     return WalkForwardPlayerBaselines(
         folds=tuple(folds),
         holdout_decisions=sum(f.report.holdout_decisions for f in folds),
         holdout_labeled=sum(f.report.holdout_labeled for f in folds),
         scored_decisions=sum(len(f.report.predictions) for f in folds),
         volume_comparison=_compare_volume(predictions, lookback, recent),
+        opportunity_comparison=_compare_opportunity(predictions),
     )

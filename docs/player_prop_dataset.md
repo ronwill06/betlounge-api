@@ -111,7 +111,7 @@ probability calibration and market benchmarking to later milestones.
 
 ### Comparing opportunity windows
 
-`player_prop_baselines_v2` also reports `volume_comparison`. It compares
+The baseline also reports `volume_comparison`. It compares
 the same efficiency estimate multiplied by two projections of playing
 volume, such as minutes, targets or plate appearances. The projections use
 the last `lookback` and `recent` outcome games respectively (defaults 20 and
@@ -126,6 +126,27 @@ against each other. They measure outcome errors on the same `paired_count`
 decisions. Both are absent for zero pairs. Check that count against the
 number of predictions before interpreting the result. Missing recent data
 can change which games are scored. Fix windows before holding out games.
+
+### Diagnosing opportunity forecast errors
+
+`player_prop_baselines_v3` records the frozen observed opportunity as
+`actual_opportunity` alongside each existing outcome prediction. This is a
+scoring label only. The opportunity forecast, efficiency forecast and
+outcome forecast still use only pregame inputs and frozen training priors.
+
+`opportunity_comparison` measures MAE in opportunity units (such as minutes,
+targets or plate appearances), separately from outcome MAE. It uses only the
+existing scored outcome rows with both window forecasts and an observed
+opportunity. Missing actual opportunities are counted and excluded from
+both errors. Explicit zero labels are counted and included. Both errors
+are absent if there are no matched opportunity labels.
+
+The same summary is available per walk-forward fold and pooled across all
+folds, weighting each paired decision equally. Its paired count plus its
+missing actual count equals the outcome comparison's paired count.
+This diagnostic does not evaluate games without an eligible outcome or
+historical efficiency estimate, and it does not measure probability
+calibration or profitability.
 
 ### Walk-forward opportunity comparison
 
