@@ -1,16 +1,17 @@
 """Run a prespecified opportunity-window benchmark on an existing private archive."""
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 from .player_decision_file import instant, parse_decisions
 from .player_prop_baselines import MODEL_VERSION, compare_walk_forward_opportunity_selection
-from .player_prop_dataset import _validate_decisions, select_decision_window
+from .player_prop_dataset import PlayerDecision, _validate_decisions, select_decision_window
 from .player_prop_interval_uncertainty import (
     MIN_BOOTSTRAP_RESAMPLES, MIN_BOOTSTRAP_WINDOWS, bootstrap_selected_outcome_mae_differences,
 )
@@ -45,12 +46,30 @@ def _encode(value) -> str:
     return json.dumps(value, default=timestamp, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def evaluate_selection_report(
-    *, db: Path, decisions_path: Path, windows_path: Path, include_fixtures: bool = False,
+class SelectionDigestMismatchError(ValueError):
+    """A registered input fingerprint does not match the current input."""
+
+
+@dataclass(frozen=True)
+class _SelectionPlan:
+    decisions: tuple[PlayerDecision, ...]
+    windows: tuple[PlayerIntervalWindow, ...]
+    holdout_counts: tuple[int, ...]
+    options: dict
+    sha256: str
+
+    @property
+    def stream(self) -> dict:
+        sport, provider, dataset, market, fixtures = self.decisions[0].stream
+        return dict(sport=sport, provider=provider, dataset=dataset, market=market, fixtures=fixtures)
+
+
+def _prepare_plan(
+    *, decisions_path: Path, windows_path: Path, include_fixtures: bool = False,
     lookback: int = 20, recent: int = 5, min_validation: int = 20,
     resamples: int = 2000, seed: int = 0,
-) -> dict:
-    """Return aggregate frozen scores and input identities, without exposing raw rows."""
+) -> _SelectionPlan:
+    """Normalize and validate the entire plan, without reading any outcomes."""
     if (any(type(x) is not int for x in (lookback, recent, min_validation, resamples, seed))
             or not 1 <= recent <= lookback or min_validation < 1
             or resamples < MIN_BOOTSTRAP_RESAMPLES):
@@ -61,17 +80,51 @@ def evaluate_selection_report(
     ))
     _validate_decisions(decisions, include_fixtures=include_fixtures)
     windows = _read_windows(windows_path)
-    holdout_counts = [
+    holdout_counts = tuple(
         len(select_decision_window(decisions, start=w.train_cutoff, end=w.test_end)[0])
         for w in windows
-    ]
+    )
     options = dict(lookback=lookback, recent=recent, min_validation=min_validation,
                    include_fixtures=include_fixtures, resamples=resamples, seed=seed)
     plan = dict(format=PLAN_FORMAT, decisions=[asdict(d) for d in decisions],
                 windows=[asdict(w) for w in windows], options=options)
     plan_sha256 = sha256(_encode(plan).encode("utf-8")).hexdigest()
+    return _SelectionPlan(decisions, windows, holdout_counts, options, plan_sha256)
 
-    sport, provider, dataset, market, fixtures = decisions[0].stream
+
+def fingerprint_selection_plan(*, decisions_path: Path, windows_path: Path, **options) -> dict:
+    """Register an evaluation plan without opening an archive or scoring forecasts."""
+    plan = _prepare_plan(decisions_path=decisions_path, windows_path=windows_path, **options)
+    return dict(
+        format=PLAN_FORMAT, plan_sha256=plan.sha256, stream=plan.stream, options=plan.options,
+        input_decisions=len(plan.decisions), holdout_decisions=sum(plan.holdout_counts),
+        windows=[dict(**asdict(w), holdout_decisions=count)
+                 for w, count in zip(plan.windows, plan.holdout_counts, strict=True)],
+    )
+
+
+def _validate_expected_digest(value: str | None) -> None:
+    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)):
+        raise ValueError("expected SHA-256 must be 64 lowercase hexadecimal characters")
+
+
+def evaluate_selection_report(
+    *, db: Path, decisions_path: Path, windows_path: Path, include_fixtures: bool = False,
+    lookback: int = 20, recent: int = 5, min_validation: int = 20,
+    resamples: int = 2000, seed: int = 0,
+    expected_plan_sha256: str | None = None, expected_archive_sha256: str | None = None,
+) -> dict:
+    """Return aggregate frozen scores and input identities, without exposing raw rows."""
+    _validate_expected_digest(expected_plan_sha256)
+    _validate_expected_digest(expected_archive_sha256)
+    plan = _prepare_plan(
+        decisions_path=decisions_path, windows_path=windows_path, include_fixtures=include_fixtures,
+        lookback=lookback, recent=recent, min_validation=min_validation, resamples=resamples, seed=seed,
+    )
+    if expected_plan_sha256 is not None and plan.sha256 != expected_plan_sha256:
+        raise SelectionDigestMismatchError("The evaluation inputs differ from the registered plan fingerprint.")
+    decisions, windows, holdout_counts = plan.decisions, plan.windows, plan.holdout_counts
+    _, provider, dataset, _, _ = decisions[0].stream
     archive_cutoff = max(w.labels_as_of for w in windows)
     store = PlayerSnapshotStore(db, read_only=True)
     # Nested reads share this transaction, so the digest and scores cannot
@@ -81,6 +134,8 @@ def evaluate_selection_report(
             provider=provider, dataset=dataset, as_of=archive_cutoff,
             include_fixtures=include_fixtures,
         )
+        if expected_archive_sha256 is not None and archive_sha256 != expected_archive_sha256:
+            raise SelectionDigestMismatchError("The visible inputs differ from the registered archive fingerprint.")
         replay = compare_walk_forward_opportunity_selection(
             reader, decisions, windows=windows, include_fixtures=include_fixtures,
             lookback=lookback, recent=recent, min_validation=min_validation,
@@ -98,8 +153,7 @@ def evaluate_selection_report(
 
     return dict(
         format=REPORT_FORMAT, model_version=MODEL_VERSION,
-        stream=dict(sport=sport, provider=provider, dataset=dataset, market=market, fixtures=fixtures),
-        options=options, plan_sha256=plan_sha256, archive_sha256=archive_sha256,
+        stream=plan.stream, options=plan.options, plan_sha256=plan.sha256, archive_sha256=archive_sha256,
         archive_cutoff=archive_cutoff, input_decisions=len(decisions),
         holdout_decisions=sum(holdout_counts), selection=selection,
         uncertainty=dict(
@@ -112,7 +166,10 @@ def evaluate_selection_report(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True, help="Existing private player archive")
+    parser.add_argument("--db", type=Path, help="Existing private player archive (required for evaluation)")
+    parser.add_argument("--fingerprint-plan", action="store_true", help="Register a plan without an archive")
+    parser.add_argument("--expected-plan-sha256", help="Require a matching registered plan")
+    parser.add_argument("--expected-archive-sha256", help="Require a matching visible archive")
     parser.add_argument("--decisions", type=Path, required=True, help="Line-free decision JSON array")
     parser.add_argument("--windows", type=Path, required=True, help="Prespecified cutoff JSON array")
     parser.add_argument("--fixtures", action="store_true")
@@ -123,16 +180,30 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--save-report", type=Path, help="New owner-only JSON output file")
     args = parser.parse_args(argv)
+    if args.fingerprint_plan:
+        if any(value is not None for value in (
+            args.db, args.expected_plan_sha256, args.expected_archive_sha256,
+        )):
+            parser.error("--fingerprint-plan does not accept --db or expected fingerprints")
+    elif args.db is None:
+        parser.error("--db is required for evaluation")
+    options = dict(
+        decisions_path=args.decisions, windows_path=args.windows,
+        include_fixtures=args.fixtures, lookback=args.lookback, recent=args.recent,
+        min_validation=args.min_validation, resamples=args.resamples, seed=args.seed,
+    )
     try:
-        result = evaluate_selection_report(
-            db=args.db, decisions_path=args.decisions, windows_path=args.windows,
-            include_fixtures=args.fixtures, lookback=args.lookback, recent=args.recent,
-            min_validation=args.min_validation, resamples=args.resamples, seed=args.seed,
-        )
+        result = (fingerprint_selection_plan(**options) if args.fingerprint_plan else
+                  evaluate_selection_report(
+                      db=args.db, expected_plan_sha256=args.expected_plan_sha256,
+                      expected_archive_sha256=args.expected_archive_sha256, **options,
+                  ))
         payload = _encode(result) + "\n"
         if args.save_report is not None:
             write_new_private_file(args.save_report, payload.encode("utf-8"))
         print(payload, end="")
+    except SelectionDigestMismatchError as exc:
+        parser.exit(1, f"Opportunity selection report failed. {exc}\n")
     except (OSError, ValueError, TypeError, KeyError, OverflowError,
             argparse.ArgumentTypeError, sqlite3.Error):
         parser.exit(1, "Opportunity selection report failed. Check private files, options and archive coverage.\n")
