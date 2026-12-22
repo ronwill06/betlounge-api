@@ -22,6 +22,8 @@ from .probability_metrics import percentile_95
 
 Metric = Literal["interval_score", "mae", "opportunity_mae", "coverage_gap", "joint_brier", "joint_log_loss"]
 Model = Literal["rolling", "ridge", "boosted"]
+MIN_BOOTSTRAP_WINDOWS = 5
+MIN_BOOTSTRAP_RESAMPLES = 200
 
 
 @dataclass(frozen=True)
@@ -341,9 +343,9 @@ def _bootstrap_difference(
 def _bootstrap_blocks(
     blocks: list[tuple[int, float]], window_count: int, metric: Metric, resamples: int, seed: int,
 ) -> IntervalScoreUncertainty:
-    if type(resamples) is not int or resamples < 200 or type(seed) is not int:
+    if type(resamples) is not int or resamples < MIN_BOOTSTRAP_RESAMPLES or type(seed) is not int:
         raise ValueError("use at least 200 resamples and an integer seed")
-    if len(blocks) < 5:
+    if len(blocks) < MIN_BOOTSTRAP_WINDOWS:
         raise ValueError("at least five scored windows are required")
     if any(not isfinite(gap) for _, gap in blocks):
         raise ValueError("finite score differences required")

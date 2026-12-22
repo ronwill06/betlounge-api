@@ -1,0 +1,213 @@
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+from stat import S_IMODE
+
+import pytest
+
+from app.historical_ingestion import AvailabilityBasis, NbaGameLogAdapter, SourceSnapshot, sha256_rows
+from app.player_decision_file import parse_decisions
+from app.player_prop_baselines import compare_walk_forward_opportunity_selection
+from app.player_prop_intervals import PlayerIntervalWindow
+from app.player_snapshot_store import PlayerSnapshotStore
+
+BASE = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+
+def day(i):
+    return BASE + timedelta(days=i)
+
+
+def append(store, i, minutes, points, version, available):
+    rows = [{"GAME_ID": str(i), "PLAYER_ID": "p", "GAME_START": day(i).isoformat(),
+             "PTS": points, "MIN": minutes}]
+    source = SourceSnapshot(
+        "nba_stats", "player_game_logs", version, "fixture://nba", "fixture://terms",
+        available, available, AvailabilityBasis.FIXTURE_DECLARED, sha256_rows(rows), True,
+    )
+    store.append(source, NbaGameLogAdapter().normalize(source, rows))
+
+
+def write(path, rows):
+    path.write_text(json.dumps(rows), encoding="utf-8")
+
+
+@pytest.fixture
+def evaluation(tmp_path):
+    store = PlayerSnapshotStore(tmp_path / "private" / "players.sqlite3")
+    for i, (minutes, points) in enumerate(zip(
+        (10, 40, 40, 40, 10, 10, 20, 25, 30, 35),
+        (10, 40, 40, 10, 20, 30, 0, 15, 22, 18), strict=True,
+    )):
+        append(store, i, minutes, points, i + 1, day(i + 0.2))
+    rows = [
+        dict(sport="NBA", provider="nba_stats", dataset="player_game_logs",
+             player_id="nba:nba_stats:player:p", game_id=f"nba:nba_stats:game:{i}",
+             market="points", target_start=day(i).isoformat(), as_of=day(i).isoformat(),
+             schedule_available_at=day(i - 0.1).isoformat(),
+             schedule_evidence="fixture://schedule", is_fixture=True)
+        for i in range(11)
+    ]
+    windows = [
+        dict(train_cutoff=day(i).isoformat(), test_end=day(j).isoformat(),
+             labels_as_of=day(j).isoformat())
+        for i, j in [(3, 4), (4, 6), (6, 7), (7, 9), (9, 10), (10, 11)]
+    ]
+    decisions_path, windows_path = tmp_path / "decisions.json", tmp_path / "windows.json"
+    write(decisions_path, rows)
+    write(windows_path, windows)
+    args = ["--db", str(store.path), "--decisions", str(decisions_path),
+            "--windows", str(windows_path), "--fixtures", "--lookback", "3",
+            "--recent", "1", "--min-validation", "1", "--resamples", "200", "--seed", "23"]
+    return store, rows, windows, decisions_path, windows_path, args
+
+
+def test_selection_report_cli_replays_frozen_scores_and_saves_private_report(evaluation, tmp_path, capsys):
+    from app.player_prop_selection_report import main
+
+    store, rows, windows, _, _, args = evaluation
+    original = store.path.read_bytes()
+    output = tmp_path / "report.json"
+    assert main([*args, "--save-report", str(output)]) == 0
+    stdout = capsys.readouterr().out
+    report = json.loads(stdout)
+    assert output.read_text() == stdout
+    assert S_IMODE(output.stat().st_mode) == 0o600
+    assert store.path.read_bytes() == original
+    assert report["format"] == "betlounge-player-opportunity-selection-report-v1"
+    assert report["stream"] == {"sport": "NBA", "provider": "nba_stats",
+                                "dataset": "player_game_logs", "market": "points", "fixtures": True}
+    assert report["input_decisions"] == 11
+    assert report["holdout_decisions"] == 8
+    assert [f["holdout_decisions"] for f in report["selection"]["folds"]] == [1, 2, 1, 2, 1, 1]
+    expected = compare_walk_forward_opportunity_selection(
+        store, parse_decisions(rows), include_fixtures=True, lookback=3, recent=1, min_validation=1,
+        windows=[PlayerIntervalWindow(**{k: datetime.fromisoformat(v) for k, v in w.items()})
+                 for w in windows],
+    )
+    assert report["selection"]["outcome_comparison"] == asdict(expected.outcome_comparison)
+    assert report["selection"]["selected_mae"] == expected.selected_mae
+    assert [f["selected_window"] for f in report["selection"]["folds"]] == [
+        f.selected_window for f in expected.folds]
+    assert report["uncertainty"]["status"] == "estimated"
+    gap = report["uncertainty"]["differences"]["selected_minus_lookback"]
+    assert (gap["window_count"], gap["scored_windows"], gap["scored_decisions"], gap["seed"]) == (6, 5, 7, 23)
+    assert gap["difference"] == pytest.approx(
+        expected.outcome_comparison.selected_mae - expected.outcome_comparison.lookback_mae)
+    assert "nba:nba_stats:player:p" not in stdout and "fixture://schedule" not in stdout
+    with pytest.raises(SystemExit):
+        main([*args, "--save-report", str(output)])
+    assert output.read_text() == stdout
+
+
+def test_selection_report_fingerprints_plan_and_frozen_archive(evaluation, capsys):
+    from app.player_prop_selection_report import main
+
+    store, rows, windows, decisions_path, _, args = evaluation
+    assert main(args) == 0
+    initial = json.loads(capsys.readouterr().out)
+    other_zone = timezone(timedelta(hours=-8))
+    equivalent = [{**row, **{k: datetime.fromisoformat(row[k]).astimezone(other_zone).isoformat()
+                              for k in ("target_start", "as_of", "schedule_available_at")}}
+                  for row in reversed(rows)]
+    write(decisions_path, equivalent)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == initial
+    append(store, 9, 35, 99, 11, day(10.5))
+    assert main(args) == 0
+    corrected = json.loads(capsys.readouterr().out)
+    assert corrected["plan_sha256"] == initial["plan_sha256"]
+    assert corrected["archive_sha256"] != initial["archive_sha256"]
+    # The correction was after game nine's freeze, so the previously frozen score is unchanged.
+    assert corrected["selection"] == initial["selection"]
+    # Observations at or after the last freeze do not change the input digest or report.
+    append(store, 9, 35, 100, 12, day(11))
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == corrected
+    assert main([*args, "--seed", "24"]) == 0
+    assert json.loads(capsys.readouterr().out)["plan_sha256"] != corrected["plan_sha256"]
+
+
+def test_selection_report_sparse_uncertainty_is_explicit(evaluation, capsys):
+    from app.player_prop_selection_report import main
+
+    _, _, windows, _, window_path, args = evaluation
+    write(window_path, windows[:1])
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["uncertainty"] == {
+        "status": "insufficient_scored_folds", "scored_windows": 1,
+        "minimum_scored_windows": 5, "differences": None,
+    }
+    assert report["selection"]["outcome_comparison"]["paired_count"] == 1
+
+
+def test_selection_report_rejects_invalid_inputs_before_opening_archive(evaluation, tmp_path, capsys, monkeypatch):
+    from app import player_prop_selection_report
+
+    main = player_prop_selection_report.main
+    opened = []
+
+    def observe_open(*args, **kwargs):
+        opened.append(args[0])
+        return PlayerSnapshotStore(*args, **kwargs)
+
+    monkeypatch.setattr(player_prop_selection_report, "PlayerSnapshotStore", observe_open)
+    _, rows, windows, decisions_path, windows_path, args = evaluation
+    missing = tmp_path / "absent" / "db.sqlite3"
+    args = [*args, "--db", str(missing)]
+    for bad_windows in ([windows[0]] * 2, [{**windows[0], "train_cutoff": "2026-11-04"}],
+                        [{**windows[0], "extra": 1}]):
+        write(windows_path, bad_windows)
+        with pytest.raises(SystemExit) as exc:
+            main(args)
+        assert exc.value.code == 1
+        assert not missing.parent.exists()
+        assert "fixture://" not in capsys.readouterr().err
+    write(windows_path, windows)
+    # Invalid future rows still fail full decision-universe validation.
+    write(decisions_path, [*rows, dict(rows[-1])])
+    assert not opened
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not opened
+    assert not missing.parent.exists()
+    write(decisions_path, rows)
+    with pytest.raises(SystemExit):
+        main([arg for arg in args if arg != "--fixtures"])
+    assert not opened
+    for option in (["--resamples", "199"], ["--recent", "4"], ["--min-validation", "0"]):
+        with pytest.raises(SystemExit):
+            main([*args, *option])
+        assert not missing.parent.exists()
+    assert not opened
+    with pytest.raises(SystemExit):
+        main(args)
+    assert opened == [missing]
+    assert not missing.parent.exists()
+
+
+def test_selection_report_digest_and_scores_share_one_snapshot(evaluation, capsys, monkeypatch):
+    from app.player_prop_selection_report import main
+
+    store, _, _, _, _, args = evaluation
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert main(args) == 0
+    initial = json.loads(capsys.readouterr().out)
+    original = PlayerSnapshotStore.player_stream_sha256
+
+    def import_after_digest(reader, **kwargs):
+        digest = original(reader, **kwargs)
+        append(store, 9, 35, 99, 11, day(9.8))
+        return digest
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PlayerSnapshotStore, "player_stream_sha256", import_after_digest)
+        assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == initial
+    assert main(args) == 0
+    revised = json.loads(capsys.readouterr().out)
+    assert revised["archive_sha256"] != initial["archive_sha256"]
+    assert revised["selection"]["outcome_comparison"] != initial["selection"]["outcome_comparison"]
