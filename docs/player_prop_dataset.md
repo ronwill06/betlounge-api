@@ -498,6 +498,44 @@ plan was registered, whether results were previously inspected, historical
 availability, or predictive quality. Keep source rights and timestamp
 evidence, and use a later independent holdout for any revised policy.
 
+### Verify a saved registered selection report
+
+Use a saved **scored** selection report, the original decision/window files,
+the same registered options, and both independently recorded fingerprints.
+The read-only verification mode replays the evaluation, including its seeded
+uncertainty calculation when enough folds qualify, and compares the entire
+report to the saved JSON.
+
+```sh
+python -m app.player_prop_selection_report \
+  --verify-report ~/.betlounge-private/opportunity-selection-report.json \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  --decisions ~/.betlounge-private/player-decisions-no-lines.json \
+  --windows ~/.betlounge-private/opportunity-windows.json \
+  --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --expected-plan-sha256 "$REGISTERED_PLAN_SHA256" \
+  --expected-archive-sha256 "$REGISTERED_ARCHIVE_SHA256"
+```
+
+Use the same model version, code revision and dependency environment as the
+saved experiment. The saved report is not the authority for registration:
+supply the original options and expected digests separately. The verifier
+rejects incompatible report/model versions, mismatched fingerprints, duplicate
+JSON keys and nonfinite values. Object order and whitespace do not affect comparison;
+changed counts, selections, metrics, uncertainty, missing or extra fields
+fail verification. The archive digest and replay share one read snapshot,
+and changes visible only at or after the outer archive cutoff do not affect
+the replay. On success the command prints only an aggregate verification
+receipt with the model version and input fingerprints. It never replaces
+the original report or writes to the archive; `--save-report` is not accepted
+in this mode.
+
+Verification establishes reproducibility of the saved result for these inputs
+and implementation, not provider rights, genuine historical availability,
+independent registration time, generalization or profitability. A different
+model version or legitimately changed archive requires a separately recorded
+experiment rather than editing an existing report to make it pass.
+
 ## Rolling outcome intervals
 
 `app.player_prop_intervals.evaluate_rolling_intervals` measures how often a

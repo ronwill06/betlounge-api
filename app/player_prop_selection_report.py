@@ -33,6 +33,7 @@ PLAN_FORMAT = "betlounge-player-opportunity-selection-plan-v1"
 ARCHIVE_FORMAT = "betlounge-player-opportunity-selection-archive-v1"
 COVERAGE_FORMAT = "betlounge-player-opportunity-selection-coverage-v1"
 FEATURES_FORMAT = "betlounge-player-opportunity-selection-features-v1"
+VERIFICATION_FORMAT = "betlounge-player-opportunity-selection-verification-v1"
 WINDOW_FIELDS = ("train_cutoff", "test_end", "labels_as_of")
 
 
@@ -59,6 +60,10 @@ def _encode(value) -> str:
 
 class SelectionDigestMismatchError(ValueError):
     """A registered input fingerprint does not match the current input."""
+
+
+class SelectionReportMismatchError(ValueError):
+    """The replay differs from the saved selection report."""
 
 
 @dataclass(frozen=True)
@@ -333,6 +338,45 @@ def evaluate_selection_report(
     )
 
 
+def verify_selection_report(
+    *, report_path: Path, expected_plan_sha256: str, expected_archive_sha256: str, **options,
+) -> dict:
+    """Verify a saved scored report using independently registered inputs."""
+    if expected_plan_sha256 is None or expected_archive_sha256 is None:
+        raise ValueError("both registered fingerprints are required")
+    _validate_expected_digest(expected_plan_sha256)
+    _validate_expected_digest(expected_archive_sha256)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate saved report key")
+            result[key] = value
+        return result
+
+    saved = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    if (not isinstance(saved, dict) or saved.get("format") != REPORT_FORMAT
+            or saved.get("model_version") != MODEL_VERSION):
+        raise ValueError("unsupported saved selection report or model version")
+    if (saved.get("plan_sha256") != expected_plan_sha256
+            or saved.get("archive_sha256") != expected_archive_sha256):
+        raise SelectionDigestMismatchError("The saved report differs from the registered input fingerprints.")
+    # Canonical JSON rejects nonfinite values before scoring; comparing it
+    # also distinguishes counts from booleans and detects changed nested data.
+    saved_payload = _encode(saved)
+    replayed = evaluate_selection_report(
+        expected_plan_sha256=expected_plan_sha256, expected_archive_sha256=expected_archive_sha256,
+        **options,
+    )
+    if _encode(replayed) != saved_payload:
+        raise SelectionReportMismatchError("The replay differs from the saved selection report.")
+    return dict(
+        verified=True, format=VERIFICATION_FORMAT, model_version=MODEL_VERSION,
+        plan_sha256=expected_plan_sha256, archive_sha256=expected_archive_sha256,
+    )
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, help="Existing private player archive (required except for plan fingerprinting)")
@@ -341,6 +385,7 @@ def main(argv=None) -> int:
     modes.add_argument("--fingerprint-archive", action="store_true", help="Register an archive without scoring")
     modes.add_argument("--audit-coverage", action="store_true", help="Audit registered fold labels without scoring")
     modes.add_argument("--audit-features", action="store_true", help="Audit labeled holdout feature support without scoring")
+    modes.add_argument("--verify-report", type=Path, help="Replay and verify a saved scored selection report")
     parser.add_argument("--expected-plan-sha256", help="Require a matching registered plan")
     parser.add_argument("--expected-archive-sha256", help="Require a matching visible archive")
     parser.add_argument("--decisions", type=Path, required=True, help="Line-free decision JSON array")
@@ -366,6 +411,12 @@ def main(argv=None) -> int:
         args.expected_plan_sha256 is None or args.expected_archive_sha256 is None
     ):
         parser.error("audit modes require both expected fingerprints")
+    elif args.verify_report is not None and (
+        args.expected_plan_sha256 is None or args.expected_archive_sha256 is None
+    ):
+        parser.error("--verify-report requires both expected fingerprints")
+    elif args.verify_report is not None and args.save_report is not None:
+        parser.error("--verify-report does not accept --save-report")
     options = dict(
         decisions_path=args.decisions, windows_path=args.windows,
         include_fixtures=args.fixtures, lookback=args.lookback, recent=args.recent,
@@ -374,6 +425,12 @@ def main(argv=None) -> int:
     try:
         if args.fingerprint_plan:
             result = fingerprint_selection_plan(**options)
+        elif args.verify_report is not None:
+            result = verify_selection_report(
+                report_path=args.verify_report, db=args.db,
+                expected_plan_sha256=args.expected_plan_sha256,
+                expected_archive_sha256=args.expected_archive_sha256, **options,
+            )
         else:
             if args.fingerprint_archive:
                 operation = fingerprint_selection_archive
@@ -391,7 +448,7 @@ def main(argv=None) -> int:
         if args.save_report is not None:
             write_new_private_file(args.save_report, payload.encode("utf-8"))
         print(payload, end="")
-    except SelectionDigestMismatchError as exc:
+    except (SelectionDigestMismatchError, SelectionReportMismatchError) as exc:
         parser.exit(1, f"Opportunity selection report failed. {exc}\n")
     except (OSError, ValueError, TypeError, KeyError, OverflowError,
             argparse.ArgumentTypeError, sqlite3.Error):
