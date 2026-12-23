@@ -18,6 +18,33 @@ CollegeBasketballData documents its authenticated games API at https://api.colle
 
 The default starting ratings are 1500, update factor K=20, and home advantage 65 rating points (zero at neutral venues). These are initial research assumptions, not optimized parameters. Each season resets ratings; no offseason priors yet. Ratings replay from visible results in tipoff order, with simultaneous games updated as a batch. The model exposes complementary win probabilities and team sample counts, labeled uncalibrated. The evaluation predicts at tipoff, then compares with later-known labels using an explicit label cutoff and reports Brier score, log loss and ten calibration bins, including missing-label counts. It does not fit or tune parameters on evaluation data.
 
+## Rolling score research baseline
+
+`app.ncaab_score_baseline.forecast_score` estimates each team's full-game score
+as the average of its recent points scored and the opponent's recent points
+allowed. The default window is the last ten same-season visible games per team,
+with at least three required on each side. These are fixed research assumptions.
+Window order is tipoff time (stable game ID breaks exact ties); revisions replace,
+rather than add, history. Target results are excluded by ID. Schedule and result
+observations must precede the decision, and fixture and real modes stay separate.
+Sparse histories return no point estimates, not zero predictions.
+
+`evaluate_scores` replays the snapshot ledger at each explicit decision and
+freezes labels at a strictly later cutoff. It reports individual score, total and
+home-margin mean absolute errors over common scored games, with mutually
+exclusive counts for missing schedule, insufficient history, missing label and
+schedule conflicts. Missing or quarantined schedules are not reconstructed from
+final results. No configuration is fit on the evaluation period.
+
+This is a simple score baseline for the score-simulation follow-up, not a
+possession-adjusted or venue-adjusted model. Full-game finals may include
+overtime; the baseline does not model overtime, score dependence, calibrated
+uncertainty, moneyline/total/spread probabilities or market settlement. Before
+constructing simulations, assess held-out errors and joint residuals on authorized
+point-in-time archives. Synthetic tests verify mechanics only.
+
+Run `python -m pytest tests/test_ncaab_score_baseline.py`.
+
 ## Follow-up
 
 1. Authorized provider ingestion and durable versioned historical storage; schedule snapshots and time evidence.
