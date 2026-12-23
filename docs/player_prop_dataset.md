@@ -389,6 +389,50 @@ source validity or predictive quality. Keep the plan fixed and report all
 folds; do not choose or discard test periods based on these counts. Any
 revised research design needs a separately registered later evaluation.
 
+### Audit pregame feature support
+
+Label coverage alone cannot identify which labeled holdouts can support
+the opportunity/efficiency baseline. For the same registered plan and
+archive, optionally replay the evaluator's chronological dataset builder
+without fitting priors, making predictions or computing scores.
+
+```sh
+python -m app.player_prop_selection_report --audit-features \
+  --db ~/.betlounge-private/player_stats.sqlite3 \
+  --decisions ~/.betlounge-private/player-decisions-no-lines.json \
+  --windows ~/.betlounge-private/opportunity-windows.json \
+  --lookback 20 --recent 5 --min-validation 20 --resamples 2000 --seed 0 \
+  --expected-plan-sha256 "$REGISTERED_PLAN_SHA256" \
+  --expected-archive-sha256 "$REGISTERED_ARCHIVE_SHA256" \
+  --save-report ~/.betlounge-private/opportunity-selection-features.json
+```
+
+Both fingerprints are required. The plan fingerprint is checked before
+opening the archive; the archive fingerprint is checked within the same
+read snapshot as the feature replay.
+Each fold distinguishes matched outcomes, missing outcomes and identity
+conflicts. Among matched outcomes, the shared baseline feature rule counts:
+
+- `unavailable_feature_support`: rolling outcome, historical opportunity,
+  or positive-denominator efficiency feature is absent.
+- `lookback_only`: the longer-window features exist, but recent opportunity
+  history does not. Older games are not backfilled into the recent window.
+- `paired_feature_support`: both variants have the required features,
+  including a recorded zero recent opportunity mean when the longer-window
+  efficiency feature exists.
+
+These three counts partition the matched holdout outcomes, not all planned
+decisions. `paired_with_opportunity_label` is the subset with an observed
+opportunity (including zero); the paired outcome comparison does not require
+that label. Features use only revisions visible strictly before each
+original decision; held-out labels are used only for cohort membership.
+Positive training opportunity label counts are separate: even paired feature
+support does not permit scoring if the fold lacks data to fit priors.
+The audit reports candidate counts, not MAE, predictions or a readiness
+guarantee. It rebuilds the same training/holdout datasets as evaluation
+and is more expensive than the label-only audit. Keep all registered folds
+and do not use these counts to tune on the holdout.
+
 ### Score the registered evaluation
 
 ```sh

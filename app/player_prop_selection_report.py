@@ -11,10 +11,12 @@ import re
 import sqlite3
 
 from .player_decision_file import instant, parse_decisions
-from .player_prop_baselines import MODEL_VERSION, compare_walk_forward_opportunity_selection
+from .player_prop_baselines import (
+    MODEL_VERSION, compare_walk_forward_opportunity_selection, opportunity_feature_support,
+)
 from .player_prop_dataset import (
     PlayerDecision, PlayerOutcomeCoverage, _validate_decisions, audit_player_outcome_coverage,
-    select_decision_window,
+    build_chronological_datasets, select_decision_window, walk_forward_decisions,
 )
 from .player_prop_features import OPPORTUNITY
 from .player_prop_interval_uncertainty import (
@@ -29,6 +31,7 @@ REPORT_FORMAT = "betlounge-player-opportunity-selection-report-v1"
 PLAN_FORMAT = "betlounge-player-opportunity-selection-plan-v1"
 ARCHIVE_FORMAT = "betlounge-player-opportunity-selection-archive-v1"
 COVERAGE_FORMAT = "betlounge-player-opportunity-selection-coverage-v1"
+FEATURES_FORMAT = "betlounge-player-opportunity-selection-features-v1"
 WINDOW_FIELDS = ("train_cutoff", "test_end", "labels_as_of")
 
 
@@ -216,6 +219,59 @@ def audit_selection_coverage(
     }
 
 
+def audit_selection_features(
+    *, db: Path, decisions_path: Path, windows_path: Path,
+    expected_plan_sha256: str, expected_archive_sha256: str, **options,
+) -> dict:
+    """Replay registered folds' pregame features without estimating or scoring forecasts."""
+    if expected_plan_sha256 is None or expected_archive_sha256 is None:
+        raise ValueError("both registered fingerprints are required")
+    plan = _checked_plan(
+        decisions_path=decisions_path, windows_path=windows_path,
+        expected_plan_sha256=expected_plan_sha256, expected_archive_sha256=expected_archive_sha256,
+        **options,
+    )
+    _, _, _, _, fixtures = plan.decisions[0].stream
+    folds = []
+    with PlayerSnapshotStore(db, read_only=True).read_snapshot() as reader:
+        digest = _checked_archive(reader, plan, expected_archive_sha256)
+        for window in plan.windows:
+            selected = walk_forward_decisions(
+                plan.decisions, test_start=window.train_cutoff, test_end=window.test_end,
+            )
+            datasets = build_chronological_datasets(
+                reader, selected, train_cutoff=window.train_cutoff, labels_as_of=window.labels_as_of,
+                include_fixtures=fixtures, lookback=plan.options["lookback"], recent=plan.options["recent"],
+            )
+            holdout = datasets.test
+            support = Counter()
+            paired_with_label = 0
+            for row in holdout.rows:
+                status = opportunity_feature_support(row.features)
+                support[status] += 1
+                if status == "paired" and row.opportunity is not None:
+                    paired_with_label += 1
+            folds.append(dict(
+                **asdict(window), holdout_decisions=holdout.decisions,
+                matched_outcomes=len(holdout.rows), missing_outcomes=holdout.missing_outcomes,
+                identity_conflicts=holdout.identity_conflicts,
+                positive_training_opportunity_labels=sum(
+                    row.opportunity is not None and row.opportunity.value > 0
+                    for row in datasets.train.rows
+                ),
+                unavailable_feature_support=support["unavailable"], lookback_only=support["lookback_only"],
+                paired_feature_support=support["paired"], paired_with_opportunity_label=paired_with_label,
+            ))
+    return {
+        **_plan_summary(plan), "format": FEATURES_FORMAT,
+        "archive_sha256": digest, "archive_cutoff": plan.archive_cutoff,
+        "model_version": MODEL_VERSION, "windows": folds,
+        "folds_without_positive_training_opportunity": sum(
+            fold["positive_training_opportunity_labels"] == 0 for fold in folds
+        ),
+    }
+
+
 def evaluate_selection_report(
     *, db: Path, decisions_path: Path, windows_path: Path, include_fixtures: bool = False,
     lookback: int = 20, recent: int = 5, min_validation: int = 20,
@@ -269,6 +325,7 @@ def main(argv=None) -> int:
     modes.add_argument("--fingerprint-plan", action="store_true", help="Register a plan without an archive")
     modes.add_argument("--fingerprint-archive", action="store_true", help="Register an archive without scoring")
     modes.add_argument("--audit-coverage", action="store_true", help="Audit registered fold labels without scoring")
+    modes.add_argument("--audit-features", action="store_true", help="Audit labeled holdout feature support without scoring")
     parser.add_argument("--expected-plan-sha256", help="Require a matching registered plan")
     parser.add_argument("--expected-archive-sha256", help="Require a matching visible archive")
     parser.add_argument("--decisions", type=Path, required=True, help="Line-free decision JSON array")
@@ -290,8 +347,10 @@ def main(argv=None) -> int:
         parser.error("--db is required except for plan fingerprinting")
     elif args.fingerprint_archive and args.expected_plan_sha256 is None:
         parser.error("--fingerprint-archive requires --expected-plan-sha256")
-    elif args.audit_coverage and (args.expected_plan_sha256 is None or args.expected_archive_sha256 is None):
-        parser.error("--audit-coverage requires both expected fingerprints")
+    elif (args.audit_coverage or args.audit_features) and (
+        args.expected_plan_sha256 is None or args.expected_archive_sha256 is None
+    ):
+        parser.error("audit modes require both expected fingerprints")
     options = dict(
         decisions_path=args.decisions, windows_path=args.windows,
         include_fixtures=args.fixtures, lookback=args.lookback, recent=args.recent,
@@ -305,6 +364,8 @@ def main(argv=None) -> int:
                 operation = fingerprint_selection_archive
             elif args.audit_coverage:
                 operation = audit_selection_coverage
+            elif args.audit_features:
+                operation = audit_selection_features
             else:
                 operation = evaluate_selection_report
             result = operation(
