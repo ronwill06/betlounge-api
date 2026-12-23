@@ -1283,11 +1283,14 @@ def test_recent_volume_scores_only_matched_games_without_backfilling_missing_tar
     )
     first, second = (fold.outcome_comparison for fold in selected.folds)
     assert first.paired_count == 0
-    assert first.lookback_mae is first.recent_mae is first.selected_mae is None
+    assert first.lookback_mae is first.recent_mae is first.selected_mae is first.rolling_mae is None
     assert selected.outcome_comparison == second
     assert second.paired_count == 1
     assert second.lookback_mae == second.selected_mae == replay.volume_comparison.lookback_mae
     assert second.recent_mae == replay.volume_comparison.recent_mae
+    # Rolling outcome error must exclude the game with missing recent targets.
+    assert second.rolling_mae == 10
+    assert report.rolling_outcome_mae == 20
     empty = compare_walk_forward_opportunity_selection(
         store, decisions, include_fixtures=True, lookback=3, recent=1, min_validation=1,
         windows=[replay.folds[0].window],
@@ -1525,7 +1528,9 @@ def test_opportunity_window_selection_uses_earlier_frozen_labels(opportunity_sel
     assert unequal.outcome_comparison.paired_count == 3
     assert unequal.outcome_comparison.selected_mae == pytest.approx(
         (2 * a.outcome_comparison.selected_mae + b.outcome_comparison.selected_mae) / 3)
-    assert c.outcome_comparison.selected_mae is None
+    assert unequal.outcome_comparison.rolling_mae == pytest.approx(
+        (2 * a.outcome_comparison.rolling_mae + b.outcome_comparison.rolling_mae) / 3)
+    assert c.outcome_comparison.selected_mae is c.outcome_comparison.rolling_mae is None
 
 
 def test_opportunity_window_selection_outcome_error_is_not_selection_input(store):
@@ -1544,6 +1549,7 @@ def test_opportunity_window_selection_outcome_error_is_not_selection_input(store
     assert first.selected_window == "lookback"
     assert first.holdout.recent_mae < first.holdout.lookback_mae
     assert first.outcome_comparison.lookback_mae == 20
+    assert first.outcome_comparison.rolling_mae == 20
     assert first.outcome_comparison.recent_mae == pytest.approx(40 / 6 + 15)
     assert first.outcome_comparison.selected_mae == first.outcome_comparison.lookback_mae
     assert second.selected_window == "recent"  # Selection still uses opportunity errors only.
@@ -1552,9 +1558,14 @@ def test_opportunity_window_selection_outcome_error_is_not_selection_input(store
         assert fold.outcome_comparison.paired_count == fixed.report.volume_comparison.paired_count
         assert fold.outcome_comparison.lookback_mae == fixed.report.volume_comparison.lookback_mae
         assert fold.outcome_comparison.recent_mae == fixed.report.volume_comparison.recent_mae
+        assert fold.outcome_comparison.rolling_mae == pytest.approx(
+            sum(abs(p.actual - p.rolling_outcome) for p in fixed.report.predictions
+                if p.recent_volume_outcome is not None) / fold.outcome_comparison.paired_count)
     assert replay.outcome_comparison.paired_count == 2
     assert replay.outcome_comparison.lookback_mae == baseline.volume_comparison.lookback_mae
     assert replay.outcome_comparison.recent_mae == baseline.volume_comparison.recent_mae
+    assert replay.outcome_comparison.rolling_mae == pytest.approx(
+        (first.outcome_comparison.rolling_mae + second.outcome_comparison.rolling_mae) / 2)
     assert replay.outcome_comparison.selected_mae == pytest.approx(
         (first.outcome_comparison.lookback_mae + second.outcome_comparison.recent_mae) / 2)
 
@@ -2960,7 +2971,8 @@ def test_selected_outcome_bootstrap_matches_frozen_pooled_maes(selected_outcome_
     pooled = report.outcome_comparison
     assert pooled.paired_count == 7
     for reference, estimate in (("lookback", result.selected_minus_lookback),
-                                ("recent", result.selected_minus_recent)):
+                                ("recent", result.selected_minus_recent),
+                                ("rolling", result.selected_minus_rolling)):
         assert estimate.difference == pytest.approx(pooled.selected_mae - getattr(pooled, reference + "_mae"))
         assert (estimate.window_count, estimate.scored_windows, estimate.scored_decisions) == (6, 5, 7)
         assert (estimate.metric, estimate.resamples, estimate.seed) == ("mae", 300, 42)
@@ -2970,6 +2982,7 @@ def test_selected_outcome_bootstrap_matches_frozen_pooled_maes(selected_outcome_
     )
     assert trimmed.selected_minus_lookback == replace(result.selected_minus_lookback, window_count=5)
     assert trimmed.selected_minus_recent == replace(result.selected_minus_recent, window_count=5)
+    assert trimmed.selected_minus_rolling == replace(result.selected_minus_rolling, window_count=5)
 
 
 def test_selected_outcome_bootstrap_resamples_shared_whole_folds(selected_outcome_backtest):
@@ -2983,7 +2996,8 @@ def test_selected_outcome_bootstrap_resamples_shared_whole_folds(selected_outcom
     samples = [rng.choices(scored, k=len(scored)) for _ in range(200)]
     result = bootstrap_selected_outcome_mae_differences(report, resamples=200, seed=19)
     for reference, estimate in (("lookback", result.selected_minus_lookback),
-                                ("recent", result.selected_minus_recent)):
+                                ("recent", result.selected_minus_recent),
+                                ("rolling", result.selected_minus_rolling)):
         def gap(sample):
             count = sum(f.paired_count for f in sample)
             selected = sum(f.selected_mae * f.paired_count for f in sample) / count
@@ -3022,7 +3036,8 @@ def test_selected_outcome_bootstrap_keeps_outcomes_with_missing_observed_opportu
     assert report.folds[-1].outcome_comparison.paired_count == 1
     assert report.paired_count == 6 and report.outcome_comparison.paired_count == 7
     result = bootstrap_selected_outcome_mae_differences(report, resamples=200)
-    for estimate in (result.selected_minus_lookback, result.selected_minus_recent):
+    assert report.folds[-1].outcome_comparison.rolling_mae == 2
+    for estimate in (result.selected_minus_lookback, result.selected_minus_recent, result.selected_minus_rolling):
         assert (estimate.scored_windows, estimate.scored_decisions) == (5, 7)
 
 
@@ -3045,6 +3060,9 @@ def test_selected_outcome_bootstrap_rejects_invalid_or_sparse_reports(selected_o
         ({"selected_mae": float("nan")}, "finite"),
         ({"recent_mae": -1}, "nonnegative"),
         ({"lookback_mae": None}, "finite"),
+        ({"rolling_mae": float("inf")}, "finite"),
+        ({"rolling_mae": None}, "finite"),
+        ({"rolling_mae": -1}, "nonnegative"),
         ({"selected_mae": outcome.selected_mae + 1}, "selected window"),
     ]:
         bad = replace(first, outcome_comparison=replace(outcome, **edits))

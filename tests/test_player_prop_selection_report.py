@@ -75,7 +75,7 @@ def test_selection_report_cli_replays_frozen_scores_and_saves_private_report(eva
     assert output.read_text() == stdout
     assert S_IMODE(output.stat().st_mode) == 0o600
     assert store.path.read_bytes() == original
-    assert report["format"] == "betlounge-player-opportunity-selection-report-v1"
+    assert report["format"] == "betlounge-player-opportunity-selection-report-v2"
     assert report["stream"] == {"sport": "NBA", "provider": "nba_stats",
                                 "dataset": "player_game_logs", "market": "points", "fixtures": True}
     assert report["input_decisions"] == 11
@@ -87,6 +87,8 @@ def test_selection_report_cli_replays_frozen_scores_and_saves_private_report(eva
                  for w in windows],
     )
     assert report["selection"]["outcome_comparison"] == asdict(expected.outcome_comparison)
+    assert report["uncertainty"]["differences"]["selected_minus_rolling"]["difference"] == pytest.approx(
+        expected.outcome_comparison.selected_mae - expected.outcome_comparison.rolling_mae)
     assert report["selection"]["selected_mae"] == expected.selected_mae
     assert [f["selected_window"] for f in report["selection"]["folds"]] == [
         f.selected_window for f in expected.folds]
@@ -838,7 +840,7 @@ def test_verify_selection_report_replays_entire_registered_report(evaluation, tm
     assert store.path.read_bytes() == original_db and path.read_bytes() == original_report
 
 
-@pytest.mark.parametrize("change", ["score", "missing", "extra", "type", "fold"])
+@pytest.mark.parametrize("change", ["score", "missing", "extra", "type", "fold", "rolling", "rolling_gap"])
 def test_verify_selection_report_rejects_changed_report_content(evaluation, tmp_path, capsys, change):
     from app.player_prop_selection_report import main
 
@@ -853,6 +855,10 @@ def test_verify_selection_report_rejects_changed_report_content(evaluation, tmp_
         saved["extra"] = "unexpected"
     elif change == "type":
         saved["selection"]["folds"][0]["holdout_decisions"] = True  # bool == 1 in Python
+    elif change == "rolling":
+        del saved["selection"]["outcome_comparison"]["rolling_mae"]
+    elif change == "rolling_gap":
+        saved["uncertainty"]["differences"]["selected_minus_rolling"]["difference"] += 1
     else:
         saved["selection"]["folds"][0]["validation"]["paired_count"] += 1
     write(path, saved)
@@ -948,3 +954,31 @@ def test_verify_selection_uses_registered_snapshot_and_rejects_stale_archive(eva
         reports.main(verify)
     captured = capsys.readouterr()
     assert exc.value.code == 1 and "registered archive fingerprint" in captured.err and not captured.out
+
+
+
+@pytest.mark.parametrize("scored_windows", [1, 6])
+def test_verify_selection_report_accepts_original_v1_schema(evaluation, tmp_path, capsys, scored_windows):
+    from app.player_prop_selection_report import main
+
+    _, _, windows, _, wp, args = evaluation
+    write(wp, windows[:scored_windows])
+    path = tmp_path / "legacy.json"
+    verify, saved = _saved_registered_selection(args, capsys, path)
+    # Construct the v1 shape, which predates the rolling reference and its gap.
+    saved["format"] = "betlounge-player-opportunity-selection-report-v1"
+    del saved["selection"]["outcome_comparison"]["rolling_mae"]
+    for fold in saved["selection"]["folds"]:
+        del fold["outcome_comparison"]["rolling_mae"]
+    differences = saved["uncertainty"]["differences"]
+    if differences is not None:
+        del differences["selected_minus_rolling"]
+    write(path, saved)
+    assert main(verify) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+    # The version-specific comparison must still detect alterations in old fields.
+    saved["selection"]["outcome_comparison"]["selected_mae"] += 1
+    write(path, saved)
+    with pytest.raises(SystemExit) as exc:
+        main(verify)
+    assert exc.value.code == 1 and not capsys.readouterr().out

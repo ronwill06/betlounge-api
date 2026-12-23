@@ -247,25 +247,29 @@ selected error. The pooled MAEs weight each paired decision equally;
 they do not average fold means equally.
 
 Each fold and the pooled report also expose `outcome_comparison`:
-the paired count and outcome-unit MAEs for the two fixed windows and the
-selected policy. This reuses the existing volume comparison cohort (both
-forecasts and an observed outcome); an observed opportunity is not required.
-The selected outcome MAE uses the same window chosen by prior opportunity
-errors, even if the other window predicts outcomes better. All three
-outcome MAEs give equal weight to each paired decision, exclude unpaired
-forecasts, and are absent when no pairs exist. Outcome counts may differ
-from opportunity counts.
+the paired count and outcome-unit MAEs for the two fixed windows, selected
+policy and simple rolling outcome mean (`rolling_mae`). This reuses the
+existing volume comparison cohort (both forecasts and an observed outcome);
+an observed opportunity is not required. The rolling reference uses the
+same original pregame rolling outcome mean, not the broader cohort in
+`PlayerBaselineReport.rolling_outcome_mae`, which may score lookback-only
+forecasts. The selected outcome MAE uses the same window chosen by prior
+opportunity errors, even if another forecast predicts outcomes better.
+All four outcome MAEs give equal weight to each paired decision, exclude
+unpaired forecasts, and are absent when no pairs exist. Outcome counts may
+differ from opportunity counts. The added reference does not participate in
+selection.
 
 Pass the selection report to
 `app.player_prop_interval_uncertainty.bootstrap_selected_outcome_mae_differences`
-to estimate the selected-minus-lookback and selected-minus-recent outcome
-MAE gaps. Negative values favor the selected policy. It uses each fold's
-paired outcome count and three frozen outcome MAEs, not the opportunity
-cohort or the pooled summary. Each draw samples whole scored folds with
-replacement and weights them by their paired outcome counts. Both
-comparisons use identical draws; empty folds count only toward the total
-window count. At least five scored folds and 200 draws are required
-(defaults: 2,000 draws, seed 0). The results include the pooled difference,
+to estimate the selected-minus-lookback, selected-minus-recent and
+selected-minus-rolling outcome MAE gaps. Negative values favor the selected
+policy. It uses each fold's paired outcome count and four frozen outcome
+MAEs, not the opportunity cohort or the pooled summary. Each draw samples
+whole scored folds with replacement and weights them by their paired
+outcome counts. All comparisons use identical draws; empty folds count
+only toward the total window count. At least five scored folds and 200
+draws are required (defaults: 2,000 draws, seed 0). The results include the pooled difference,
 a 95% percentile range, fold and decision counts, seed and draw count.
 
 The bootstrap is conditional on the observed sequence of forecasts and
@@ -274,7 +278,7 @@ history, or validate the underlying raw rows independently of the original
 selection evaluation. Nearby folds may be dependent (shared players,
 overlapping training and prior validation histories), so the ranges can
 understate uncertainty. Use a later independent period to assess the
-policy; these two intervals are exploratory, not simultaneous guarantees.
+policy; these three intervals are exploratory, not simultaneous guarantees.
 
 This is a retrospective comparison of a prespecified policy, not a live
 selector or a recommendation to change production forecasts. It may
@@ -474,9 +478,11 @@ saved report is an owner-only file and cannot replace an existing path.
 
 The report records the model version, stream, options, all fold cutoffs,
 planned holdout counts, paired counts, selected windows and both types of
-MAE. If fewer than five folds have paired outcomes, it reports
-`insufficient_scored_folds` and null uncertainty instead of manufacturing
-bounds. Sparse training data still fails the evaluation.
+MAE. Report format v2 also includes paired rolling outcome MAE and the
+selected-minus-rolling uncertainty gap. Forecast mathematics, policy
+selection and the model version are unchanged. If fewer than five folds
+have paired outcomes, it reports `insufficient_scored_folds` and null
+uncertainty instead of manufacturing bounds. Sparse training data still fails the evaluation.
 
 Keep the original decision/window files and code revision. `plan_sha256`
 fingerprints normalized decisions, cutoffs and options (including the
@@ -528,7 +534,10 @@ and changes visible only at or after the outer archive cutoff do not affect
 the replay. On success the command prints only an aggregate verification
 receipt with the model version and input fingerprints. It never replaces
 the original report or writes to the archive; `--save-report` is not accepted
-in this mode.
+in this mode. Report format v1 is also supported: the verifier recomputes
+the same scores and compares every v1 field, omitting only the new v2
+rolling-reference metrics. A v1 report cannot verify metrics it did not
+record.
 
 Verification establishes reproducibility of the saved result for these inputs
 and implementation, not provider rights, genuine historical availability,

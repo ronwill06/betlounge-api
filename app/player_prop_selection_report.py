@@ -28,7 +28,8 @@ from .player_snapshot_store import PlayerSnapshotStore
 from .private_files import write_new_private_file
 
 
-REPORT_FORMAT = "betlounge-player-opportunity-selection-report-v1"
+LEGACY_REPORT_FORMAT = "betlounge-player-opportunity-selection-report-v1"
+REPORT_FORMAT = "betlounge-player-opportunity-selection-report-v2"
 PLAN_FORMAT = "betlounge-player-opportunity-selection-plan-v1"
 ARCHIVE_FORMAT = "betlounge-player-opportunity-selection-archive-v1"
 COVERAGE_FORMAT = "betlounge-player-opportunity-selection-coverage-v1"
@@ -356,7 +357,7 @@ def verify_selection_report(
         return result
 
     saved = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    if (not isinstance(saved, dict) or saved.get("format") != REPORT_FORMAT
+    if (not isinstance(saved, dict) or saved.get("format") not in (REPORT_FORMAT, LEGACY_REPORT_FORMAT)
             or saved.get("model_version") != MODEL_VERSION):
         raise ValueError("unsupported saved selection report or model version")
     if (saved.get("plan_sha256") != expected_plan_sha256
@@ -369,6 +370,17 @@ def verify_selection_report(
         expected_plan_sha256=expected_plan_sha256, expected_archive_sha256=expected_archive_sha256,
         **options,
     )
+    if saved["format"] == LEGACY_REPORT_FORMAT:
+        # v1 recorded the same policy and inputs, but no rolling-reference
+        # MAE or uncertainty. Compare every original field without requiring
+        # new fields that did not exist in that report schema.
+        replayed["format"] = LEGACY_REPORT_FORMAT
+        del replayed["selection"]["outcome_comparison"]["rolling_mae"]
+        for fold in replayed["selection"]["folds"]:
+            del fold["outcome_comparison"]["rolling_mae"]
+        differences = replayed["uncertainty"]["differences"]
+        if differences is not None:
+            del differences["selected_minus_rolling"]
     if _encode(replayed) != saved_payload:
         raise SelectionReportMismatchError("The replay differs from the saved selection report.")
     return dict(
