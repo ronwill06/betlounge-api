@@ -45,6 +45,39 @@ point-in-time archives. Synthetic tests verify mechanics only.
 
 Run `python -m pytest tests/test_ncaab_score_baseline.py`.
 
+## Paired score-error audit
+
+Use `app.ncaab_score_residuals.audit_score_residuals` before considering a
+joint score distribution. Supply all intended pre-holdout decisions and the
+fixed holdout interval `[holdout_start, holdout_end)`, with a separate
+`labels_as_of >= holdout_end`. Calibration decisions precede the holdout
+start, and their labels are frozen strictly before that start. Do not
+reconstruct calibration errors from a later result view. Both periods replay
+the unchanged score baseline at each decision, with the original forecast
+configuration and real/fixture mode. A later-known result can enter a later
+pregame history legitimately but cannot revise frozen calibration pairs.
+
+Each scored game contributes both signed errors (actual minus prediction)
+from the same game. The audit retains both decision and scored counts,
+original evaluation exclusions, game IDs, observation timestamps, sample
+bias and sample standard deviation for home, away, total and home margin,
+and home/away sample covariance and Pearson correlation. Total error is the
+sum of the two errors; margin error is their difference. Empty samples have
+no moments, fewer than two pairs have no standard deviation or covariance,
+and constant residuals have undefined correlation. Holdout errors are
+diagnostics only, not calibration inputs.
+
+Dependence matters for totals and margins; individual score MAE alone does
+not measure it. These are descriptive sample statistics, not calibrated
+distributions or evidence of independent or identically distributed games.
+Shared teams, schedule strength, overtime, season changes, and selection
+from missing observations can distort them. Validate stability on authorized
+historical archives before selecting any simulation method; if holdout
+diagnostics inform a model choice, reserve a fresh test period. No simulated
+scores, probabilities, provider requests or market pricing are added.
+
+Run `python -m pytest tests/test_ncaab_score_residuals.py`.
+
 ## Follow-up
 
 1. Authorized provider ingestion and durable versioned historical storage; schedule snapshots and time evidence.
