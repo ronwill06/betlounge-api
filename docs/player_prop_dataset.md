@@ -428,6 +428,25 @@ that label. Features use only revisions visible strictly before each
 original decision; held-out labels are used only for cohort membership.
 Positive training opportunity label counts are separate: even paired feature
 support does not permit scoring if the fold lacks data to fit priors.
+
+Each fold's `validation_support` additionally describes the potential
+selection history at its training cutoff. It includes only earlier folds
+whose exclusive label freeze is at or before this training cutoff, using
+the same maturity rule as the selector:
+
+- `matured_prior_fold_count`: number of these earlier folds, including empty ones.
+- `paired_opportunity_candidates`: sum of their `paired_with_opportunity_label`
+  counts. Paired outcome-only predictions do not qualify.
+- `minimum_validation_candidates_met`: whether that count reaches the
+  registered `min_validation` threshold (including equality).
+- `matured_prior_folds_without_positive_training_opportunity`: earlier matured
+  folds that lack positive training labels. Their candidate counts are
+  still displayed for diagnostics; the evaluator fails rather than silently
+  skipping a fold whose prior cannot be fitted.
+
+The count threshold alone is not evidence that the recent window will be
+chosen; it still must outperform the lookback window on the actual frozen
+validation scores. Nor does it guarantee the evaluator can fit every fold.
 The audit reports candidate counts, not MAE, predictions or a readiness
 guarantee. It rebuilds the same training/holdout datasets as evaluation
 and is more expensive than the label-only audit. Keep all registered folds

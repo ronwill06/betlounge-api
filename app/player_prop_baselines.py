@@ -308,6 +308,14 @@ class WalkForwardOpportunitySelection:
     outcome_comparison: SelectedOutcomeComparison
 
 
+def matured_validation_fold_indices(
+    windows: tuple[PlayerIntervalWindow, ...], index: int,
+) -> tuple[int, ...]:
+    """Select earlier folds whose exclusive label freeze has matured at this fit."""
+    cutoff = _utc(windows[index].train_cutoff)
+    return tuple(i for i in range(index) if _utc(windows[i].labels_as_of) <= cutoff)
+
+
 def compare_walk_forward_opportunity_selection(
     store: PlayerSnapshotStore, decisions: Iterable[PlayerDecision], *,
     windows: Iterable[PlayerIntervalWindow], include_fixtures: bool = False,
@@ -321,14 +329,14 @@ def compare_walk_forward_opportunity_selection(
         lookback=lookback, recent=recent,
     )
     folds = []
+    fold_windows = tuple(fold.window for fold in baseline.folds)
     for index, fold in enumerate(baseline.folds):
         # An earlier test period is not necessarily available for validation:
         # its frozen labels can have a cutoff later than this training instant.
         validation = _compare_opportunity(
             row
-            for earlier in baseline.folds[:index]
-            if _utc(earlier.window.labels_as_of) <= _utc(fold.window.train_cutoff)
-            for row in earlier.report.predictions
+            for i in matured_validation_fold_indices(fold_windows, index)
+            for row in baseline.folds[i].report.predictions
         )
         selected = (
             "recent" if validation.paired_count >= min_validation

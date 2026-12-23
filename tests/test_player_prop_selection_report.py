@@ -661,6 +661,10 @@ def test_selection_feature_audit_matches_scoring_cohorts_at_frozen_cutoffs(tmp_p
     for candidate, actual in zip(result["windows"], scored["selection"]["folds"], strict=True):
         assert candidate["paired_feature_support"] == actual["outcome_comparison"]["paired_count"]
         assert candidate["paired_with_opportunity_label"] == actual["holdout"]["paired_count"]
+        assert candidate["validation_support"]["paired_opportunity_candidates"] == actual["validation"]["paired_count"]
+    # A paired outcome prediction alone cannot support opportunity-window selection.
+    assert third["validation_support"]["matured_prior_fold_count"] == 2
+    assert third["validation_support"]["paired_opportunity_candidates"] == 0
 
 
 def test_selection_feature_audit_distinguishes_missing_priors_from_feature_support(evaluation, capsys):
@@ -737,3 +741,67 @@ def test_selection_feature_audit_requires_both_fingerprints(evaluation, capsys, 
     with pytest.raises(SystemExit) as exc:
         reports.main([*guarded, "--seed", "24"])
     assert exc.value.code == 1 and "registered plan fingerprint" in capsys.readouterr().err
+
+
+def test_selection_feature_audit_counts_only_matured_prior_validation_candidates(evaluation, capsys):
+    from app.player_prop_selection_report import main
+
+    _, _, windows, _, wp, args = evaluation
+    # First and second folds finish before their label freeze. The third
+    # fold matures exactly at the fourth fold's train cutoff.
+    windows[0]["labels_as_of"] = day(6).isoformat()
+    windows[1]["labels_as_of"] = day(8).isoformat()
+    # Include an empty prior fold; it matures but contributes no candidates.
+    windows.extend(dict(train_cutoff=day(i).isoformat(), test_end=day(i+1).isoformat(),
+                        labels_as_of=day(i+1).isoformat()) for i in (11, 12))
+    write(wp, windows)
+    args = [*args, "--min-validation", "2"]
+    guarded, _ = _registered_feature_args(args, capsys)
+    assert main(guarded) == 0
+    report = json.loads(capsys.readouterr().out)
+    support = [fold["validation_support"] for fold in report["windows"]]
+    assert [row["matured_prior_fold_count"] for row in support] == [0, 0, 1, 2, 4, 5, 6, 7]
+    assert [row["paired_opportunity_candidates"] for row in support] == [0, 0, 1, 2, 6, 7, 7, 7]
+    assert [row["minimum_validation_candidates_met"] for row in support] == [
+        False, False, False, True, True, True, True, True,
+    ]
+    assert all(row["matured_prior_folds_without_positive_training_opportunity"] == 0 for row in support)
+    assert main(guarded[:-1]) == 0
+    scored = json.loads(capsys.readouterr().out)
+    assert [row["paired_opportunity_candidates"] for row in support] == [
+        fold["validation"]["paired_count"] for fold in scored["selection"]["folds"]
+    ]
+    # The later fold cannot use its own holdout or the final, future folds.
+    assert report["windows"][0]["paired_with_opportunity_label"] == 1
+    assert support[0]["paired_opportunity_candidates"] == 0
+
+
+def test_selection_feature_audit_validation_minimum_is_not_a_prior_fit_guarantee(evaluation, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    _, rows, windows, dp, wp, args = evaluation
+    # First fold has archived history but no explicit training decisions.
+    # Its candidate count must not be presented as evidence of actual scores.
+    write(dp, [rows[3], rows[4]])
+    write(wp, windows[:2])
+    guarded, _ = _registered_feature_args(args, capsys)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("validation support audit must not score")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "compare_walk_forward_opportunity_selection", forbidden)
+        assert reports.main(guarded) == 0
+    report = json.loads(capsys.readouterr().out)
+    first, second = report["windows"]
+    assert first["positive_training_opportunity_labels"] == 0
+    assert second["positive_training_opportunity_labels"] == 1
+    assert second["validation_support"] == dict(
+        matured_prior_fold_count=1, paired_opportunity_candidates=1,
+        matured_prior_folds_without_positive_training_opportunity=1,
+        minimum_validation_candidates_met=True,
+    )
+    # Evaluation fails rather than silently skipping the earlier fold.
+    with pytest.raises(SystemExit) as exc:
+        reports.main(guarded[:-1])
+    assert exc.value.code == 1 and not capsys.readouterr().out

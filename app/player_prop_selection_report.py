@@ -12,7 +12,8 @@ import sqlite3
 
 from .player_decision_file import instant, parse_decisions
 from .player_prop_baselines import (
-    MODEL_VERSION, compare_walk_forward_opportunity_selection, opportunity_feature_support,
+    MODEL_VERSION, compare_walk_forward_opportunity_selection,
+    matured_validation_fold_indices, opportunity_feature_support,
 )
 from .player_prop_dataset import (
     PlayerDecision, PlayerOutcomeCoverage, _validate_decisions, audit_player_outcome_coverage,
@@ -262,6 +263,20 @@ def audit_selection_features(
                 unavailable_feature_support=support["unavailable"], lookback_only=support["lookback_only"],
                 paired_feature_support=support["paired"], paired_with_opportunity_label=paired_with_label,
             ))
+    for index, fold in enumerate(folds):
+        # Candidate counts use the same earlier, matured fold rule as scoring.
+        # Keep counts even if a prior cannot be fitted; the evaluator does not
+        # silently drop such folds, and these counts are not actual scores.
+        matured = [folds[i] for i in matured_validation_fold_indices(plan.windows, index)]
+        candidates = sum(prior["paired_with_opportunity_label"] for prior in matured)
+        fold["validation_support"] = dict(
+            matured_prior_fold_count=len(matured),
+            paired_opportunity_candidates=candidates,
+            matured_prior_folds_without_positive_training_opportunity=sum(
+                prior["positive_training_opportunity_labels"] == 0 for prior in matured
+            ),
+            minimum_validation_candidates_met=candidates >= plan.options["min_validation"],
+        )
     return {
         **_plan_summary(plan), "format": FEATURES_FORMAT,
         "archive_sha256": digest, "archive_cutoff": plan.archive_cutoff,
