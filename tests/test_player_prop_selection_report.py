@@ -805,3 +805,146 @@ def test_selection_feature_audit_validation_minimum_is_not_a_prior_fit_guarantee
     with pytest.raises(SystemExit) as exc:
         reports.main(guarded[:-1])
     assert exc.value.code == 1 and not capsys.readouterr().out
+
+
+def _saved_registered_selection(args, capsys, path):
+    from app.player_prop_selection_report import main
+
+    guarded, _ = _registered_feature_args(args, capsys)
+    guarded = guarded[:-1]
+    assert main([*guarded, "--save-report", str(path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    return [*guarded, "--verify-report", str(path)], report
+
+
+def test_verify_selection_report_replays_entire_registered_report(evaluation, tmp_path, capsys):
+    from app.player_prop_selection_report import main
+
+    store, _, _, _, _, args = evaluation
+    path = tmp_path / "report.json"
+    verify, saved = _saved_registered_selection(args, capsys, path)
+    # Equivalent object ordering and indentation do not change report content.
+    path.write_text(json.dumps(dict(reversed(list(saved.items()))), indent=2))
+    # A revision at the final exclusive label freeze is outside the registered archive.
+    append(store, 9, 35, 100, 11, day(11))
+    original_db, original_report = store.path.read_bytes(), path.read_bytes()
+    assert main(verify) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "verified": True, "format": "betlounge-player-opportunity-selection-verification-v1",
+        "model_version": saved["model_version"], "plan_sha256": saved["plan_sha256"],
+        "archive_sha256": saved["archive_sha256"],
+    }
+    assert store.path.read_bytes() == original_db and path.read_bytes() == original_report
+
+
+@pytest.mark.parametrize("change", ["score", "missing", "extra", "type", "fold"])
+def test_verify_selection_report_rejects_changed_report_content(evaluation, tmp_path, capsys, change):
+    from app.player_prop_selection_report import main
+
+    _, _, _, _, _, args = evaluation
+    path = tmp_path / "report.json"
+    verify, saved = _saved_registered_selection(args, capsys, path)
+    if change == "score":
+        saved["selection"]["selected_mae"] += 1
+    elif change == "missing":
+        del saved["uncertainty"]
+    elif change == "extra":
+        saved["extra"] = "unexpected"
+    elif change == "type":
+        saved["selection"]["folds"][0]["holdout_decisions"] = True  # bool == 1 in Python
+    else:
+        saved["selection"]["folds"][0]["validation"]["paired_count"] += 1
+    write(path, saved)
+    with pytest.raises(SystemExit) as exc:
+        main(verify)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1 and not captured.out
+    assert "replay differs from the saved selection report" in captured.err
+
+
+@pytest.mark.parametrize("change", ["format", "model_version", "plan_sha256", "archive_sha256",
+                                  "duplicate", "nonfinite", "not_object", "malformed", "missing_file"])
+def test_verify_selection_rejects_invalid_report_before_archive(evaluation, tmp_path, capsys, monkeypatch, change):
+    from app import player_prop_selection_report as reports
+
+    _, _, _, _, _, args = evaluation
+    path = tmp_path / "report.json"
+    verify, saved = _saved_registered_selection(args, capsys, path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid saved report must not open archive or score")
+
+    monkeypatch.setattr(reports, "PlayerSnapshotStore", forbidden)
+    if change == "duplicate":
+        path.write_text('{"format":"duplicate",' + json.dumps(saved)[1:])
+    elif change == "not_object":
+        write(path, [saved])
+    elif change == "malformed":
+        path.write_text("{")
+    elif change == "missing_file":
+        path.unlink()
+    elif change == "nonfinite":
+        saved["selection"]["selected_mae"] = float("nan")
+        write(path, saved)
+    else:
+        saved[change] = "a" * 64
+        write(path, saved)
+    with pytest.raises(SystemExit) as exc:
+        reports.main(verify)
+    assert exc.value.code == 1 and not capsys.readouterr().out
+
+
+def test_verify_selection_enforces_registration_and_cli_modes(evaluation, tmp_path, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    _, _, _, _, _, args = evaluation
+    path = tmp_path / "report.json"
+    verify, saved = _saved_registered_selection(args, capsys, path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid registration must not open archive or score")
+
+    monkeypatch.setattr(reports, "PlayerSnapshotStore", forbidden)
+    for invalid in ([*args, "--verify-report", str(path)],
+                    [*args, "--verify-report", str(path), "--expected-plan-sha256", saved["plan_sha256"]],
+                    [*args, "--verify-report", str(path), "--expected-archive-sha256", saved["archive_sha256"]],
+                    [*verify, "--audit-coverage"],
+                    [*verify, "--save-report", str(tmp_path / "other.json")]):
+        with pytest.raises(SystemExit) as exc:
+            reports.main(invalid)
+        assert exc.value.code == 2 and not capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        reports.main([*verify, "--seed", "24"])
+    captured = capsys.readouterr()
+    assert exc.value.code == 1 and "registered plan fingerprint" in captured.err and not captured.out
+
+
+def test_verify_selection_uses_registered_snapshot_and_rejects_stale_archive(evaluation, tmp_path, capsys, monkeypatch):
+    from app import player_prop_selection_report as reports
+
+    store, _, _, _, _, args = evaluation
+    path = tmp_path / "report.json"
+    verify, _ = _saved_registered_selection(args, capsys, path)
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    original = PlayerSnapshotStore.player_stream_sha256
+
+    def import_after_digest(reader, **kwargs):
+        digest = original(reader, **kwargs)
+        append(store, 9, 35, 99, 11, day(9.8))
+        return digest
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PlayerSnapshotStore, "player_stream_sha256", import_after_digest)
+        assert reports.main(verify) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("archive fingerprint mismatch must fail before scoring")
+
+    monkeypatch.setattr(reports, "compare_walk_forward_opportunity_selection", forbidden)
+    with pytest.raises(SystemExit) as exc:
+        reports.main(verify)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1 and "registered archive fingerprint" in captured.err and not captured.out
