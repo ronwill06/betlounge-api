@@ -89,10 +89,14 @@ def _shrink(value: float, games: int, prior: float) -> float:
     return (value * games + prior * PRIOR_GAMES) / (games + PRIOR_GAMES)
 
 
+def _paired_volume_predictions(predictions: Iterable[PlayerBaselinePrediction]) -> list[PlayerBaselinePrediction]:
+    return [p for p in predictions if p.recent_volume_outcome is not None]
+
+
 def _compare_volume(
     predictions: Iterable[PlayerBaselinePrediction], lookback: int, recent: int,
 ) -> VolumeComparison:
-    paired = [p for p in predictions if p.recent_volume_outcome is not None]
+    paired = _paired_volume_predictions(predictions)
     return VolumeComparison(
         lookback=lookback, recent=recent, paired_count=len(paired),
         lookback_mae=mean(abs(p.actual - p.opportunity_based_outcome) for p in paired)
@@ -274,12 +278,13 @@ def compare_walk_forward_player_baselines(
 
 @dataclass(frozen=True)
 class SelectedOutcomeComparison:
-    """Outcome-unit MAEs for three policies on the same paired forecasts."""
+    """Outcome-unit MAEs for three opportunity policies and rolling on the same rows."""
 
     paired_count: int
     lookback_mae: float | None
     recent_mae: float | None
     selected_mae: float | None
+    rolling_mae: float | None
 
 
 @dataclass(frozen=True)
@@ -344,11 +349,14 @@ def compare_walk_forward_opportunity_selection(
         )
         # Score outcomes after selection, not as inputs to the selection rule.
         outcome = fold.report.volume_comparison
+        paired = _paired_volume_predictions(fold.report.predictions)
+        rolling_mae = mean(abs(p.actual - p.rolling_outcome) for p in paired) if paired else None
         folds.append(OpportunityWindowSelectionFold(
             fold.window, selected, validation, fold.report.opportunity_comparison,
             SelectedOutcomeComparison(
                 outcome.paired_count, outcome.lookback_mae, outcome.recent_mae,
                 outcome.recent_mae if selected == "recent" else outcome.lookback_mae,
+                rolling_mae,
             ),
         ))
     paired_count = baseline.opportunity_comparison.paired_count
@@ -363,11 +371,17 @@ def compare_walk_forward_opportunity_selection(
             for fold in folds if fold.outcome_comparison.paired_count) / outcome.paired_count
         if outcome.paired_count else None
     )
+    rolling_outcome_mae = (
+        sum(fold.outcome_comparison.paired_count * fold.outcome_comparison.rolling_mae
+            for fold in folds if fold.outcome_comparison.paired_count) / outcome.paired_count
+        if outcome.paired_count else None
+    )
     return WalkForwardOpportunitySelection(
         tuple(folds), lookback, recent, min_validation, paired_count,
         baseline.opportunity_comparison.lookback_mae,
         baseline.opportunity_comparison.recent_mae, selected_mae,
         SelectedOutcomeComparison(
             outcome.paired_count, outcome.lookback_mae, outcome.recent_mae, selected_outcome_mae,
+            rolling_outcome_mae,
         ),
     )

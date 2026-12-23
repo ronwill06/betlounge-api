@@ -155,6 +155,7 @@ def _bootstrap_baseline_mae_difference(
 class SelectedOutcomeMAEDifferences:
     selected_minus_lookback: IntervalScoreUncertainty
     selected_minus_recent: IntervalScoreUncertainty
+    selected_minus_rolling: IntervalScoreUncertainty
 
 
 def bootstrap_selected_outcome_mae_differences(
@@ -162,7 +163,7 @@ def bootstrap_selected_outcome_mae_differences(
 ) -> SelectedOutcomeMAEDifferences:
     """Resample fixed selection-policy outcome gaps, without replaying selection."""
     validated_interval_windows(fold.window for fold in report.folds)
-    lookback, recent = [], []
+    lookback, recent, rolling = [], [], []
     for fold in report.folds:
         outcome = fold.outcome_comparison
         count = outcome.paired_count
@@ -170,7 +171,7 @@ def bootstrap_selected_outcome_mae_differences(
             raise ValueError("paired outcome count must be a nonnegative integer")
         if fold.selected_window not in ("lookback", "recent"):
             raise ValueError("unknown selected window")
-        values = (outcome.lookback_mae, outcome.recent_mae, outcome.selected_mae)
+        values = (outcome.lookback_mae, outcome.recent_mae, outcome.selected_mae, outcome.rolling_mae)
         if not count:
             if any(x is not None for x in values):
                 raise ValueError("empty outcome cohort must have absent MAEs")
@@ -183,11 +184,13 @@ def bootstrap_selected_outcome_mae_differences(
         # Difference of MAEs on the same paired rows is the mean paired error gap.
         lookback.append((count, outcome.selected_mae - outcome.lookback_mae))
         recent.append((count, outcome.selected_mae - outcome.recent_mae))
+        rolling.append((count, outcome.selected_mae - outcome.rolling_mae))
 
-    # Equal block order, count and seed give both comparisons identical draws.
+    # Equal block order, count and seed give all comparisons identical draws.
     return SelectedOutcomeMAEDifferences(
         _bootstrap_blocks(lookback, len(report.folds), "mae", resamples, seed),
         _bootstrap_blocks(recent, len(report.folds), "mae", resamples, seed),
+        _bootstrap_blocks(rolling, len(report.folds), "mae", resamples, seed),
     )
 
 
