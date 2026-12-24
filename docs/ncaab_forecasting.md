@@ -115,6 +115,43 @@ assess calibration. No market pricing, provider calls or live projections.
 
 Run `python -m pytest tests/test_ncaab_score_scenarios.py`.
 
+## Chronological raw scenario evaluation
+
+`app.ncaab_score_scenario_evaluation.evaluate_score_scenarios` compares the
+paired empirical sampler with the rolling point forecast on the same
+labeled holdout games. Specify all intended decisions and a fixed
+`[holdout_start, holdout_end)`, then choose a separate label cutoff at
+or after the end. The sampler replays each pregame view, with calibration
+decisions and label observations strictly before holdout start. Each
+holdout game's later label is matched to the decision-time schedule; no
+later labels are passed to calibration. Later known results may enter
+later pregame histories. A fixed seed and configuration are reused for
+each target; these are individual-game diagnostics, not joint slate draws.
+
+Use the continuous ranked probability score (CRPS) on equally weighted raw
+home, away, total and home-margin draws. Lower is better; the point-mass
+forecast's CRPS is its absolute error. The empirical calculation uses the
+mean absolute distance to the observation minus half the mean pairwise
+absolute distance between all draws. The sorted-gap calculation is
+O(draws log draws), includes duplicates, and never filters negative or
+rounded-tied draws. Scores are averaged equally across common scored games.
+Empty scored samples have no aggregate scores. Keep per-game calibration
+counts, sampler and label statuses, draw counts, predictions, and matches
+for coverage auditing. Invalid draw counts include all sampled games,
+including games missing a later label, while CRPS requires matched labels.
+
+These are numerical diagnostics of **raw** candidates, not probabilities
+over legal completed-game scores. Marginal CRPS for scores, totals and
+margins does not establish a well-calibrated joint distribution. Selection,
+sparse data, repeated teams, and finite draw noise limit interpretation.
+The current implementation replays calibration for each target; it is
+an offline reference, not a production-performance claim. No holdout-based
+tuning, settlement, overtime policy, or market pricing is performed. Real
+historical evidence is still required; reserve a fresh test period after
+choosing any simulation method or fixing invalid draws.
+
+Run `python -m pytest tests/test_ncaab_score_scenario_evaluation.py`.
+
 ## Follow-up
 
 1. Authorized provider ingestion and durable versioned historical storage; schedule snapshots and time evidence.
