@@ -12,6 +12,8 @@ from .ncaab_score_baseline import ScoreConfig, ScoreForecast, forecast_score
 from .ncaab_score_residuals import ResidualPeriod, _period
 
 METHOD = "ncaab_paired_residual_scenarios_v1"
+INDEPENDENT_METHOD = "ncaab_independent_residual_scenarios_v1"
+SamplingMode = Literal["paired", "independent"]
 MAX_DRAWS = 100_000
 ScenarioStatus = Literal["valid", "negative", "tie"]
 RunStatus = Literal["sampled", "missing_schedule", "target_started",
@@ -23,6 +25,7 @@ class ScenarioConfig:
     draws: int = 1_000
     min_residuals: int = 30
     seed: int = 0
+    sampling: SamplingMode = "paired"
 
     def __post_init__(self) -> None:
         if type(self.draws) is not int or not 1 <= self.draws <= MAX_DRAWS:
@@ -31,6 +34,12 @@ class ScenarioConfig:
             raise ValueError("min_residuals must be a positive integer")
         if type(self.seed) is not int:
             raise ValueError("integer seed required")
+        if self.sampling not in ("paired", "independent"):
+            raise ValueError("sampling must be paired or independent")
+
+    @property
+    def method(self) -> str:
+        return METHOD if self.sampling == "paired" else INDEPENDENT_METHOD
 
 
 @dataclass(frozen=True)
@@ -38,6 +47,14 @@ class ScoreScenario:
     residual_game_id: str
     raw_home: float
     raw_away: float
+    # None retains the original paired representation; otherwise this is the
+    # source of the independently sampled away residual.
+    away_residual_game_id: str | None = None
+
+    @property
+    def away_source_game_id(self) -> str:
+        return (self.residual_game_id if self.away_residual_game_id is None
+                else self.away_residual_game_id)
 
     @property
     def home_points(self) -> int:
@@ -89,7 +106,7 @@ def sample_score_scenarios(
     scenario_config: ScenarioConfig = ScenarioConfig(),
     include_fixtures: bool = False,
 ) -> ScoreScenarioReport:
-    """Sample complete historical error pairs, never independent team errors.
+    """Sample historical errors with paired default or independent research control.
 
     Calibration outcomes are frozen strictly before calibration_as_of, which
     cannot be after the target decision. The target forecast is independently
@@ -120,7 +137,8 @@ def sample_score_scenarios(
     def report(status: RunStatus, forecast: ScoreForecast | None = None,
                scenarios: tuple[ScoreScenario, ...] = ()) -> ScoreScenarioReport:
         return ScoreScenarioReport(target, score_config, scenario_config,
-                                   include_fixtures, calibration, forecast, status, scenarios)
+                                   include_fixtures, calibration, forecast, status, scenarios,
+                                   scenario_config.method)
 
     if game is None:
         return report("missing_schedule")
@@ -139,10 +157,17 @@ def sample_score_scenarios(
         return report("insufficient_calibration", forecast)
 
     rng = Random(scenario_config.seed)
+    # Keep the paired candidate's original home stream identical in the
+    # control. A separate deterministic stream samples away residuals.
+    away_rng = (Random(f"{INDEPENDENT_METHOD}:away:{scenario_config.seed}")
+                if scenario_config.sampling == "independent" else None)
     scenarios = []
     for _ in range(scenario_config.draws):
         pair = rng.choice(calibration.pairs)
-        scenarios.append(ScoreScenario(pair.game_id,
-                                       forecast.home_points + pair.home,
-                                       forecast.away_points + pair.away))
+        away_pair = away_rng.choice(calibration.pairs) if away_rng is not None else pair
+        scenarios.append(ScoreScenario(
+            pair.game_id, forecast.home_points + pair.home,
+            forecast.away_points + away_pair.away,
+            away_pair.game_id if away_rng is not None else None,
+        ))
     return report("sampled", forecast, tuple(scenarios))

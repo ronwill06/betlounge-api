@@ -152,6 +152,38 @@ choosing any simulation method or fixing invalid draws.
 
 Run `python -m pytest tests/test_ncaab_score_scenario_evaluation.py`.
 
+## Residual dependence benchmark
+
+`ScenarioConfig.sampling` defaults to the original paired sampler.
+The explicit `independent` research control samples the home and away
+residuals from the **same** frozen calibration pairs, independently with
+replacement. It keeps the original home RNG stream and uses a separate
+deterministically seeded away stream. Both source game IDs remain
+traceable (`residual_game_id` for home, `away_source_game_id` for away).
+The independent method has its own version identifier; paired runs retain
+their previous draw sequence and method. Both modes keep invalid draws.
+
+Use `app.ncaab_score_scenario_evaluation.compare_residual_sampling` with the
+paired base configuration to run both variants on the identical fixed
+chronological holdout, baseline, seed, draw count and sample threshold.
+It fails closed if game coverage, forecasts, label identity or sample
+counts differ. Reports retain both candidates' invalid-draw counts,
+unscored decisions and CRPS on common scored games. The difference is
+paired minus independent, averaged equally over scored games (negative
+favors pairing); it is absent if no game is scored.
+
+Home draws are identical across candidates; the independently sampled
+away marginal can vary by finite-draw noise despite the same underlying
+empirical marginal. This is a research control for dependence, not proof
+that independent or paired residuals generalize to future opponents.
+Look at total and margin CRPS together with invalid-draw rates; reserve
+fresh unseen data after choosing a method, and use substantial authorized
+historical coverage. The benchmark repeats offline replay for each
+candidate and does not select a winner or introduce an overtime policy,
+settled probabilities, pricing or production API changes.
+
+Run `python -m pytest tests/test_ncaab_score_sampling_comparison.py`.
+
 ## Follow-up
 
 1. Authorized provider ingestion and durable versioned historical storage; schedule snapshots and time evidence.
