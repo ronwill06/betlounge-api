@@ -78,6 +78,43 @@ scores, probabilities, provider requests or market pricing are added.
 
 Run `python -m pytest tests/test_ncaab_score_residuals.py`.
 
+## Empirical paired score scenario candidate
+
+`app.ncaab_score_scenarios.sample_score_scenarios` is an offline research
+candidate for a future joint-score simulation. Specify pre-calibration
+decisions and an explicit calibration cutoff no later than the target's
+pregame decision. The residual replay excludes the target ID, freezes
+calibration labels strictly before its cutoff, and replays the target schedule
+and baseline separately at the target decision; the target outcome is not
+required. One local seeded random generator samples historical residual
+**pairs** with replacement, equally weighting each scored calibration game.
+Add both errors from the selected game to the two point forecasts. The report
+retains the source game ID for every draw, both configurations, the frozen
+residual period, target forecast and fixture mode.
+
+Defaults are 1,000 draws, seed 0 and at least 30 scored calibration games
+(an execution minimum, not a validated statistical threshold). Limit draws
+to 100,000. Sparse calibration, missing schedules, targets past tipoff or
+known to have started, and sparse target history abstain explicitly. The candidate rounds raw scores to the nearest
+integer, halves toward positive infinity. Raw negatives (even if rounded
+to zero) and rounded ties remain marked in the report. Negative status has
+precedence over tie. Do not clip, redraw, or silently discard invalid draws.
+A non-tied nonnegative draw is only structurally valid, not evidence of
+plausibility. Report valid, negative and tie counts over all requested draws.
+The sampler does not model overtime or provide a probability distribution
+over completed-game outcomes suitable for settlement.
+
+This empirical candidate assumes historical error pairs are relevant to the
+target; it does not model changing pace, opponents, venue, season or game
+state, and dependent historical games need not be exchangeable. More draws
+reduce sampling noise, not model error or limited calibration coverage.
+Before selecting this approach, compare against other candidates on
+authorized chronological holdouts using separately frozen labels, quantify
+invalid-draw rates, define and validate a full-game tie/overtime policy, and
+assess calibration. No market pricing, provider calls or live projections.
+
+Run `python -m pytest tests/test_ncaab_score_scenarios.py`.
+
 ## Follow-up
 
 1. Authorized provider ingestion and durable versioned historical storage; schedule snapshots and time evidence.
