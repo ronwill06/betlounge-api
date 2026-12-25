@@ -1,5 +1,5 @@
-"""Offline held-out diagnostics for raw paired score scenarios, not settlement."""
-from dataclasses import dataclass
+"""Offline held-out diagnostics for raw score scenarios, not settlement."""
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import fsum, isfinite
 from statistics import mean
@@ -191,4 +191,65 @@ def evaluate_score_scenarios(
         len(calibration), tuple(rows),
         _mean_scores(tuple(c.scenario_crps for c in scored)),
         _mean_scores(tuple(c.point_mae for c in scored)),
+        scenario_config.method,
     )
+
+
+@dataclass(frozen=True)
+class ResidualSamplingComparison:
+    paired: ScenarioEvaluation
+    independent: ScenarioEvaluation
+    paired_minus_independent: ScoreMetrics | None
+
+    @property
+    def scored_count(self) -> int:
+        return self.paired.scored_count
+
+
+def compare_residual_sampling(
+    snapshots: Iterable[Snapshot], decisions: Iterable[Decision], *,
+    holdout_start: datetime, holdout_end: datetime, labels_as_of: datetime,
+    score_config: ScoreConfig = ScoreConfig(),
+    scenario_config: ScenarioConfig = ScenarioConfig(),
+    include_fixtures: bool = False,
+) -> ResidualSamplingComparison:
+    """Compare dependence on a common chronological holdout, without selection.
+
+    Use a paired configuration as the base. Only the independent mode changes;
+    both candidates retain the point forecast, seed, draw/sample limits and
+    label cutoffs. Raw CRPS includes invalid draws for each candidate.
+    """
+    if scenario_config.sampling != "paired":
+        raise ValueError("comparison requires a paired base configuration")
+    snapshots, decisions = tuple(snapshots), tuple(decisions)
+    options = dict(holdout_start=holdout_start, holdout_end=holdout_end,
+                   labels_as_of=labels_as_of, score_config=score_config,
+                   include_fixtures=include_fixtures)
+    paired = evaluate_score_scenarios(snapshots, decisions,
+                                      scenario_config=scenario_config, **options)
+    independent = evaluate_score_scenarios(
+        snapshots, decisions, scenario_config=replace(scenario_config, sampling="independent"),
+        **options,
+    )
+    if len(paired.rows) != len(independent.rows):
+        raise ValueError("candidate evaluation coverage differs")
+    differences = []
+    for a, b in zip(paired.rows, independent.rows, strict=True):
+        if (a.decision, a.forecast, a.sampler_status, a.calibration_count,
+                a.label_status, a.draw_count) != (
+                b.decision, b.forecast, b.sampler_status, b.calibration_count,
+                b.label_status, b.draw_count):
+            raise ValueError("candidate evaluation coverage differs")
+        x, y = a.comparison, b.comparison
+        if (x is None) != (y is None):
+            raise ValueError("candidate scored games differ")
+        if x is None:
+            continue
+        if (x.actual_home, x.actual_away, _utc(x.label_available_at), x.point_mae) != (
+                y.actual_home, y.actual_away, _utc(y.label_available_at), y.point_mae):
+            raise ValueError("candidate evaluation labels or point forecasts differ")
+        differences.append(ScoreMetrics(*(
+            getattr(x.scenario_crps, metric) - getattr(y.scenario_crps, metric)
+            for metric in ("home", "away", "total", "margin")
+        )))
+    return ResidualSamplingComparison(paired, independent, _mean_scores(tuple(differences)))
