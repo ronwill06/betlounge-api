@@ -43,7 +43,7 @@ def fixture():
 def provider(path, **kwargs):
     event, payload = fixture()
     if not path:
-        return [event]
+        return [event], 100
     assert path == "/" + event["id"] + "/odds"
     assert kwargs["oddsFormat"] == "decimal"
     return payload
@@ -99,7 +99,7 @@ def test_pipeline(sessions, monkeypatch):
     assert picks[0]["projection"] == 24 and picks[0]["recommended_side"] == "OVER"
     assert picks[0]["reference_books"] == 2
     assert get("top_best?sport=NBA&market=PTS") == picks[:1]
-    monkeypatch.setattr(feed, "now", lambda: AT + feed.TTL)
+    monkeypatch.setattr(feed, "now", lambda: AT + timedelta(minutes=17))
     assert get("nba/status")["ok"] is False
     assert get("markets?sport=NBA")["markets"] == []
     assert get("search?query=example&sport=NBA")["players"] == []
@@ -118,9 +118,9 @@ def test_failures_keep_only_fresh(sessions):
         data = feed.snapshot(s)
         assert "secret" not in str(data)
         assert feed.current(data, AT + feed.INTERVAL)
-        assert not feed.current(data, AT + feed.TTL)
+        assert not feed.current(data, AT + timedelta(minutes=17))
         assert (
-            feed.refresh(s, lambda path: [], lambda: AT + timedelta(hours=2))
+            feed.refresh(s, lambda path: ([], 100), lambda: AT + timedelta(hours=2))
             == "no_games"
         )
         assert not feed.snapshot(s)["rows"]
@@ -159,14 +159,14 @@ def test_tipoff_and_identity():
         feed.forecasts(event, payload, AT)
 
 
-def test_transport_and_reserve(monkeypatch):
+def test_transport_and_reserve(monkeypatch, sessions):
     import json
     from io import BytesIO
     from typing import ClassVar
     from urllib.parse import parse_qs, urlsplit
 
     class Reply(BytesIO):
-        headers: ClassVar = {"x-requests-remaining": "104"}
+        headers: ClassVar = {"x-requests-remaining": "104", "x-requests-used": "19896"}
 
     class Provider:
         def open(self, url, timeout):
@@ -186,13 +186,17 @@ def test_transport_and_reserve(monkeypatch):
     monkeypatch.setattr(feed, "build_opener", lambda _: Provider())
     monkeypatch.setenv("ODDS_API_KEY", "fixture")
     monkeypatch.setenv("NBA_CREDIT_RESERVE", "100")
-    assert len(feed.collect(clock=lambda: AT)[1]) == 12
+    with sessions.begin() as db:
+        assert feed.refresh(db, feed.fetch, lambda: AT) == "published"
+        assert len(feed.snapshot(db)["rows"]) == 12
     Reply.headers["x-requests-remaining"] = "103"
+    assert feed.fetch("")[1] == 0
+    del Reply.headers["x-requests-used"]
     with pytest.raises(feed.QuotaFloor):
-        feed.collect(clock=lambda: AT)
+        feed.fetch("")
     monkeypatch.delenv("ODDS_API_KEY")
     with pytest.raises(feed.MissingKey):
-        feed.collect(clock=lambda: AT)
+        feed.fetch("")
 
 
 def test_target_book_does_not_predict_itself():
@@ -214,7 +218,7 @@ def test_disabled_and_empty_status(sessions, monkeypatch):
     client = TestClient(app)
     assert client.get("/v1/props/nba/status").json()["last_result"] == "waiting"
     with sessions.begin() as s:
-        assert feed.refresh(s, lambda path: [], lambda: AT) == "no_games"
+        assert feed.refresh(s, lambda path: ([], 100), lambda: AT) == "no_games"
     assert not client.get("/v1/props/nba/status").json()["ok"]
     monkeypatch.delenv("NBA_LIVE")
     assert client.get("/v1/props/nba/status").json()["last_result"] == "disabled"
@@ -226,7 +230,7 @@ def test_distinct_games_and_rollback(sessions):
 
     def read(path, **kwargs):
         if not path:
-            return [event, second]
+            return [event, second], 100
         return dict(payload, id=path.split("/")[1])
 
     with sessions.begin() as s:
@@ -234,7 +238,7 @@ def test_distinct_games_and_rollback(sessions):
         data = feed.snapshot(s)
         assert len({x["prop_key"] for x in data["rows"]}) == 8
     with pytest.raises(RuntimeError), sessions.begin() as s:
-        feed.refresh(s, lambda path: [], lambda: AT + feed.INTERVAL)
+        feed.refresh(s, lambda path: ([], 100), lambda: AT + feed.INTERVAL)
         raise RuntimeError
     with sessions() as s:
         assert feed.snapshot(s) == data
@@ -245,7 +249,97 @@ def test_empty_markets(sessions):
     payload["bookmakers"] = []
     with sessions.begin() as s:
         result = feed.refresh(
-            s, lambda path, **kw: payload if path else [event], lambda: AT
+            s, lambda path, **kw: payload if path else ([event], 100), lambda: AT
         )
         assert result == "no_usable_quotes"
         assert not feed.current(feed.snapshot(s), AT)
+
+
+@pytest.mark.parametrize(
+    ("minutes", "lifetime"),
+    [(1440, 122), (361, 3), (360, 62), (120, 17), (30, 7), (5, 5)],
+)
+def test_band_expiry(minutes, lifetime):
+    start = AT + timedelta(minutes=minutes)
+    assert feed.expiry(start, AT, AT) == AT + timedelta(minutes=lifetime)
+
+
+def test_full_day_schedule_and_pacing():
+    for games in range(1, 17):
+        keys = {
+            feed.slot(AT, AT - timedelta(minutes=m), games) for m in range(1, 1441)
+        } - {None}
+        assert len(keys) == min(25, 160 // games)
+        assert games * len(keys) * 4 <= 640
+        assert all(
+            (AT - timedelta(minutes=m)).isoformat() in keys for m in range(5, 31, 5)
+        )
+        if games <= 6:
+            expected = [
+                *range(1440, 360, -120),
+                *range(360, 120, -60),
+                *range(120, 30, -15),
+                *range(30, 0, -5),
+            ]
+            assert keys == {(AT - timedelta(minutes=m)).isoformat() for m in expected}
+    assert feed.slot(AT, AT, 1) is None
+    assert feed.slot(AT, AT - timedelta(minutes=1441), 1) is None
+    assert feed.DAILY_LIMIT * 31 < 20000
+
+
+def test_daily_limit_rollover_and_reserved_credits(sessions):
+    with sessions.begin() as db:
+        assert feed.reserve(db, AT, 159) == 159
+        assert feed.reserve(db, AT, 3) == 1
+    with sessions.begin() as db:
+        assert feed.refresh(db, provider, lambda: AT) == "budget_limited"
+        state = feed.status(feed.snapshot(db), AT)
+        assert state["credits_reserved"] == 640
+        assert state["deferred"] == 1 and state["offers"] == 0
+        assert feed.reserve(db, AT + timedelta(days=1), 160) == 160
+
+
+def test_only_due_game_refetched_and_others_preserved(sessions):
+    event, body = fixture()
+    late = dict(event, id="b" * 32, commence_time=(AT + timedelta(hours=8)).isoformat())
+    calls = []
+    at = AT
+
+    def reader(path, **kwargs):
+        if not path:
+            return [late, event], 100
+        eid = path.split("/")[1]
+        calls.append(eid)
+        for b in body["bookmakers"]:
+            for m in b["markets"]:
+                m["last_update"] = at.isoformat()
+        return dict(body, **(event if eid == event["id"] else late))
+
+    for minute in [0, 1, 14, 15]:
+        at = AT + timedelta(minutes=minute)
+        with sessions.begin() as db:
+            assert feed.refresh(db, reader, lambda at=at: at) == "published"
+            assert len(feed.current(feed.snapshot(db), at)) == 24
+    assert calls == [event["id"], late["id"], event["id"]]
+    with sessions.begin() as db:
+        at = AT + timedelta(hours=1)
+        feed.refresh(db, reader, lambda at=at: at)
+        assert {r["game_id"] for r in feed.snapshot(db)["rows"]} == {late["id"]}
+
+
+def test_failed_request_is_charged_once(sessions):
+    calls = []
+
+    def failing(path, **kwargs):
+        if not path:
+            return [fixture()[0]], 1
+        calls.append(path)
+        raise TimeoutError()
+
+    for minute in [0, 1, 2]:
+        with sessions.begin() as db:
+            feed.refresh(
+                db, failing, lambda minute=minute: AT + timedelta(minutes=minute)
+            )
+            assert feed.snapshot(db)["reserved_today"] == 4
+    assert len(calls) == 1
