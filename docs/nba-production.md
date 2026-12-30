@@ -37,30 +37,48 @@ legacy prop tables.
 
 ## Operations
 
-The worker polls the next 24 hours at ten-minute intervals, at most 16 events,
-one region and four markets. Six games can cost 24 credits per pass, about 144
-per hour if unchanged. This can exhaust a free plan quickly. The configured
-reserve (default 100) checks remaining credits on the free schedule response
-before each batch. Missing quota headers block collection. Concurrent use of
-the same key by unrelated clients can still cross the reserve. HTTP 401, 403,
-429 and QuotaFloor back off an hour. Check account permissions, provider limits
-and reserve before retrying. Never log a request URL with a key.
+The worker checks the free NBA schedule about once a minute. Paid US event
+odds calls follow tipoff-relative slots within the next 24 hours.
 
-A PostgreSQL advisory transaction lock prevents concurrent refreshes. Publication
-replaces one JSON document atomically. It never updates legacy rows. On failure
-or a completely unusable quote batch, existing rows remain visible only until
-their expiry. A valid empty schedule clears the slate. Each successful batch
-replaces missing games as well. Compare scheduled_games and games for partial
-coverage. No_games means no eligible start. No_usable_quotes means a schedule
-exists but there are no qualifying quotes. MissingKey means Fly lacks the key.
-Last_result and last_success distinguish failed refreshes from serving fresh data.
+| Time remaining | Refresh | Maximum cache after observation |
+| --- | --- | --- |
+| Over 6 hours | 120 minutes | 122 minutes |
+| Over 2 through 6 hours | 60 minutes | 62 minutes |
+| Over 30 through 120 minutes | 15 minutes | 17 minutes |
+| Last 30 minutes | 5 minutes | 7 minutes |
+
+Expiry includes two minutes of polling tolerance and is clipped at the next
+band change plus two minutes, and always at tipoff. A market update must be
+less than 15 minutes old at acquisition, or under five in the closing band.
+Each game retains its own snapshot between calls. Missing or rescheduled
+games are removed. Empty responses clear that game. Failed calls cannot
+extend validity. A skipped slot may leave a gap rather than show old prices.
+
+A full game uses 9 + 4 + 6 + 6 = 25 slots at four credits each. For seven
+through sixteen games in the upcoming window, spread fewer slots over the
+early bands, retaining all six closing slots in the plan. When the slate
+changes, the budget can still block later slots. Closest tipoffs go first.
+PostgreSQL serializes refreshes with an advisory lock and commits worst-case
+credit reservations in nba_credits_v1 before each paid call, including retries
+and failures. The UTC day limit is 640, at most 19,840 for a 31-day calendar
+month. Quota headers on the schedule additionally limit spending to the
+lower of remaining allowance and 20,000 less reported usage, minus at least
+100 credits of reserve. Other clients sharing this key can still spend credits.
+Missing headers block paid calls. HTTP 401, 403, 429 and QuotaFloor back off
+one hour. Never log provider URLs containing a key.
+
+The status endpoint reports credits_reserved (conservative, not invoiced),
+credit_day_utc, daily_credit_cap and deferred calls. A budget_limited result
+means a cap prevented a refresh. A scheduled result means no slot is due yet.
+Compare games with scheduled_games for partial coverage. No_games means no
+eligible start. No_usable_quotes means there are no qualifying quotes.
+MissingKey means Fly lacks the key. Check last_success against last_attempt.
 If production reports 404 on the status route, check the deployed release.
 
 ## Forecast interpretation
 
 PTS, REB, AST and PRA require at least three distinct books with paired
-Over/Under prices at a matching line within each book. Quotes expire after
-15 minutes or tipoff, whichever comes first. Matching uses the provider event,
+Over/Under prices at a matching line within each book. Quotes expire on the band schedule above. Matching uses the provider event,
 market and exact player name. The target book is excluded. For each reference,
 proportional de-vig gives p = under_decimal / (over_decimal + under_decimal).
 An assumed normal distribution gives center = line + scale × inverse_normal(p).
