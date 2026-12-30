@@ -10,7 +10,7 @@ on:
           - enable
           - disable
       reserve:
-        description: Minimum provider credits to leave unused
+        description: Minimum provider credits to leave unused (floor 100)
         type: string
         default: '100'
 permissions:
@@ -53,7 +53,8 @@ jobs:
             python - <<'PY'
           from app.nba_feed import fetch
           try:
-              assert isinstance(fetch(""), list)
+              events, capacity = fetch("")
+              assert isinstance(events, list) and capacity > 0, "No quota headroom"
           except Exception as exc:
               raise SystemExit(f"Provider check failed {type(exc).__name__} {getattr(exc, 'code', None)}") from None
           PY
@@ -79,8 +80,8 @@ jobs:
               if os.environ["MODE"] == "disable":
                   assert status["last_result"] == "disabled"
                   break
-              if status["last_result"] == "no_games":
-                  print("No scheduled NBA games within 24h. Live predictions unverified.")
+              if status["last_result"] in {"no_games","scheduled"}:
+                  print("No eligible refresh due yet. Live predictions unverified.")
                   break
               if status["ok"] and status["last_result"] == "published":
                   markets = get("v1/props/markets?sport=NBA")["markets"]
