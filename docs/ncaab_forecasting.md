@@ -184,6 +184,40 @@ settled probabilities, pricing or production API changes.
 
 Run `python -m pytest tests/test_ncaab_score_sampling_comparison.py`.
 
+## Joint score distribution diagnostic
+
+Marginal home and away CRPS can agree even if simulated score pairs have
+different dependence. Set `include_joint_energy=True` in
+`evaluate_score_scenarios` or `compare_residual_sampling` to compute an
+additional raw bivariate energy score on the exact same scored games.
+
+The score is the mean Euclidean distance from each simulated (home, away)
+pair to the observed pair, minus half the mean Euclidean distance between
+all ordered pairs of draws (including self-pairs). Lower is better. The
+point-mass comparator reduces to the Euclidean distance from the baseline
+score pair to the actual pair. The calculation weights repeated draws by
+their multiplicity; it does not round, filter, clip or repair any draw,
+including negatives and ties.
+
+Read each scored row's `comparison.joint_energy` and the report's
+`joint_energy` (equal-game means of scenario and point scores). The
+matched benchmark also returns `paired_minus_independent_energy` (negative
+favors pairing). If disabled or no games score, these values are absent,
+not zero. The existing point MAE, marginal CRPS, sampler defaults and
+label and calibration cutoffs do not change.
+
+Exact pairwise distances take quadratic time in the number of distinct
+score pairs. This diagnostic is opt-in with a fixed 2,000 draw limit per
+game; exceeding the limit raises an error rather than silently subsampling.
+The ordinary CRPS path keeps its original draw limit. Both candidates
+receive the same explicit draw count. Energy score is sensitive to the
+joint distribution but may not strongly discriminate all dependence
+differences; interpret it alongside margin/total CRPS, invalid counts,
+coverage, and later independent validation. This is not an overtime
+policy, calibrated market probability or real-season performance claim.
+
+Run `python -m pytest tests/test_ncaab_joint_energy.py`.
+
 ## Follow-up
 
 1. Authorized provider ingestion and durable versioned historical storage; schedule snapshots and time evidence.
