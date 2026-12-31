@@ -1,0 +1,87 @@
+name: NBA free-tier check
+on:
+  push:
+    branches: [test/nba-free-check-220]
+    paths: [.github/workflows/nba-free-check.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 6
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ephemeral
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: bae2690e1ed886087aaba31ed31430d5560e141d
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt httpx pytest
+      - name: Verify one game in disposable PostgreSQL without starting a polling worker
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          NBA_LIVE: '1'
+          DATABASE_URL: postgresql+psycopg2://postgres:ephemeral@localhost:5432/postgres
+        run: |
+          python - <<'PY'
+          import os
+          from unittest.mock import patch
+          from fastapi.testclient import TestClient
+          from app import nba_feed as f
+          from app.db import SessionLocal
+          from app.main import app
+          if not os.getenv('ODDS_API_KEY'):
+              raise SystemExit('ODDS_API_KEY unavailable to this job')
+          f.initialize()
+          calls = []
+          opener = f.build_opener(f.NoRedirect())
+          def one(path, **params):
+              if path:
+                  assert not calls and params['regions']=='us' and len(params['markets'].split(','))==4
+                  calls.append(1)
+                  return f.fetch(path, **params)
+              with patch.object(f, 'build_opener', return_value=opener):
+                  original = opener.open
+                  def check(url, **kw):
+                      response = original(url, **kw)
+                      remaining = int(response.headers['x-requests-remaining'])
+                      used = int(response.headers['x-requests-used'])
+                      if min(used,remaining)<0 or used+remaining!=500 or remaining<104:
+                          response.close()
+                          raise SystemExit('Free allowance or quota headroom unverified. Stopping.')
+                      return response
+                  with patch.object(opener,'open',side_effect=check):
+                      events, capacity = f.fetch('')
+              games = f.upcoming(events,f.now())
+              return sorted(games.values(),key=lambda g:f.timestamp(g['commence_time']))[:1],min(1,capacity)
+          with SessionLocal.begin() as db:
+              result = f.refresh(db,one)
+          os.environ.pop('ODDS_API_KEY',None)
+          print('Result', result, 'event calls',len(calls))
+          assert result=='published' and len(calls)==1
+          client = TestClient(app)  # no lifespan, hence no background refresh
+          def get(path):
+              r=client.get('/'+path)
+              assert r.status_code==200
+              return r.json()
+          assert get('readyz')['ok']
+          status=get('v1/props/nba/status')
+          assert status['ok'] and status['credits_reserved']==4
+          markets=get('v1/props/markets?sport=NBA')['markets']
+          print('Published offers',status['offers'],'markets',markets)
+          for stat in markets:
+              for route in ('top','top_best'):
+                  row=get(f'v1/props/{route}?sport=NBA&market={stat}&limit=1')[0]
+                  assert row['model']=='other_books_v1' and row['reference_books']>=2
+                  assert row['market_group']==stat and f.math.isfinite(row['projection'])
+          assert set(markets)==set(f.MARKETS.values()), 'Partial coverage'
+          PY
