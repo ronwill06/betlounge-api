@@ -46,7 +46,7 @@ def provider(path, **kwargs):
         return [event], 100
     assert path == "/" + event["id"] + "/odds"
     assert kwargs["oddsFormat"] == "decimal"
-    return payload
+    return payload, 100
 
 
 @pytest.fixture
@@ -231,7 +231,7 @@ def test_distinct_games_and_rollback(sessions):
     def read(path, **kwargs):
         if not path:
             return [event, second], 100
-        return dict(payload, id=path.split("/")[1])
+        return dict(payload, id=path.split("/")[1]), 100
 
     with sessions.begin() as s:
         assert feed.refresh(s, read, lambda: AT) == "published"
@@ -249,7 +249,7 @@ def test_empty_markets(sessions):
     payload["bookmakers"] = []
     with sessions.begin() as s:
         result = feed.refresh(
-            s, lambda path, **kw: payload if path else ([event], 100), lambda: AT
+            s, lambda path, **kw: (payload, 100) if path else ([event], 100), lambda: AT
         )
         assert result == "no_usable_quotes"
         assert not feed.current(feed.snapshot(s), AT)
@@ -313,7 +313,7 @@ def test_only_due_game_refetched_and_others_preserved(sessions):
         for b in body["bookmakers"]:
             for m in b["markets"]:
                 m["last_update"] = at.isoformat()
-        return dict(body, **(event if eid == event["id"] else late))
+        return dict(body, **(event if eid == event["id"] else late)), 100
 
     for minute in [0, 1, 14, 15]:
         at = AT + timedelta(minutes=minute)
@@ -343,3 +343,116 @@ def test_failed_request_is_charged_once(sessions):
             )
             assert feed.snapshot(db)["reserved_today"] == 4
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("schedule_remaining", "paid_remaining", "expected_calls"),
+    [
+        (112, 100, 1),  # headroom disappears during the first request
+        (104, 116, 1),  # a larger receipt cannot increase the initial ceiling
+        (112, 112, 3),  # unchanged receipts still consume worst-case slots locally
+    ],
+)
+def test_paid_quota_receipts_only_reduce_batch_capacity(
+    sessions, monkeypatch, schedule_remaining, paid_remaining, expected_calls,
+):
+    import json
+    from io import BytesIO
+    from urllib.parse import urlsplit
+
+    event, payload = fixture()
+    events = [dict(event, id=char * 32) for char in "abcd"]
+    calls = []
+
+    class Reply(BytesIO):
+        def __init__(self, body, remaining):
+            super().__init__(json.dumps(body).encode())
+            self.headers = {
+                "x-requests-remaining": str(remaining),
+                "x-requests-used": "10",
+            }
+
+    class Provider:
+        def open(self, url, timeout):
+            parts = urlsplit(url)
+            if parts.path.endswith("/events"):
+                return Reply(events, schedule_remaining)
+            eid = parts.path.split("/")[-2]
+            calls.append(eid)
+            return Reply(dict(payload, id=eid), paid_remaining)
+
+    monkeypatch.setattr(feed, "build_opener", lambda _: Provider())
+    monkeypatch.setenv("ODDS_API_KEY", "fixture")
+    monkeypatch.setenv("NBA_CREDIT_RESERVE", "100")
+
+    with sessions.begin() as db:
+        result = feed.refresh(db, feed.fetch, lambda: AT)
+        data = feed.snapshot(db)
+        assert result == "budget_limited"
+        assert calls == [e["id"] for e in events[:expected_calls]]
+        assert data["reserved_today"] == expected_calls * feed.COST
+        assert data["deferred"] == len(events) - expected_calls
+        assert {row["game_id"] for row in feed.current(data, AT)} == set(calls)
+        assert len(feed.current(data, AT)) == expected_calls * 12
+
+
+@pytest.mark.parametrize("remaining", [None, "-1", "not-a-number", "100.5"])
+def test_invalid_paid_quota_receipt_stops_batch_and_preserves_reservation(
+    sessions, monkeypatch, remaining,
+):
+    import json
+    from io import BytesIO
+    from urllib.parse import urlsplit
+
+    event, payload = fixture()
+    events = [dict(event, id=char * 32) for char in "abc"]
+    calls = []
+
+    class Reply(BytesIO):
+        def __init__(self, body, remaining):
+            super().__init__(json.dumps(body).encode())
+            self.headers = {"x-requests-used": "10"}
+            if remaining is not None:
+                self.headers["x-requests-remaining"] = str(remaining)
+
+    class Provider:
+        def open(self, url, timeout):
+            parts = urlsplit(url)
+            if parts.path.endswith("/events"):
+                return Reply(events, 112)
+            eid = parts.path.split("/")[-2]
+            calls.append(eid)
+            return Reply(dict(payload, id=eid), 108 if len(calls) == 1 else remaining)
+
+    monkeypatch.setattr(feed, "build_opener", lambda _: Provider())
+    monkeypatch.setenv("ODDS_API_KEY", "fixture")
+    monkeypatch.setenv("NBA_CREDIT_RESERVE", "100")
+
+    with sessions.begin() as db:
+        assert feed.refresh(db, feed.fetch, lambda: AT) == "QuotaFloor"
+        data = feed.snapshot(db)
+        assert data["reserved_today"] == 2 * feed.COST
+        assert data["deferred"] == 1
+        assert calls == [events[0]["id"], events[1]["id"]]
+        assert {row["game_id"] for row in feed.current(data, AT)} == {events[0]["id"]}
+    with sessions.begin() as db:
+        assert feed.refresh(db, feed.fetch, lambda: AT + timedelta(minutes=59)) == "recent"
+        assert len(calls) == 2
+
+
+def test_quota_capacity_intersects_remaining_usage_and_reserve(monkeypatch):
+    monkeypatch.setenv("NBA_CREDIT_RESERVE", "200")
+    assert feed.quota_capacity({
+        "x-requests-remaining": "208", "x-requests-used": "100",
+    }) == 2
+    assert feed.quota_capacity({
+        "x-requests-remaining": "1000", "x-requests-used": "19796",
+    }) == 1
+    assert feed.quota_capacity({
+        "x-requests-remaining": "203", "x-requests-used": "100",
+    }) == 0
+    assert feed.quota_capacity({
+        "x-requests-remaining": "1000", "x-requests-used": "20001",
+    }) == 0
+    with pytest.raises(feed.QuotaFloor):
+        feed.quota_capacity({"x-requests-remaining": "208"})

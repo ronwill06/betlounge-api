@@ -63,9 +63,18 @@ credit reservations in nba_credits_v1 before each paid call, including retries
 and failures. The UTC day limit is 640, at most 19,840 for a 31-day calendar
 month. Quota headers on the schedule additionally limit spending to the
 lower of remaining allowance and 20,000 less reported usage, minus at least
-100 credits of reserve. Other clients sharing this key can still spend credits.
-Missing headers block paid calls. HTTP 401, 403, 429 and QuotaFloor back off
-one hour. Never log provider URLs containing a key.
+100 credits of reserve. Each paid response must also carry valid remaining/used quota
+headers. Reconcile the batch's remaining call capacity against the latest
+receipt: subtract one worst-case call from the previous ceiling, then take
+the smaller of that value and the new header-derived ceiling. A larger
+receipt never increases a batch's budget. If quota headroom shrinks,
+publish only qualifying refreshed rows and defer the remaining calls.
+Missing or malformed quota headers stop the batch, retain already valid
+rows until their existing expiry, and never refund the reservation for the
+attempted call. Other clients sharing this key can still spend credits
+between observations; this is not a guarantee against concurrent external
+usage. HTTP 401, 403, 429 and QuotaFloor back off one hour. Never log
+provider URLs containing a key.
 
 The status endpoint reports credits_reserved (conservative, not invoiced),
 credit_day_utc, daily_credit_cap and deferred calls. A budget_limited result

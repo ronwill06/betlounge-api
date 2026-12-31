@@ -137,21 +137,30 @@ class MissingKey(Exception):
     pass
 
 
+def quota_capacity(headers):
+    """Conservative number of additional paid requests supported by a receipt."""
+    remaining = headers.get("x-requests-remaining")
+    used = headers.get("x-requests-used")
+    try:
+        if not all(isinstance(v, str) and re.fullmatch(r"[0-9]+", v)
+                   for v in (remaining, used)):
+            raise ValueError("invalid quota headers")
+        remaining, used = int(remaining), int(used)
+    except (TypeError, ValueError):
+        raise QuotaFloor() from None
+    floor = max(MIN_RESERVE, int(os.getenv("NBA_CREDIT_RESERVE", "100")))
+    return max(0, min(remaining, 20000 - used) - floor) // COST
+
+
 def fetch(path, **params):
+    """Return (payload, remaining paid-call capacity) for every provider response."""
     key = os.getenv("ODDS_API_KEY", "").strip()
     if not key:
         raise MissingKey()
     url = URL + path + "?" + urlencode(dict(params, apiKey=key))
     with build_opener(NoRedirect).open(url, timeout=10) as response:
         body = json.loads(response.read(8_000_000))
-        if not path:
-            remaining = int(response.headers.get("x-requests-remaining", -1))
-            used = int(response.headers.get("x-requests-used", -1))
-            floor = max(MIN_RESERVE, int(os.getenv("NBA_CREDIT_RESERVE", "100")))
-            if min(remaining, used) < 0:
-                raise QuotaFloor()
-            return body, max(0, min(remaining, 20000 - used) - floor) // COST
-        return body
+        return body, quota_capacity(response.headers)
 
 
 def number(v):
@@ -293,16 +302,25 @@ def collect(db, data, read, clock):
             instant = clock()
             if instant.date() != at.date() or starts[eid] <= instant:
                 continue
-            if i >= available or not reserve(db, at, 1):
+            if available <= 0 or not reserve(db, at, 1):
                 data["deferred"] = len(due) - i
                 break
             seen[eid] = key
-            payload = read(
-                f"/{eid}/odds",
-                regions="us",
-                markets=",".join(MARKETS),
-                oddsFormat="decimal",
-            )
+            try:
+                payload, reported = read(
+                    f"/{eid}/odds",
+                    regions="us",
+                    markets=",".join(MARKETS),
+                    oddsFormat="decimal",
+                )
+            except QuotaFloor:
+                # The paid request was already reserved. Stop the batch and
+                # never trust a response that lacks valid quota evidence.
+                data["deferred"] = len(due) - i - 1
+                raise
+            # Spend conservatively even if the provider charges fewer credits
+            # than requested. A new receipt may shrink, never extend, this batch.
+            available = min(available - 1, reported)
             at_response = clock()
             retained[eid] = forecasts(selected[eid], payload, at_response)
             if retained[eid]:
