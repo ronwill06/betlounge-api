@@ -27,6 +27,12 @@ class PropPickOut(BaseModel):
     # bettor-friendly UI: show both pills + which is highlighted
     over_label: str
     under_label: str
+    game_id: str | None = None
+    start_time: str | None = None
+    observed_at: str | None = None
+    expires_at: str | None = None
+    model: str | None = None
+    reference_books: int | None = None
 
 class MarketsOut(BaseModel):
     sport: str
@@ -87,3 +93,4 @@ class MarketEdgeOut(BaseModel):
     fee_adjusted_probability_edge: float
     expected_value_dollars: float
     expected_roi: float
+

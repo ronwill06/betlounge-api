@@ -1,0 +1,96 @@
+name: NBA production
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Enable keeps one Fly machine warm and spends Odds API credits. Disable restores legacy reads.
+        required: true
+        type: choice
+        options:
+          - enable
+          - disable
+      reserve:
+        description: Minimum provider credits to leave unused (floor 100)
+        type: string
+        default: '100'
+permissions:
+  contents: read
+concurrency:
+  group: betlounge-api-prod
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt httpx pytest
+      - run: python -m pytest -q tests/test_nba_feed.py
+        env:
+          DATABASE_URL: 'sqlite://'
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
+      - name: Deploy reviewed main to Fly
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          RESERVE: ${{ inputs.reserve }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN" || { echo "Missing Fly deploy token"; exit 1; }
+          [[ "$RESERVE" =~ ^[0-9]{1,9}$ ]]
+          active=0
+          if [[ "$MODE" == enable ]]; then
+            [[ "$ODDS_API_KEY" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Missing or invalid provider key"; exit 1; }
+            export NBA_CREDIT_RESERVE="$RESERVE"
+            python - <<'PY'
+          from app.nba_feed import fetch
+          try:
+              events, capacity = fetch("")
+              assert isinstance(events, list) and capacity > 0, "No quota headroom"
+          except Exception as exc:
+              raise SystemExit(f"Provider check failed {type(exc).__name__} {getattr(exc, 'code', None)}") from None
+          PY
+            sed -i 's/^  min_machines_running = 0$/  min_machines_running = 1/' fly.toml
+            grep -q 'min_machines_running = 1' fly.toml
+            printf 'ODDS_API_KEY=%s\n' "$ODDS_API_KEY" | flyctl secrets import --stage -a betlounge-api-prod
+            active=1
+          fi
+          flyctl deploy --remote-only -a betlounge-api-prod --env NBA_LIVE="$active" --env NBA_CREDIT_RESERVE="$RESERVE"
+      - name: Verify production readiness and first publication
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          python - <<'PY'
+          import json, os, time, urllib.request
+          def get(path):
+              with urllib.request.urlopen("https://betlounge-api-prod.fly.dev/"+path, timeout=15) as res:
+                  return json.load(res)
+          assert get("healthz")["ok"] and get("readyz")["ok"]
+          for _ in range(40):
+              status = get("v1/props/nba/status")
+              print(status)
+              if os.environ["MODE"] == "disable":
+                  assert status["last_result"] == "disabled"
+                  break
+              if status["last_result"] in {"no_games","scheduled"}:
+                  print("No eligible refresh due yet. Live predictions unverified.")
+                  break
+              if status["ok"] and status["last_result"] == "published":
+                  markets = get("v1/props/markets?sport=NBA")["markets"]
+                  assert markets
+                  for stat in markets:
+                      row = get(f"v1/props/top?sport=NBA&market={stat}&limit=1")[0]
+                      assert row["model"] == "other_books_v1" and row["reference_books"] >= 2
+                  break
+              time.sleep(5)
+          else:
+              raise SystemExit("Deploy finished but the live feed could not be verified")
+          PY

@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import nba_feed
 from .db import get_db
 from .market_edge_api import router as market_edge_router
 from .models import PropOffer, PropProjection
@@ -20,7 +21,7 @@ def _cors_origins() -> list[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()] or ["*"]
 
 
-app = FastAPI(title="BetLounge API", version="0.1.0")
+app = FastAPI(lifespan=nba_feed.lifespan, title="BetLounge API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins(),
@@ -40,6 +41,12 @@ def _round6(value: float) -> float:
 
 
 def _build_scored_props_raw(*, sport: str, market: str, db: Session) -> list[dict]:
+    if sport.upper() == "NBA" and nba_feed.enabled():
+        aliases = {"POINTS": "PTS", "REBOUNDS": "REB", "ASSISTS": "AST"}
+        stat = aliases.get(market.upper(), market.upper())
+        return [row for row in nba_feed.current(nba_feed.snapshot(db), nba_feed.now())
+                if row["market_group"] == stat]
+
     offers = db.execute(
         select(PropOffer).where(
             PropOffer.sport == sport,
@@ -116,6 +123,8 @@ def _group_rank_and_sort(raw: list[dict]) -> list[PropPickOut]:
         for idx, item in enumerate(items, start=1):
             out.append(
                 PropPickOut(
+                    **{k: item[k] for k in ("game_id", "start_time", "observed_at", "expires_at",
+                                            "model", "reference_books") if k in item},
                     prop_key=item["prop_key"],
                     is_best_book=(idx == 1),
                     book_rank=idx,
@@ -172,7 +181,14 @@ def readyz(db: Session = Depends(get_db)):
         db.execute(select(1)).scalar_one()
         return {"ok": True}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"database not ready: {exc}") from exc
+        raise HTTPException(status_code=503, detail="database not ready") from exc
+
+
+@app.get("/v1/props/nba/status")
+def nba_status(db: Session = Depends(get_db)):
+    if not nba_feed.enabled():
+        return {"ok": False, "last_result": "disabled"}
+    return nba_feed.status(nba_feed.snapshot(db), nba_feed.now())
 
 
 @app.get("/v1/props/markets", response_model=MarketsOut)
@@ -180,6 +196,8 @@ def markets(
     sport: str = Query(..., min_length=2),
     db: Session = Depends(get_db),
 ):
+    if sport.upper() == "NBA" and nba_feed.enabled():
+        return MarketsOut(sport="NBA", markets=nba_status(db)["markets"])
     rows = db.execute(
         select(PropOffer.market_group).where(PropOffer.sport == sport).distinct()
     ).scalars().all()
@@ -194,10 +212,17 @@ def search_players(
     db: Session = Depends(get_db),
 ):
     q = select(PropOffer.player_name).where(PropOffer.player_name.ilike(f"%{query}%"))
+    live_names = set()
+    if nba_feed.enabled() and (not sport or sport.upper() == "NBA"):
+        live_names = {row["player_name"] for row in nba_feed.current(nba_feed.snapshot(db), nba_feed.now())
+                      if query.casefold() in row["player_name"].casefold()}
+        if sport:
+            return SearchOut(players=sorted(live_names)[:25])
+        q = q.where(PropOffer.sport != "NBA")
     if sport:
         q = q.where(PropOffer.sport == sport)
     rows = db.execute(q.distinct()).scalars().all()
-    return SearchOut(players=sorted(rows)[:25])
+    return SearchOut(players=sorted(live_names.union(rows))[:25])
 
 
 @app.get("/v1/props/top", response_model=list[PropPickOut])
@@ -221,7 +246,7 @@ def top_props(
         print("/v1/props/top failed:")
         print(traceback.format_exc())
         # Also return a short detail string to the client for faster debugging.
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="prop query failed") from e
 
 
 @app.get("/v1/props/top_best", response_model=list[PropPickOut])
@@ -249,4 +274,5 @@ def top_best_props(
     except Exception as e:
         print("/v1/props/top_best failed:")
         print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="prop query failed") from e
+
