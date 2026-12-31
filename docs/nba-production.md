@@ -19,6 +19,12 @@ legacy prop tables.
    workflow inputs, code or logs.
 3. After merging the reviewed PR, open Actions → NBA production → Run workflow.
    Select main and enable. Set the credit reserve based on remaining allowance.
+   For a limited pilot, set the daily cap to a small multiple of four credits
+   (e.g. 20 credits permits at most five paid requests per UTC day).
+   The default cap remains 640; the workflow validates the input before preflight
+   or deployment. The cap is per day, not a total pilot budget. Explicitly set
+   it on subsequent live workflow runs to keep the smaller limit. Do not enter
+   credentials into workflow inputs.
    This runs tests, preflights the schedule, stages the provider key and deploys
    the current main image with the existing Alembic release command. The app's
    DB role must have permission to create the nba_pregame_v1 table on first use.
@@ -60,11 +66,18 @@ early bands, retaining all six closing slots in the plan. When the slate
 changes, the budget can still block later slots. Closest tipoffs go first.
 PostgreSQL serializes refreshes with an advisory lock and commits worst-case
 credit reservations in nba_credits_v1 before each paid call, including retries
-and failures. The UTC day limit is 640, at most 19,840 for a 31-day calendar
-month. Quota headers on the schedule additionally limit spending to the
-lower of remaining allowance and 20,000 less reported usage, minus at least
-100 credits of reserve. Each paid response must also carry valid remaining/used quota
-headers. Reconcile the batch's remaining call capacity against the latest
+and failures. The UTC day limit defaults to 640, at most 19,840 for a 31-day calendar
+month. NBA_DAILY_CREDIT_CAP can lower that limit to a multiple of four between
+4 and 640 inclusive. Invalid settings prevent startup/refresh rather than silently
+falling back to 640. A reduced cap does not reset the ledger or change refresh
+cadence: it may exhaust capacity early and leave gaps before tipoff. Raising a
+cap later permits only the remaining allowance for that UTC day. Lowering it
+below credits already reserved blocks further paid calls until rollover.
+Use the same cap on all active workers; a worker still running an older
+configuration may reserve under its previous cap. Quota headers on the schedule
+additionally limit spending to the lower of remaining allowance and 20,000 less
+reported usage, minus at least 100 credits of reserve. Each paid response must
+also carry valid remaining/used quota headers. Reconcile the batch's remaining call capacity against the latest
 receipt: subtract one worst-case call from the previous ceiling, then take
 the smaller of that value and the new header-derived ceiling. A larger
 receipt never increases a batch's budget. If quota headroom shrinks,

@@ -3,7 +3,7 @@ from urllib.error import HTTPError
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -456,3 +456,94 @@ def test_quota_capacity_intersects_remaining_usage_and_reserve(monkeypatch):
     }) == 0
     with pytest.raises(feed.QuotaFloor):
         feed.quota_capacity({"x-requests-remaining": "208"})
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 640), ("4", 4), ("20", 20), ("640", 640)])
+def test_daily_credit_cap_valid_settings(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("NBA_DAILY_CREDIT_CAP", raising=False)
+    else:
+        monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", raw)
+    assert feed.daily_credit_cap() == expected
+
+
+@pytest.mark.parametrize("raw", ["", "0", "3", "5", "641", "644", "-4", "4.0", " 4", "four"])
+def test_invalid_daily_credit_cap_fails_closed(sessions, monkeypatch, raw):
+    monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", raw)
+    with pytest.raises(ValueError, match="invalid NBA daily credit cap"):
+        feed.initialize()
+    with sessions.begin() as db:
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("invalid credit cap must not contact provider")
+
+        assert feed.refresh(db, unexpected_read, lambda: AT) == "ValueError"
+        assert db.scalars(select(feed.budget.c.reserved)).all() == []
+
+
+def test_pilot_credit_cap_limits_paid_calls_and_status(sessions, monkeypatch):
+    monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", "8")
+    event, body = fixture()
+    events = [dict(event, id=char * 32) for char in "abc"]
+    calls = []
+
+    def read(path, **kwargs):
+        if not path:
+            return events, 100
+        eid = path.split("/")[1]
+        calls.append(eid)
+        return dict(body, id=eid), 100
+
+    with sessions.begin() as db:
+        assert feed.refresh(db, read, lambda: AT) == "budget_limited"
+        state = feed.status(feed.snapshot(db), AT)
+        assert state["daily_credit_cap"] == 8
+        assert state["credits_reserved"] == 8
+        assert state["deferred"] == 1
+        assert state["games"] == 2
+        assert calls == [events[0]["id"], events[1]["id"]]
+
+    def db():
+        with sessions() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, db)
+    status = TestClient(app).get("/v1/props/nba/status")
+    assert status.status_code == 200
+    assert status.json()["daily_credit_cap"] == 8
+    assert status.json()["credits_reserved"] == 8
+
+
+def test_changing_pilot_credit_cap_keeps_daily_reservations(sessions, monkeypatch):
+    monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", "12")
+    with sessions.begin() as db:
+        assert feed.reserve(db, AT, 2) == 2
+    monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", "4")
+    with sessions.begin() as db:
+        assert feed.reserve(db, AT, 10) == 0
+    monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", "12")
+    with sessions.begin() as db:
+        assert feed.reserve(db, AT, 10) == 1
+        assert feed.reserve(db, AT, 1) == 0
+        assert feed.reserve(db, AT + timedelta(days=1), 10) == 3
+
+
+def test_pilot_cap_does_not_bypass_provider_headroom(sessions, monkeypatch):
+    monkeypatch.setenv("NBA_DAILY_CREDIT_CAP", "20")
+    event, body = fixture()
+    events = [dict(event, id=char * 32) for char in "ab"]
+    calls = []
+
+    def read(path, **kwargs):
+        if not path:
+            return events, 1
+        eid = path.split("/")[1]
+        calls.append(eid)
+        return dict(body, id=eid), 100
+
+    with sessions.begin() as db:
+        assert feed.refresh(db, read, lambda: AT) == "budget_limited"
+        state = feed.status(feed.snapshot(db), AT)
+        assert state["daily_credit_cap"] == 20
+        assert state["credits_reserved"] == 4
+        assert state["deferred"] == 1
+        assert calls == [events[0]["id"]]

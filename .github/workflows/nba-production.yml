@@ -13,6 +13,10 @@ on:
         description: Minimum provider credits to leave unused (floor 100)
         type: string
         default: '100'
+      daily_cap:
+        description: Daily NBA credit ceiling (4–640, multiple of 4; use a small cap for a pilot)
+        type: string
+        default: '640'
 permissions:
   contents: read
 concurrency:
@@ -41,11 +45,13 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           RESERVE: ${{ inputs.reserve }}
+          NBA_DAILY_CREDIT_CAP: ${{ inputs.daily_cap }}
           MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           test -n "$FLY_API_TOKEN" || { echo "Missing Fly deploy token"; exit 1; }
           [[ "$RESERVE" =~ ^[0-9]{1,9}$ ]]
+          python -c "from app.nba_feed import daily_credit_cap; daily_credit_cap()"
           active=0
           if [[ "$MODE" == enable ]]; then
             [[ "$ODDS_API_KEY" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Missing or invalid provider key"; exit 1; }
@@ -63,7 +69,7 @@ jobs:
             printf 'ODDS_API_KEY=%s\n' "$ODDS_API_KEY" | flyctl secrets import --stage -a betlounge-api-prod
             active=1
           fi
-          flyctl deploy --remote-only -a betlounge-api-prod --env NBA_LIVE="$active" --env NBA_CREDIT_RESERVE="$RESERVE"
+          flyctl deploy --remote-only -a betlounge-api-prod --env NBA_LIVE="$active" --env NBA_CREDIT_RESERVE="$RESERVE" --env NBA_DAILY_CREDIT_CAP="$NBA_DAILY_CREDIT_CAP"
       - name: Verify production readiness and first publication
         env:
           MODE: ${{ inputs.mode }}

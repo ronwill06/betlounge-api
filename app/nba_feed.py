@@ -58,6 +58,17 @@ budget = Table(
 )
 
 
+def daily_credit_cap():
+    """A pilot can lower the daily budget, but never exceed the monthly-safe cap."""
+    raw = os.getenv("NBA_DAILY_CREDIT_CAP", str(DAILY_LIMIT))
+    if not re.fullmatch(r"[0-9]{1,3}", raw):
+        raise ValueError("invalid NBA daily credit cap")
+    cap = int(raw)
+    if not COST <= cap <= DAILY_LIMIT or cap % COST:
+        raise ValueError("invalid NBA daily credit cap")
+    return cap
+
+
 def reserve(db, at, requested):
     """Commit before issuing paid calls. Keep the enclosing advisory lock held."""
     if not requested:
@@ -68,7 +79,7 @@ def reserve(db, at, requested):
     ctx = engine.begin() if engine.dialect.name == "postgresql" else nullcontext(db)
     with ctx as conn:
         used = conn.scalar(select(budget.c.reserved).where(budget.c.day == day))
-        count = min(requested, (DAILY_LIMIT - (used or 0)) // COST)
+        count = min(requested, (daily_credit_cap() - (used or 0)) // COST)
         if count > 0:
             if used is None:
                 conn.execute(budget.insert().values(day=day, reserved=count * COST))
@@ -279,6 +290,7 @@ def upcoming(events, at):
 
 
 def collect(db, data, read, clock):
+    daily_credit_cap()  # reject invalid configuration before contacting the provider
     events, available = read("")
     at = clock()
     selected = upcoming(events, at)
@@ -369,7 +381,7 @@ def status(data, at):
         "last_success": data.get("success"),
         "last_result": data.get("result", "waiting"),
         "scheduled_games": data.get("games"),
-        "daily_credit_cap": DAILY_LIMIT,
+        "daily_credit_cap": daily_credit_cap(),
         "credit_day_utc": data.get("budget_day"),
         "credits_reserved": data.get("reserved_today"),
         "deferred": data.get("deferred", 0),
@@ -439,6 +451,7 @@ async def run():
 
 
 def initialize():
+    daily_credit_cap()
     with SessionLocal.begin() as db:
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(476231023)"))
